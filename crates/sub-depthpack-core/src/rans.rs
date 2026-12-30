@@ -52,6 +52,7 @@ fn zigzag_decode_u32(u: u32) -> i32 {
     ((u >> 1) as i32) ^ (-((u & 1) as i32))
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn zigzag_encode_i32(d: i32) -> u32 {
     ((d << 1) ^ (d >> 31)) as u32
@@ -483,6 +484,7 @@ fn convert_lut_to_signed(lut: &mut [u32; PROB_SCALE as usize]) {
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn convert_lut_to_zigzag(lut: &mut [u32; PROB_SCALE as usize]) {
     for entry in lut.iter_mut() {
         let e = *entry;
@@ -656,6 +658,7 @@ pub(crate) fn encode_rans_residuals(zz: &[u32], out: &mut Vec<u8>) {
     encode_syms_rans4_with_counts::<RESIDUAL_ALPHABET>(&syms, &c0, &extra_bytes, out);
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 fn decode_slow_quad_u32_inplace(
@@ -686,6 +689,7 @@ fn decode_slow_quad_i32_inplace(
     Ok(())
 }
 
+#[cfg(test)]
 #[inline(never)]
 fn decode_rans4_quads_u32(
     lut: &[u32; PROB_SCALE as usize],
@@ -1124,6 +1128,7 @@ impl<'a> RansResidualDecoder<'a> {
     }
 
     /// Decode up to `dst.len()` ZigZag residuals (must be a multiple of 4 when `remaining > dst.len()`).
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn decode_chunk(&mut self, dst: &mut [u32]) -> Result<usize, DepthError> {
         let take = dst.len().min(self.remaining);
@@ -1182,7 +1187,6 @@ impl<'a> RansResidualDecoder<'a> {
     }
 
     /// Decode up to `dst.len()` signed `i32` residuals directly using a pre-unzigzagged LUT.
-    #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn decode_chunk_i32(&mut self, dst: &mut [i32]) -> Result<usize, DepthError> {
         let take = dst.len().min(self.remaining);

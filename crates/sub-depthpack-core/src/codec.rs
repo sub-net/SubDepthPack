@@ -373,7 +373,7 @@ fn decode_single_raw(
     hdr: &SdpHeader,
     frame_bytes: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
-    chunk_storage: &mut [u32; STREAM_CHUNK],
+    chunk_storage: &mut [i32; STREAM_CHUNK],
 ) -> Result<RawDecodedFrame, DepthError> {
     if frame_bytes.len() < FRAME_HEADER_LEN {
         return Err(DepthError::Truncated("per-frame header"));
@@ -496,7 +496,7 @@ fn decode_residuals_pfor(
     row_mode_slice: &[u8],
     residual_slice: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
-    chunk_storage: &mut [u32; STREAM_CHUNK],
+    chunk_storage: &mut [i32; STREAM_CHUNK],
 ) -> Result<Vec<u16>, DepthError> {
     // Passing `uses_recoil_rans = false` lets the compiler dead-store-eliminate `unused_lut`
     // after inlining `ResidualCursor::new`, avoiding an 8 KiB stack memset on PFOR frames.
@@ -532,7 +532,7 @@ fn decode_residuals_rans(
     row_mode_slice: &[u8],
     residual_slice: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
-    chunk_storage: &mut [u32; STREAM_CHUNK],
+    chunk_storage: &mut [i32; STREAM_CHUNK],
 ) -> Result<Vec<u16>, DepthError> {
     let mut lut_storage = [0u32; RANS_LUT_LEN];
     let mut cursor = ResidualCursor::new(
@@ -621,7 +621,7 @@ fn decode_frame_parts(sdp: &[u8], frame_idx: u32) -> Result<(DecodedFrameMeta, V
     }
 
     let mut cur: Option<RawDecodedFrame> = None;
-    let mut chunk_storage = [0u32; STREAM_CHUNK];
+    let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     for &entry in &entries[start_idx..=(frame_idx as usize)] {
         let slice = frame_slice(sdp, payload_start, entry)?;
@@ -695,7 +695,7 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     let mut out: Vec<DecodedFrame> = Vec::with_capacity(entries.len());
     let mut prev_quant: Vec<u16> = Vec::new();
     let mut prev_mask: Option<Vec<u8>> = None;
-    let mut chunk_storage = [0u32; STREAM_CHUNK];
+    let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     for (idx, &entry) in entries.iter().enumerate() {
         let slice = frame_slice(sdp, payload_start, entry)?;

@@ -480,14 +480,17 @@ fn pack_bp128_scalar(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
 }
 
 /// Scalar 4-lane vertical BP128 unpack of `16 * b` bytes into 128 `u32` values.
-#[cfg(not(all(
-    feature = "simd",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-)))]
+#[cfg(all(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     unpack_bp128_scalar(src, b, out);
 }
@@ -500,7 +503,6 @@ fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
-#[allow(dead_code)]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
     let mut tmp = [0u32; BLOCK_LEN];
     unpack_bp128_scalar(src, b, &mut tmp);
@@ -1708,7 +1710,7 @@ fn apply_exceptions_i32(
     Ok(())
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn decode_full_blocks_u32_avx2(
@@ -1763,7 +1765,7 @@ unsafe fn decode_full_blocks_u32_avx2(
     Ok(())
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 #[inline(never)]
 fn decode_full_blocks_u32_sse2(
     input: &[u8],
@@ -1958,6 +1960,7 @@ impl<'a> PforResidualDecoder<'a> {
     }
 
     /// Decode up to `dst.len()` ZigZag `u32` residuals (must be a multiple of 128 when `remaining > dst.len()`).
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn decode_chunk(&mut self, dst: &mut [u32]) -> Result<usize, DepthError> {
         let take = dst.len().min(self.remaining);
@@ -2048,7 +2051,6 @@ impl<'a> PforResidualDecoder<'a> {
     }
 
     /// Decode up to `dst.len()` signed `i32` residuals directly (BP128 unpack + SIMD unzigzag + exception patch).
-    #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn decode_chunk_i32(&mut self, dst: &mut [i32]) -> Result<usize, DepthError> {
         let take = dst.len().min(self.remaining);

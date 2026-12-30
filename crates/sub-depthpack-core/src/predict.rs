@@ -15,7 +15,7 @@ pub(crate) const STREAM_CHUNK: usize = 1024;
 /// Unified streaming signed-residual cursor (borrows caller stack storage; zero heap allocs).
 pub(crate) struct ResidualCursor<'a> {
     inner: ResidualInner<'a>,
-    buf: &'a mut [u32; STREAM_CHUNK],
+    buf: &'a mut [i32; STREAM_CHUNK],
     pos: usize,
     len: usize,
 }
@@ -28,17 +28,17 @@ enum ResidualInner<'a> {
 #[inline(never)]
 fn refill_pfor(
     d: &mut PforResidualDecoder<'_>,
-    buf: &mut [u32; STREAM_CHUNK],
+    buf: &mut [i32; STREAM_CHUNK],
 ) -> Result<usize, DepthError> {
-    d.decode_chunk(buf)
+    d.decode_chunk_i32(buf)
 }
 
 #[inline(never)]
 fn refill_rans(
     d: &mut RansResidualDecoder<'_>,
-    buf: &mut [u32; STREAM_CHUNK],
+    buf: &mut [i32; STREAM_CHUNK],
 ) -> Result<usize, DepthError> {
-    d.decode_chunk(buf)
+    d.decode_chunk_i32(buf)
 }
 
 impl<'a> ResidualCursor<'a> {
@@ -47,7 +47,7 @@ impl<'a> ResidualCursor<'a> {
         valid_count: usize,
         uses_recoil_rans: bool,
         lut_storage: &'a mut [u32; RANS_LUT_LEN],
-        chunk_storage: &'a mut [u32; STREAM_CHUNK],
+        chunk_storage: &'a mut [i32; STREAM_CHUNK],
     ) -> Result<Self, DepthError> {
         let inner = if uses_recoil_rans {
             ResidualInner::Rans(RansResidualDecoder::new(bytes, valid_count, lut_storage)?)
@@ -74,7 +74,7 @@ impl<'a> ResidualCursor<'a> {
     }
 
     #[inline(always)]
-    fn next_zz(&mut self) -> Result<u32, DepthError> {
+    fn next_res(&mut self) -> Result<i32, DepthError> {
         if self.pos == self.len && self.refill()? == 0 {
             return Err(DepthError::CorruptStream("residual underflow"));
         }
@@ -83,9 +83,9 @@ impl<'a> ResidualCursor<'a> {
         Ok(v)
     }
 
-    /// Borrow a contiguous slice of `1..=max_len` residuals directly from the internal buffer.
+    /// Borrow a contiguous slice of `1..=max_len` signed `i32` residuals directly from the internal buffer.
     #[inline(always)]
-    fn take_chunk(&mut self, max_len: usize) -> Result<&[u32], DepthError> {
+    fn take_chunk(&mut self, max_len: usize) -> Result<&[i32], DepthError> {
         if self.pos == self.len && self.refill()? == 0 {
             return Err(DepthError::CorruptStream("residual underflow"));
         }
@@ -96,7 +96,7 @@ impl<'a> ResidualCursor<'a> {
     }
 
     #[inline(always)]
-    fn try_borrow_8(&mut self) -> Option<[u32; 8]> {
+    fn try_borrow_8(&mut self) -> Option<[i32; 8]> {
         if self.pos + 8 <= self.len {
             let s = &self.buf[self.pos..self.pos + 8];
             self.pos += 8;
@@ -107,19 +107,19 @@ impl<'a> ResidualCursor<'a> {
     }
 
     #[inline(always)]
-    fn next_8(&mut self) -> Result<[u32; 8], DepthError> {
+    fn next_8(&mut self) -> Result<[i32; 8], DepthError> {
         if let Some(arr) = self.try_borrow_8() {
             Ok(arr)
         } else {
             Ok([
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
-                self.next_zz()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
+                self.next_res()?,
             ])
         }
     }
@@ -318,7 +318,7 @@ mod simd_x86 {
 
     use super::{
         first_valid_col, med2d, med2d_masked, reconstruct_med2d_masked_row_scalar,
-        reconstruct_med2d_unmasked_row_scalar, zigzag_decode, zigzag_encode, ResidualCursor,
+        reconstruct_med2d_unmasked_row_scalar, zigzag_encode, ResidualCursor,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -373,59 +373,50 @@ mod simd_x86 {
     }
 
     // -------------------------------------------------------------------------
-    // Horizontal-delta prefix sum (decode) & temporal add (decode)
+    // Horizontal-delta prefix sum (decode) & temporal add (decode) on signed i32
     // -------------------------------------------------------------------------
 
     #[inline]
     pub(super) fn horiz_prefix_sum_u16(
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         left: &mut i32,
         oor: &mut i32,
     ) {
         if has_avx2() {
-            unsafe { horiz_prefix_sum_u16_avx2(zz, dst, left, oor) };
+            unsafe { horiz_prefix_sum_u16_avx2(res, dst, left, oor) };
         } else {
-            unsafe { horiz_prefix_sum_u16_sse2(zz, dst, left, oor) };
+            unsafe { horiz_prefix_sum_u16_sse2(res, dst, left, oor) };
         }
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn horiz_prefix_sum_u16_avx2(
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         left: &mut i32,
         oor: &mut i32,
     ) {
-        let n = zz.len();
+        let n = res.len();
         debug_assert_eq!(n, dst.len());
         let zero = _mm256_setzero_si256();
-        let ones = _mm256_set1_epi32(1);
         let sevens = _mm256_set1_epi32(7);
         let mut carry = _mm256_set1_epi32(*left);
         let mut oor_v = _mm256_setzero_si256();
         let mut i = 0usize;
-        let z_ptr = zz.as_ptr();
+        let r_ptr = res.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 16 <= n {
             // Block 0 (8 elements)
-            let z0 = _mm256_loadu_si256(z_ptr.add(i) as *const __m256i);
-            let d0 = _mm256_xor_si256(
-                _mm256_srli_epi32(z0, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z0, ones)),
-            );
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
             let t0 = _mm256_add_epi32(d0, _mm256_slli_si256(d0, 4));
             let p0 = _mm256_add_epi32(t0, _mm256_slli_si256(t0, 8));
             let s0_hi = _mm256_shuffle_epi32(_mm256_permute2x128_si256(zero, p0, 0x20), 0xFF);
             let pre0 = _mm256_add_epi32(p0, s0_hi);
 
             // Block 1 (8 elements) — compute local prefix in parallel with carry chain!
-            let z1 = _mm256_loadu_si256(z_ptr.add(i + 8) as *const __m256i);
-            let d1 = _mm256_xor_si256(
-                _mm256_srli_epi32(z1, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z1, ones)),
-            );
+            let d1 = _mm256_loadu_si256(r_ptr.add(i + 8) as *const __m256i);
             let t1 = _mm256_add_epi32(d1, _mm256_slli_si256(d1, 4));
             let p1 = _mm256_add_epi32(t1, _mm256_slli_si256(t1, 8));
             let s1_hi = _mm256_shuffle_epi32(_mm256_permute2x128_si256(zero, p1, 0x20), 0xFF);
@@ -443,11 +434,7 @@ mod simd_x86 {
         }
 
         while i + 8 <= n {
-            let z0 = _mm256_loadu_si256(z_ptr.add(i) as *const __m256i);
-            let d0 = _mm256_xor_si256(
-                _mm256_srli_epi32(z0, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z0, ones)),
-            );
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
             let t0 = _mm256_add_epi32(d0, _mm256_slli_si256(d0, 4));
             let p0 = _mm256_add_epi32(t0, _mm256_slli_si256(t0, 8));
             let s0_hi = _mm256_shuffle_epi32(_mm256_permute2x128_si256(zero, p0, 0x20), 0xFF);
@@ -459,7 +446,6 @@ mod simd_x86 {
             i += 8;
         }
 
-        // Reduce oor_v and extract carry
         let o128 = _mm_or_si128(_mm256_castsi256_si128(oor_v), _mm256_extracti128_si256(oor_v, 1));
         let o64 = _mm_or_si128(o128, _mm_srli_si128(o128, 8));
         let o32 = _mm_or_si128(o64, _mm_srli_si128(o64, 4));
@@ -467,7 +453,7 @@ mod simd_x86 {
         let mut l = _mm_cvtsi128_si32(_mm256_castsi256_si128(carry));
 
         while i < n {
-            l += zigzag_decode(*z_ptr.add(i));
+            l += *r_ptr.add(i);
             oor_s |= l;
             *d_ptr.add(i) = l as u16;
             i += 1;
@@ -478,37 +464,27 @@ mod simd_x86 {
 
     #[inline(never)]
     pub(super) unsafe fn horiz_prefix_sum_u16_sse2(
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         left: &mut i32,
         oor: &mut i32,
     ) {
-        let n = zz.len();
+        let n = res.len();
         debug_assert_eq!(n, dst.len());
-        let zero = _mm_setzero_si128();
-        let ones = _mm_set1_epi32(1);
         let bias32 = _mm_set1_epi32(0x8000);
         let sign16 = _mm_set1_epi16(i16::MIN);
         let mut carry = _mm_set1_epi32(*left);
         let mut oor_v = _mm_setzero_si128();
         let mut i = 0usize;
-        let z_ptr = zz.as_ptr();
+        let r_ptr = res.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 8 <= n {
-            let z0 = _mm_loadu_si128(z_ptr.add(i) as *const __m128i);
-            let d0 = _mm_xor_si128(
-                _mm_srli_epi32(z0, 1),
-                _mm_sub_epi32(zero, _mm_and_si128(z0, ones)),
-            );
+            let d0 = _mm_loadu_si128(r_ptr.add(i) as *const __m128i);
             let t0 = _mm_add_epi32(d0, _mm_slli_si128(d0, 4));
             let p0 = _mm_add_epi32(t0, _mm_slli_si128(t0, 8));
 
-            let z1 = _mm_loadu_si128(z_ptr.add(i + 4) as *const __m128i);
-            let d1 = _mm_xor_si128(
-                _mm_srli_epi32(z1, 1),
-                _mm_sub_epi32(zero, _mm_and_si128(z1, ones)),
-            );
+            let d1 = _mm_loadu_si128(r_ptr.add(i + 4) as *const __m128i);
             let t1 = _mm_add_epi32(d1, _mm_slli_si128(d1, 4));
             let p1 = _mm_add_epi32(t1, _mm_slli_si128(t1, 8));
 
@@ -532,7 +508,7 @@ mod simd_x86 {
         let mut l = _mm_cvtsi128_si32(carry);
 
         while i < n {
-            l += zigzag_decode(*z_ptr.add(i));
+            l += *r_ptr.add(i);
             oor_s |= l;
             *d_ptr.add(i) = l as u16;
             i += 1;
@@ -544,48 +520,38 @@ mod simd_x86 {
     #[inline]
     pub(super) fn temporal_add_u16(
         prev: &[u16],
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         oor: &mut i32,
     ) {
         if has_avx2() {
-            unsafe { temporal_add_u16_avx2(prev, zz, dst, oor) };
+            unsafe { temporal_add_u16_avx2(prev, res, dst, oor) };
         } else {
-            unsafe { temporal_add_u16_sse2(prev, zz, dst, oor) };
+            unsafe { temporal_add_u16_sse2(prev, res, dst, oor) };
         }
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn temporal_add_u16_avx2(
         prev: &[u16],
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         oor: &mut i32,
     ) {
-        let n = zz.len();
+        let n = res.len();
         debug_assert_eq!(n, prev.len());
         debug_assert_eq!(n, dst.len());
-        let zero = _mm256_setzero_si256();
-        let ones = _mm256_set1_epi32(1);
         let mut oor_v = _mm256_setzero_si256();
         let mut i = 0usize;
         let p_ptr = prev.as_ptr();
-        let z_ptr = zz.as_ptr();
+        let r_ptr = res.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 16 <= n {
             let p0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(i) as *const __m128i));
             let p1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(i + 8) as *const __m128i));
-            let z0 = _mm256_loadu_si256(z_ptr.add(i) as *const __m256i);
-            let z1 = _mm256_loadu_si256(z_ptr.add(i + 8) as *const __m256i);
-            let d0 = _mm256_xor_si256(
-                _mm256_srli_epi32(z0, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z0, ones)),
-            );
-            let d1 = _mm256_xor_si256(
-                _mm256_srli_epi32(z1, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z1, ones)),
-            );
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
+            let d1 = _mm256_loadu_si256(r_ptr.add(i + 8) as *const __m256i);
             let v0 = _mm256_add_epi32(p0, d0);
             let v1 = _mm256_add_epi32(p1, d1);
             oor_v = _mm256_or_si256(oor_v, _mm256_or_si256(v0, v1));
@@ -596,11 +562,7 @@ mod simd_x86 {
 
         while i + 8 <= n {
             let p0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(i) as *const __m128i));
-            let z0 = _mm256_loadu_si256(z_ptr.add(i) as *const __m256i);
-            let d0 = _mm256_xor_si256(
-                _mm256_srli_epi32(z0, 1),
-                _mm256_sub_epi32(zero, _mm256_and_si256(z0, ones)),
-            );
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
             let v0 = _mm256_add_epi32(p0, d0);
             oor_v = _mm256_or_si256(oor_v, v0);
             let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(v0, v0), 0xD8);
@@ -614,7 +576,7 @@ mod simd_x86 {
         let mut oor_s = *oor | _mm_cvtsi128_si32(o32);
 
         while i < n {
-            let v = *p_ptr.add(i) as i32 + zigzag_decode(*z_ptr.add(i));
+            let v = *p_ptr.add(i) as i32 + *r_ptr.add(i);
             oor_s |= v;
             *d_ptr.add(i) = v as u16;
             i += 1;
@@ -625,37 +587,28 @@ mod simd_x86 {
     #[inline(never)]
     pub(super) unsafe fn temporal_add_u16_sse2(
         prev: &[u16],
-        zz: &[u32],
+        res: &[i32],
         dst: &mut [u16],
         oor: &mut i32,
     ) {
-        let n = zz.len();
+        let n = res.len();
         debug_assert_eq!(n, prev.len());
         debug_assert_eq!(n, dst.len());
         let zero = _mm_setzero_si128();
-        let ones = _mm_set1_epi32(1);
         let bias32 = _mm_set1_epi32(0x8000);
         let sign16 = _mm_set1_epi16(i16::MIN);
         let mut oor_v = _mm_setzero_si128();
         let mut i = 0usize;
         let p_ptr = prev.as_ptr();
-        let z_ptr = zz.as_ptr();
+        let r_ptr = res.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 8 <= n {
             let p16 = _mm_loadu_si128(p_ptr.add(i) as *const __m128i);
             let p0 = _mm_unpacklo_epi16(p16, zero);
             let p1 = _mm_unpackhi_epi16(p16, zero);
-            let z0 = _mm_loadu_si128(z_ptr.add(i) as *const __m128i);
-            let z1 = _mm_loadu_si128(z_ptr.add(i + 4) as *const __m128i);
-            let d0 = _mm_xor_si128(
-                _mm_srli_epi32(z0, 1),
-                _mm_sub_epi32(zero, _mm_and_si128(z0, ones)),
-            );
-            let d1 = _mm_xor_si128(
-                _mm_srli_epi32(z1, 1),
-                _mm_sub_epi32(zero, _mm_and_si128(z1, ones)),
-            );
+            let d0 = _mm_loadu_si128(r_ptr.add(i) as *const __m128i);
+            let d1 = _mm_loadu_si128(r_ptr.add(i + 4) as *const __m128i);
             let v0 = _mm_add_epi32(p0, d0);
             let v1 = _mm_add_epi32(p1, d1);
             oor_v = _mm_or_si128(oor_v, _mm_or_si128(v0, v1));
@@ -672,7 +625,7 @@ mod simd_x86 {
         let mut oor_s = *oor | _mm_cvtsi128_si32(o32);
 
         while i < n {
-            let v = *p_ptr.add(i) as i32 + zigzag_decode(*z_ptr.add(i));
+            let v = *p_ptr.add(i) as i32 + *r_ptr.add(i);
             oor_s |= v;
             *d_ptr.add(i) = v as u16;
             i += 1;
@@ -1543,84 +1496,88 @@ mod simd_x86 {
     }
 
     // -------------------------------------------------------------------------
-    // Unzigzag u32 -> i16 bulk helpers (detects wide residuals >= 65536)
+    // Signed i32 -> i16 bulk pack helpers (detects wide residuals outside i16)
     // -------------------------------------------------------------------------
 
+    #[inline(always)]
+    fn fits_i16(d: i32) -> bool {
+        (d.wrapping_add(0x8000) & !0xFFFF) == 0
+    }
+
     #[target_feature(enable = "avx2")]
-    unsafe fn unzigzag_chunk_to_i16_avx2(src: &[u32], dst: &mut [i16]) -> bool {
+    unsafe fn pack_i32_to_i16_avx2(src: &[i32], dst: &mut [i16]) -> bool {
         let n = src.len();
         debug_assert_eq!(n, dst.len());
-        let zero = _mm256_setzero_si256();
-        let ones16 = _mm256_set1_epi16(1);
+        let bias32 = _mm256_set1_epi32(0x8000);
+        let hi_mask32 = _mm256_set1_epi32(!0xFFFFu32 as i32);
         let mut or_v = _mm256_setzero_si256();
         let mut i = 0usize;
         let s_ptr = src.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 16 <= n {
-            let z0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
-            let z1 = _mm256_loadu_si256(s_ptr.add(i + 8) as *const __m256i);
-            or_v = _mm256_or_si256(or_v, _mm256_or_si256(z0, z1));
-            let u16v = _mm256_permute4x64_epi64(_mm256_packus_epi32(z0, z1), 0xD8);
-            let res = _mm256_xor_si256(
-                _mm256_srli_epi16(u16v, 1),
-                _mm256_sub_epi16(zero, _mm256_and_si256(u16v, ones16)),
+            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+            let d1 = _mm256_loadu_si256(s_ptr.add(i + 8) as *const __m256i);
+            or_v = _mm256_or_si256(
+                or_v,
+                _mm256_or_si256(_mm256_add_epi32(d0, bias32), _mm256_add_epi32(d1, bias32)),
             );
-            _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, res);
+            let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+            _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, p16);
             i += 16;
         }
 
-        let o128 = _mm_or_si128(_mm256_castsi256_si128(or_v), _mm256_extracti128_si256(or_v, 1));
-        let o64 = _mm_or_si128(o128, _mm_srli_si128(o128, 8));
-        let o32 = _mm_or_si128(o64, _mm_srli_si128(o64, 4));
-        let mut or_s = _mm_cvtsi128_si32(o32) as u32;
+        if i + 8 <= n {
+            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+            or_v = _mm256_or_si256(or_v, _mm256_add_epi32(d0, bias32));
+            let p16 = _mm256_castsi256_si128(
+                _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
+            );
+            _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, p16);
+            i += 8;
+        }
 
+        let mut ok = _mm256_testz_si256(or_v, hi_mask32) != 0;
         while i < n {
-            let z = *s_ptr.add(i);
-            or_s |= z;
-            *d_ptr.add(i) = zigzag_decode(z) as i16;
+            let d = *s_ptr.add(i);
+            if !fits_i16(d) {
+                ok = false;
+            }
+            *d_ptr.add(i) = d as i16;
             i += 1;
         }
-        (or_s & !0xFFFF) == 0
+        ok
     }
 
     #[inline(never)]
-    unsafe fn unzigzag_chunk_to_i16_sse2(src: &[u32], dst: &mut [i16]) -> bool {
+    unsafe fn pack_i32_to_i16_sse2(src: &[i32], dst: &mut [i16]) -> bool {
         let n = src.len();
         debug_assert_eq!(n, dst.len());
-        let zero = _mm_setzero_si128();
-        let ones16 = _mm_set1_epi16(1);
         let bias32 = _mm_set1_epi32(0x8000);
-        let sign16 = _mm_set1_epi16(i16::MIN);
         let mut or_v = _mm_setzero_si128();
         let mut i = 0usize;
         let s_ptr = src.as_ptr();
         let d_ptr = dst.as_mut_ptr();
 
         while i + 8 <= n {
-            let z0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
-            let z1 = _mm_loadu_si128(s_ptr.add(i + 4) as *const __m128i);
-            or_v = _mm_or_si128(or_v, _mm_or_si128(z0, z1));
-            let u16v = _mm_xor_si128(
-                _mm_packs_epi32(_mm_sub_epi32(z0, bias32), _mm_sub_epi32(z1, bias32)),
-                sign16,
+            let d0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
+            let d1 = _mm_loadu_si128(s_ptr.add(i + 4) as *const __m128i);
+            or_v = _mm_or_si128(
+                or_v,
+                _mm_or_si128(_mm_add_epi32(d0, bias32), _mm_add_epi32(d1, bias32)),
             );
-            let res = _mm_xor_si128(
-                _mm_srli_epi16(u16v, 1),
-                _mm_sub_epi16(zero, _mm_and_si128(u16v, ones16)),
-            );
-            _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, res);
+            _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, _mm_packs_epi32(d0, d1));
             i += 8;
         }
 
         let o64 = _mm_or_si128(or_v, _mm_srli_si128(or_v, 8));
         let o32 = _mm_or_si128(o64, _mm_srli_si128(o64, 4));
-        let mut or_s = _mm_cvtsi128_si32(o32) as u32;
+        let mut or_s = _mm_cvtsi128_si32(o32);
 
         while i < n {
-            let z = *s_ptr.add(i);
-            or_s |= z;
-            *d_ptr.add(i) = zigzag_decode(z) as i16;
+            let d = *s_ptr.add(i);
+            or_s |= d.wrapping_add(0x8000);
+            *d_ptr.add(i) = d as i16;
             i += 1;
         }
         (or_s & !0xFFFF) == 0
@@ -1715,19 +1672,15 @@ mod simd_x86 {
                 while filled < total {
                     let chunk = cursor.take_chunk(total - filled)?;
                     if let Some(ref mut wbuf) = wide_opt {
-                        for &z in chunk {
-                            wbuf.push(zigzag_decode(z));
-                        }
+                        wbuf.extend_from_slice(chunk);
                     } else if !unsafe {
-                        unzigzag_chunk_to_i16_avx2(chunk, &mut strip_res[filled..filled + chunk.len()])
+                        pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + chunk.len()])
                     } {
                         let mut wbuf = Vec::with_capacity(total);
                         for &v in &strip_res[..filled] {
                             wbuf.push(v as i32);
                         }
-                        for &z in chunk {
-                            wbuf.push(zigzag_decode(z));
-                        }
+                        wbuf.extend_from_slice(chunk);
                         wide_opt = Some(wbuf);
                     }
                     filled += chunk.len();
@@ -1750,20 +1703,18 @@ mod simd_x86 {
                 while filled < total {
                     let chunk = cursor.take_chunk(total - filled)?;
                     if let Some(ref mut wbuf) = wide_opt {
-                        for &z in chunk {
-                            wbuf.push(zigzag_decode(z));
-                        }
+                        wbuf.extend_from_slice(chunk);
                     } else {
                         let ok = if avx2 {
                             unsafe {
-                                unzigzag_chunk_to_i16_avx2(
+                                pack_i32_to_i16_avx2(
                                     chunk,
                                     &mut strip_res[filled..filled + chunk.len()],
                                 )
                             }
                         } else {
                             unsafe {
-                                unzigzag_chunk_to_i16_sse2(
+                                pack_i32_to_i16_sse2(
                                     chunk,
                                     &mut strip_res[filled..filled + chunk.len()],
                                 )
@@ -1774,9 +1725,7 @@ mod simd_x86 {
                             for &v in &strip_res[..filled] {
                                 wbuf.push(v as i32);
                             }
-                            for &z in chunk {
-                                wbuf.push(zigzag_decode(z));
-                            }
+                            wbuf.extend_from_slice(chunk);
                             wide_opt = Some(wbuf);
                         }
                     }
@@ -2131,7 +2080,7 @@ mod simd_x86 {
         (ok, fc, sources)
     }
 
-    /// AVX2 branchless masked-row residual expander (inlined 0xFF bulk unzigzag + PSHUFB mixed-byte scatter).
+    /// AVX2 branchless masked-row residual expander (inlined 0xFF bulk i32->i16 pack + PSHUFB mixed-byte scatter).
     #[target_feature(enable = "avx2")]
     unsafe fn expand_masked_row_residuals_avx2(
         cursor: &mut ResidualCursor<'_>,
@@ -2142,9 +2091,7 @@ mod simd_x86 {
         let n_bytes = row_m.len();
         let mut wide_opt: Option<Vec<i32>> = None;
         let zero256 = _mm256_setzero_si256();
-        let ones16_256 = _mm256_set1_epi16(1);
-        let zero128 = _mm_setzero_si128();
-        let ones16_128 = _mm_set1_epi16(1);
+        let bias32 = _mm256_set1_epi32(0x8000);
         let hi_mask32 = _mm256_set1_epi32(!0xFFFFu32 as i32);
         let d_ptr = dst_i16.as_mut_ptr();
         let mut cb = 0usize;
@@ -2176,47 +2123,41 @@ mod simd_x86 {
                     let chunk = cursor.take_chunk(end - off)?;
                     let clen = chunk.len();
                     if let Some(ref mut w) = wide_opt {
-                        for (i, &z) in chunk.iter().enumerate() {
-                            w[off + i] = zigzag_decode(z);
-                        }
+                        w[off..off + clen].copy_from_slice(chunk);
                     } else {
-                        // Inlined AVX2 bulk unzigzag (zero vzeroupper / call overhead!)
                         let s_ptr = chunk.as_ptr();
                         let mut or_v = zero256;
                         let mut i = 0usize;
                         while i + 16 <= clen {
-                            let z0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
-                            let z1 = _mm256_loadu_si256(s_ptr.add(i + 8) as *const __m256i);
-                            or_v = _mm256_or_si256(or_v, _mm256_or_si256(z0, z1));
-                            let u16v =
-                                _mm256_permute4x64_epi64(_mm256_packus_epi32(z0, z1), 0xD8);
-                            let res = _mm256_xor_si256(
-                                _mm256_srli_epi16(u16v, 1),
-                                _mm256_sub_epi16(zero256, _mm256_and_si256(u16v, ones16_256)),
+                            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+                            let d1 = _mm256_loadu_si256(s_ptr.add(i + 8) as *const __m256i);
+                            or_v = _mm256_or_si256(
+                                or_v,
+                                _mm256_or_si256(
+                                    _mm256_add_epi32(d0, bias32),
+                                    _mm256_add_epi32(d1, bias32),
+                                ),
                             );
-                            _mm256_storeu_si256(d_ptr.add(off + i) as *mut __m256i, res);
+                            let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+                            _mm256_storeu_si256(d_ptr.add(off + i) as *mut __m256i, p16);
                             i += 16;
                         }
                         if i + 8 <= clen {
-                            let z0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
-                            or_v = _mm256_or_si256(or_v, z0);
-                            let u16v = _mm256_castsi256_si128(
-                                _mm256_permute4x64_epi64(_mm256_packus_epi32(z0, z0), 0xD8),
+                            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+                            or_v = _mm256_or_si256(or_v, _mm256_add_epi32(d0, bias32));
+                            let p16 = _mm256_castsi256_si128(
+                                _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
                             );
-                            let res = _mm_xor_si128(
-                                _mm_srli_epi16(u16v, 1),
-                                _mm_sub_epi16(zero128, _mm_and_si128(u16v, ones16_128)),
-                            );
-                            _mm_storeu_si128(d_ptr.add(off + i) as *mut __m128i, res);
+                            _mm_storeu_si128(d_ptr.add(off + i) as *mut __m128i, p16);
                             i += 8;
                         }
                         let mut wide = _mm256_testz_si256(or_v, hi_mask32) == 0;
                         while i < clen {
-                            let z = *s_ptr.add(i);
-                            if (z & !0xFFFF) != 0 {
+                            let d = *s_ptr.add(i);
+                            if !fits_i16(d) {
                                 wide = true;
                             }
-                            *d_ptr.add(off + i) = zigzag_decode(z) as i16;
+                            *d_ptr.add(off + i) = d as i16;
                             i += 1;
                         }
                         if wide {
@@ -2224,9 +2165,7 @@ mod simd_x86 {
                             for (dst_s, &src_s) in w[..off].iter_mut().zip(&dst_i16[..off]) {
                                 *dst_s = src_s as i32;
                             }
-                            for (j, &z) in chunk.iter().enumerate() {
-                                w[off + j] = zigzag_decode(z);
-                            }
+                            w[off..off + clen].copy_from_slice(chunk);
                             wide_opt = Some(w);
                         }
                     }
@@ -2239,19 +2178,15 @@ mod simd_x86 {
             let c_base = cb << 3;
             let cnt = mb.count_ones() as usize;
             if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
-                let z = _mm256_loadu_si256(cursor.buf.as_ptr().add(cursor.pos) as *const __m256i);
-                if _mm256_testz_si256(z, hi_mask32) != 0 {
-                    let u16v = _mm256_castsi256_si128(
-                        _mm256_permute4x64_epi64(_mm256_packus_epi32(z, z), 0xD8),
-                    );
-                    let res = _mm_xor_si128(
-                        _mm_srli_epi16(u16v, 1),
-                        _mm_sub_epi16(zero128, _mm_and_si128(u16v, ones16_128)),
+                let d = _mm256_loadu_si256(cursor.buf.as_ptr().add(cursor.pos) as *const __m256i);
+                if _mm256_testz_si256(_mm256_add_epi32(d, bias32), hi_mask32) != 0 {
+                    let p16 = _mm256_castsi256_si128(
+                        _mm256_permute4x64_epi64(_mm256_packs_epi32(d, d), 0xD8),
                     );
                     let shuf = _mm_loadu_si128(
                         EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr() as *const __m128i,
                     );
-                    let scattered = _mm_shuffle_epi8(res, shuf);
+                    let scattered = _mm_shuffle_epi8(p16, shuf);
                     _mm_storeu_si128(d_ptr.add(c_base) as *mut __m128i, scattered);
                     cursor.pos += cnt;
                     cb += 1;
@@ -2265,7 +2200,7 @@ mod simd_x86 {
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
-                    w[c_base + bit] = zigzag_decode(cursor.next_zz()?);
+                    w[c_base + bit] = cursor.next_res()?;
                     bits &= bits - 1;
                 }
             } else {
@@ -2273,25 +2208,25 @@ mod simd_x86 {
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
-                    let z = cursor.next_zz()?;
-                    if (z & !0xFFFF) != 0 {
+                    let d = cursor.next_res()?;
+                    if !fits_i16(d) {
                         let mut w = vec![0i32; width];
                         for (dst_s, &src_s) in
                             w[..(c_base + 8)].iter_mut().zip(&dst_i16[..(c_base + 8)])
                         {
                             *dst_s = src_s as i32;
                         }
-                        w[c_base + bit] = zigzag_decode(z);
+                        w[c_base + bit] = d;
                         bits &= bits - 1;
                         while bits != 0 {
                             let b2 = bits.trailing_zeros() as usize;
-                            w[c_base + b2] = zigzag_decode(cursor.next_zz()?);
+                            w[c_base + b2] = cursor.next_res()?;
                             bits &= bits - 1;
                         }
                         wide_opt = Some(w);
                         break;
                     }
-                    *d_ptr.add(c_base + bit) = zigzag_decode(z) as i16;
+                    *d_ptr.add(c_base + bit) = d as i16;
                     bits &= bits - 1;
                 }
             }
@@ -2302,7 +2237,7 @@ mod simd_x86 {
     }
 
     /// Expand one masked row's residuals from `cursor` into `dst_i16[0..width]` (0 at invalid pixels).
-    /// Returns `Ok(None)` if all fit in `i16`, or `Ok(Some(wide_row))` if any residual >= 65536.
+    /// Returns `Ok(None)` if all fit in `i16`, or `Ok(Some(wide_row))` if any residual falls outside `i16`.
     fn expand_masked_row_residuals(
         cursor: &mut ResidualCursor<'_>,
         row_m: &[u8],
@@ -2344,27 +2279,17 @@ mod simd_x86 {
                     let chunk = cursor.take_chunk(end - off)?;
                     let clen = chunk.len();
                     if let Some(ref mut w) = wide_opt {
-                        for (i, &z) in chunk.iter().enumerate() {
-                            w[off + i] = zigzag_decode(z);
-                        }
+                        w[off..off + clen].copy_from_slice(chunk);
                     } else {
-                        let ok = if avx2 {
-                            unsafe {
-                                unzigzag_chunk_to_i16_avx2(chunk, &mut dst_i16[off..off + clen])
-                            }
-                        } else {
-                            unsafe {
-                                unzigzag_chunk_to_i16_sse2(chunk, &mut dst_i16[off..off + clen])
-                            }
+                        let ok = unsafe {
+                            pack_i32_to_i16_sse2(chunk, &mut dst_i16[off..off + clen])
                         };
                         if !ok {
                             let mut w = vec![0i32; width];
                             for i in 0..off {
                                 w[i] = dst_i16[i] as i32;
                             }
-                            for (i, &z) in chunk.iter().enumerate() {
-                                w[off + i] = zigzag_decode(z);
-                            }
+                            w[off..off + clen].copy_from_slice(chunk);
                             wide_opt = Some(w);
                         }
                     }
@@ -2377,21 +2302,20 @@ mod simd_x86 {
             let c_base = cb << 3;
             let cnt = mb.count_ones() as usize;
             if wide_opt.is_none() && cursor.pos + cnt <= cursor.len {
-                // Fast buffered path: zero refill checks, single wide check per byte!
                 dst_i16[c_base..c_base + 8].fill(0);
                 let src = &cursor.buf[cursor.pos..cursor.pos + cnt];
-                let mut or_z = 0u32;
+                let mut or_b = 0i32;
                 let mut bits = mb;
                 let mut k = 0usize;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
-                    let z = src[k];
-                    or_z |= z;
-                    dst_i16[c_base + bit] = zigzag_decode(z) as i16;
+                    let d = src[k];
+                    or_b |= d.wrapping_add(0x8000);
+                    dst_i16[c_base + bit] = d as i16;
                     k += 1;
                     bits &= bits - 1;
                 }
-                if (or_z & !0xFFFF) != 0 {
+                if (or_b & !0xFFFF) != 0 {
                     let mut w = vec![0i32; width];
                     for i in 0..c_base {
                         w[i] = dst_i16[i] as i32;
@@ -2400,7 +2324,7 @@ mod simd_x86 {
                     let mut k2 = 0usize;
                     while bits2 != 0 {
                         let bit = bits2.trailing_zeros() as usize;
-                        w[c_base + bit] = zigzag_decode(src[k2]);
+                        w[c_base + bit] = src[k2];
                         k2 += 1;
                         bits2 &= bits2 - 1;
                     }
@@ -2416,7 +2340,7 @@ mod simd_x86 {
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
-                    w[c_base + bit] = zigzag_decode(cursor.next_zz()?);
+                    w[c_base + bit] = cursor.next_res()?;
                     bits &= bits - 1;
                 }
             } else {
@@ -2424,23 +2348,23 @@ mod simd_x86 {
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
-                    let z = cursor.next_zz()?;
-                    if (z & !0xFFFF) != 0 {
+                    let d = cursor.next_res()?;
+                    if !fits_i16(d) {
                         let mut w = vec![0i32; width];
                         for i in 0..(c_base + 8) {
                             w[i] = dst_i16[i] as i32;
                         }
-                        w[c_base + bit] = zigzag_decode(z);
+                        w[c_base + bit] = d;
                         bits &= bits - 1;
                         while bits != 0 {
                             let b2 = bits.trailing_zeros() as usize;
-                            w[c_base + b2] = zigzag_decode(cursor.next_zz()?);
+                            w[c_base + b2] = cursor.next_res()?;
                             bits &= bits - 1;
                         }
                         wide_opt = Some(w);
                         break;
                     }
-                    dst_i16[c_base + bit] = zigzag_decode(z) as i16;
+                    dst_i16[c_base + bit] = d as i16;
                     bits &= bits - 1;
                 }
             }
@@ -3177,11 +3101,11 @@ mod simd_x86 {
 
 #[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
 #[inline(always)]
-fn horiz_prefix_sum_u16_scalar(zz: &[u32], dst: &mut [u16], left: &mut i32, oor: &mut i32) {
+fn horiz_prefix_sum_u16_scalar(res: &[i32], dst: &mut [u16], left: &mut i32, oor: &mut i32) {
     let mut l = *left;
     let mut o = *oor;
-    for (&z, slot) in zz.iter().zip(dst.iter_mut()) {
-        l += zigzag_decode(z);
+    for (&d, slot) in res.iter().zip(dst.iter_mut()) {
+        l += d;
         o |= l;
         *slot = l as u16;
     }
@@ -3191,10 +3115,10 @@ fn horiz_prefix_sum_u16_scalar(zz: &[u32], dst: &mut [u16], left: &mut i32, oor:
 
 #[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
 #[inline(always)]
-fn temporal_add_u16_scalar(prev: &[u16], zz: &[u32], dst: &mut [u16], oor: &mut i32) {
+fn temporal_add_u16_scalar(prev: &[u16], res: &[i32], dst: &mut [u16], oor: &mut i32) {
     let mut o = *oor;
-    for ((&p, &z), slot) in prev.iter().zip(zz.iter()).zip(dst.iter_mut()) {
-        let v = p as i32 + zigzag_decode(z);
+    for ((&p, &d), slot) in prev.iter().zip(res.iter()).zip(dst.iter_mut()) {
+        let v = p as i32 + d;
         o |= v;
         *slot = v as u16;
     }
@@ -3211,12 +3135,12 @@ fn horiz_prefix_sum_row_stream(
     let mut off = 0usize;
     let n = dst.len();
     while off < n {
-        let zz = cursor.take_chunk(n - off)?;
-        let len = zz.len();
+        let res = cursor.take_chunk(n - off)?;
+        let len = res.len();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        simd_x86::horiz_prefix_sum_u16(zz, &mut dst[off..off + len], left, oor);
+        simd_x86::horiz_prefix_sum_u16(res, &mut dst[off..off + len], left, oor);
         #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        horiz_prefix_sum_u16_scalar(zz, &mut dst[off..off + len], left, oor);
+        horiz_prefix_sum_u16_scalar(res, &mut dst[off..off + len], left, oor);
         off += len;
     }
     Ok(())
@@ -3232,12 +3156,12 @@ fn temporal_add_row_stream(
     let mut off = 0usize;
     let n = dst.len();
     while off < n {
-        let zz = cursor.take_chunk(n - off)?;
-        let len = zz.len();
+        let res = cursor.take_chunk(n - off)?;
+        let len = res.len();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        simd_x86::temporal_add_u16(&prev[off..off + len], zz, &mut dst[off..off + len], oor);
+        simd_x86::temporal_add_u16(&prev[off..off + len], res, &mut dst[off..off + len], oor);
         #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        temporal_add_u16_scalar(&prev[off..off + len], zz, &mut dst[off..off + len], oor);
+        temporal_add_u16_scalar(&prev[off..off + len], res, &mut dst[off..off + len], oor);
         off += len;
     }
     Ok(())
@@ -3257,24 +3181,24 @@ fn reconstruct_med2d_unmasked_row_scalar(
     let mut o = *oor;
 
     let mut up_left = prev[0] as i32;
-    let mut left = up_left + zigzag_decode(cursor.next_zz()?);
+    let mut left = up_left + cursor.next_res()?;
     o |= left;
     cur[0] = left as u16;
 
     let mut c = 1usize;
     while c < width {
-        let zz = cursor.take_chunk(width - c)?;
-        let ps = &prev[c..c + zz.len()];
-        let cs = &mut cur[c..c + zz.len()];
-        for k in 0..zz.len() {
+        let res = cursor.take_chunk(width - c)?;
+        let ps = &prev[c..c + res.len()];
+        let cs = &mut cur[c..c + res.len()];
+        for k in 0..res.len() {
             let up = ps[k] as i32;
-            let val = med2d(left, up, up_left) + zigzag_decode(zz[k]);
+            let val = med2d(left, up, up_left) + res[k];
             o |= val;
             cs[k] = val as u16;
             left = val;
             up_left = up;
         }
-        c += zz.len();
+        c += res.len();
     }
     *oor = o;
     Ok(())
@@ -3308,7 +3232,7 @@ fn reconstruct_med2d_masked_row_scalar(
         let c_in = cb > 0 && (m[prev_byte_off + cb - 1] & 0x80) != 0;
 
         if mb == 0xFF && pmb == 0xFF && a_in && c_in {
-            let zs = cursor.next_8()?;
+            let ds = cursor.next_8()?;
             let (top_half, cur_half) = frame.split_at_mut(row_off);
             let prev_row = &top_half[row_off - width..];
             let mut left = cur_half[c_base - 1] as i32;
@@ -3317,7 +3241,7 @@ fn reconstruct_med2d_masked_row_scalar(
             let cs = &mut cur_half[c_base..c_base + 8];
             for k in 0..8 {
                 let up = ps[k] as i32;
-                let val = med2d(left, up, up_left) + zigzag_decode(zs[k]);
+                let val = med2d(left, up, up_left) + ds[k];
                 o |= val;
                 cs[k] = val as u16;
                 left = val;
@@ -3359,7 +3283,7 @@ fn reconstruct_med2d_masked_row_scalar(
                     } else {
                         last_valid
                     };
-                    let val = pred + zigzag_decode(cursor.next_zz()?);
+                    let val = pred + cursor.next_res()?;
                     o |= val;
                     frame[row_off + c_base + bit] = val as u16;
                     if !saw_first {
@@ -4102,8 +4026,8 @@ pub(crate) fn predict_pframe_encode(
 }
 
 #[inline(always)]
-fn reconstruct_u16(pred: i32, zz: u32) -> Result<u16, DepthError> {
-    let val = pred + zigzag_decode(zz);
+fn reconstruct_u16(pred: i32, delta: i32) -> Result<u16, DepthError> {
+    let val = pred + delta;
     if (val & !0xFFFF) != 0 {
         return Err(DepthError::CorruptStream(
             "reconstructed pixel out of u16 range",
@@ -4196,7 +4120,7 @@ pub(crate) fn reconstruct_intra_stream(
                         let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
-                            left += zigzag_decode(cursor.next_zz()?);
+                            left += cursor.next_res()?;
                             oor |= left;
                             frame[row_off + c_base + bit] = left as u16;
                             if !saw_first {
@@ -4216,7 +4140,7 @@ pub(crate) fn reconstruct_intra_stream(
                     for c in 0..width {
                         let idx = row_off + c;
                         if mask_is_valid(m, idx) {
-                            left += zigzag_decode(cursor.next_zz()?);
+                            left += cursor.next_res()?;
                             oor |= left;
                             frame[idx] = left as u16;
                             if !saw_first {
@@ -4248,7 +4172,7 @@ pub(crate) fn reconstruct_intra_stream(
                             } else {
                                 last_valid
                             };
-                            let val = pred + zigzag_decode(cursor.next_zz()?);
+                            let val = pred + cursor.next_res()?;
                             oor |= val;
                             frame[c] = val as u16;
                             if !saw_first {
@@ -4297,7 +4221,7 @@ pub(crate) fn reconstruct_intra_stream(
                         let idx = row_off + c;
                         if mask_is_valid(m, idx) {
                             let pred = med2d_masked(&frame, m, width, r, c, last_valid);
-                            let val = pred + zigzag_decode(cursor.next_zz()?);
+                            let val = pred + cursor.next_res()?;
                             oor |= val;
                             frame[idx] = val as u16;
                             if !saw_first {
@@ -4444,7 +4368,7 @@ pub(crate) fn reconstruct_pframe_stream(
                         let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
-                            left += zigzag_decode(cursor.next_zz()?);
+                            left += cursor.next_res()?;
                             oor |= left;
                             frame[row_off + c_base + bit] = left as u16;
                             if !saw_first {
@@ -4518,7 +4442,7 @@ pub(crate) fn reconstruct_pframe_stream(
                             } else {
                                 last_valid
                             };
-                            let val = pred + zigzag_decode(cursor.next_zz()?);
+                            let val = pred + cursor.next_res()?;
                             oor |= val;
                             frame[idx] = val as u16;
                             if !saw_first {
@@ -4548,7 +4472,7 @@ pub(crate) fn reconstruct_pframe_stream(
                 continue;
             }
 
-            let z = cursor.next_zz()?;
+            let d = cursor.next_res()?;
             let pred = if is_temporal
                 && match prev_mask {
                     None => true,
@@ -4578,7 +4502,7 @@ pub(crate) fn reconstruct_pframe_stream(
                 last_valid
             };
 
-            let v = reconstruct_u16(pred, z)?;
+            let v = reconstruct_u16(pred, d)?;
             frame[idx] = v;
             let x = v as i32;
             if !saw_first {
@@ -4801,7 +4725,7 @@ mod tests {
                     let mut pfor_bytes = Vec::new();
                     crate::pfor::encode_pfor_residuals(&got_zz, &mut pfor_bytes);
                     let mut lut = [0u32; RANS_LUT_LEN];
-                    let mut chunk = [0u32; STREAM_CHUNK];
+                    let mut chunk = [0i32; STREAM_CHUNK];
                     let mut cursor = ResidualCursor::new(&pfor_bytes, got_zz.len(), false, &mut lut, &mut chunk).unwrap();
                     let dec0 = reconstruct_intra_stream(&mut cursor, m0, w, h, zero_val, use_med2d).unwrap();
                     cursor.finish().unwrap();
@@ -4851,7 +4775,7 @@ mod tests {
                     let mut pfor_bytes = Vec::new();
                     crate::pfor::encode_pfor_residuals(&bad_zz, &mut pfor_bytes);
                     let mut lut = [0u32; RANS_LUT_LEN];
-                    let mut chunk = [0u32; STREAM_CHUNK];
+                    let mut chunk = [0i32; STREAM_CHUNK];
                     let mut cursor = ResidualCursor::new(&pfor_bytes, bad_zz.len(), false, &mut lut, &mut chunk).unwrap();
                     let res = reconstruct_intra_stream(&mut cursor, m, w, h, 0, use_med2d);
                     assert!(
@@ -4893,22 +4817,25 @@ mod tests {
         unsafe { simd_x86::emit_temporal_row_sse2(&cur[..w], &prev[..w], &mut s2_tvec) };
         assert_eq!(s2_tvec, sc_tvec);
 
+        let sc_h_i32: Vec<i32> = sc_h.iter().map(|&z| zigzag_decode(z)).collect();
+        let sc_t_i32: Vec<i32> = sc_tvec.iter().map(|&z| zigzag_decode(z)).collect();
+
         let mut out_sc = vec![0u16; w];
         let mut out_s2 = vec![0u16; w];
         let (mut l1, mut o1) = (1234i32, 0i32);
         let (mut l2, mut o2) = (1234i32, 0i32);
-        horiz_prefix_sum_u16_scalar(&sc_h, &mut out_sc, &mut l1, &mut o1);
-        unsafe { simd_x86::horiz_prefix_sum_u16_sse2(&sc_h, &mut out_s2, &mut l2, &mut o2) };
+        horiz_prefix_sum_u16_scalar(&sc_h_i32, &mut out_sc, &mut l1, &mut o1);
+        unsafe { simd_x86::horiz_prefix_sum_u16_sse2(&sc_h_i32, &mut out_s2, &mut l2, &mut o2) };
         assert_eq!(out_s2, cur[..w]);
         assert_eq!((out_s2, l2), (out_sc, l1));
         assert_eq!(o2 & !0xFFFF, 0);
 
         let mut tout_sc = vec![0u16; w];
         let mut to1 = 0i32;
-        temporal_add_u16_scalar(&prev[..w], &sc_tvec, &mut tout_sc, &mut to1);
+        temporal_add_u16_scalar(&prev[..w], &sc_t_i32, &mut tout_sc, &mut to1);
         let mut tout_s2 = vec![0u16; w];
         let mut to2 = 0i32;
-        unsafe { simd_x86::temporal_add_u16_sse2(&prev[..w], &sc_tvec, &mut tout_s2, &mut to2) };
+        unsafe { simd_x86::temporal_add_u16_sse2(&prev[..w], &sc_t_i32, &mut tout_s2, &mut to2) };
         assert_eq!(tout_s2, tout_sc);
         assert_eq!(tout_s2, cur[..w]);
         assert_eq!(to2 & !0xFFFF, 0);
