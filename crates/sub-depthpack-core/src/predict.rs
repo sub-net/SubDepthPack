@@ -1,11 +1,102 @@
 //! Stages 2 & 3: Optional quantization, adaptive I/P-scan temporal prediction,
-//! spatial predictors (Horizontal Delta & 2D MED), and ZigZag residual mapping.
+//! spatial predictors (Horizontal Delta & branchless 2D MED), and streaming reconstruction.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::mask::mask_is_valid;
+use crate::pfor::PforResidualDecoder;
+use crate::rans::RansResidualDecoder;
 use crate::types::DepthError;
+
+/// Stack chunk size for streaming residual decoding (multiple of both 128 and 4; 4 KiB L1-resident).
+const STREAM_CHUNK: usize = 1024;
+
+/// Unified streaming ZigZag residual cursor (zero large heap allocations).
+pub(crate) struct ResidualCursor<'a> {
+    inner: ResidualInner<'a>,
+    buf: [u32; STREAM_CHUNK],
+    pos: usize,
+    len: usize,
+}
+
+enum ResidualInner<'a> {
+    Pfor(PforResidualDecoder<'a>),
+    Rans(RansResidualDecoder<'a>),
+}
+
+impl<'a> ResidualCursor<'a> {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        valid_count: usize,
+        uses_recoil_rans: bool,
+    ) -> Result<Self, DepthError> {
+        let inner = if uses_recoil_rans {
+            ResidualInner::Rans(RansResidualDecoder::new(bytes, valid_count)?)
+        } else {
+            ResidualInner::Pfor(PforResidualDecoder::new(bytes, valid_count)?)
+        };
+        Ok(Self {
+            inner,
+            buf: [0u32; STREAM_CHUNK],
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    #[inline(never)]
+    fn refill(&mut self) -> Result<usize, DepthError> {
+        self.pos = 0;
+        let n = match &mut self.inner {
+            ResidualInner::Pfor(d) => d.decode_chunk(&mut self.buf)?,
+            ResidualInner::Rans(d) => d.decode_chunk(&mut self.buf)?,
+        };
+        self.len = n;
+        Ok(n)
+    }
+
+    #[inline(always)]
+    fn next_zz(&mut self) -> Result<u32, DepthError> {
+        if self.pos == self.len && self.refill()? == 0 {
+            return Err(DepthError::CorruptStream("residual underflow"));
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    /// Borrow a contiguous slice of `n` residuals when available in the current chunk,
+    /// otherwise copy into `tmp` via `next_zz`.
+    #[inline(always)]
+    fn next_8(&mut self) -> Result<[u32; 8], DepthError> {
+        if self.pos + 8 <= self.len {
+            let s = &self.buf[self.pos..self.pos + 8];
+            self.pos += 8;
+            Ok([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else {
+            Ok([
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+                self.next_zz()?,
+            ])
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), DepthError> {
+        if self.pos != self.len {
+            return Err(DepthError::CorruptStream("unconsumed buffered residuals"));
+        }
+        match self.inner {
+            ResidualInner::Pfor(d) => d.finish(),
+            ResidualInner::Rans(d) => d.finish(),
+        }
+    }
+}
 
 /// Signed `i32` residual to unsigned ZigZag `u32`.
 #[inline(always)]
@@ -90,17 +181,12 @@ pub(crate) fn dequantize_frame_in_place(
     }
 }
 
-/// JPEG-LS / LOCO-I Median Edge Detector.
+/// Branchless JPEG-LS / LOCO-I Median Edge Detector: `clamp(a + b - c, min(a, b), max(a, b))`.
 #[inline(always)]
 fn med2d(a: i32, b: i32, c: i32) -> i32 {
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    if c >= hi {
-        lo
-    } else if c <= lo {
-        hi
-    } else {
-        a + b - c
-    }
+    let lo = a.min(b);
+    let hi = a.max(b);
+    (a + b - c).clamp(lo, hi)
 }
 
 #[inline(always)]
@@ -157,7 +243,6 @@ pub(crate) fn intra_sar(
             }
         }
         (None, true) => {
-            // Row 0
             let row0 = &frame[0..width];
             sar += row0[0] as u64;
             for c in 1..width {
@@ -167,9 +252,14 @@ pub(crate) fn intra_sar(
                 let prev = &frame[(r - 1) * width..r * width];
                 let cur = &frame[r * width..(r + 1) * width];
                 sar += (cur[0] as i32 - prev[0] as i32).unsigned_abs() as u64;
+                let mut left = cur[0] as i32;
+                let mut up_left = prev[0] as i32;
                 for c in 1..width {
-                    let pred = med2d(cur[c - 1] as i32, prev[c] as i32, prev[c - 1] as i32);
-                    sar += (cur[c] as i32 - pred).unsigned_abs() as u64;
+                    let up = prev[c] as i32;
+                    let x = cur[c] as i32;
+                    sar += (x - med2d(left, up, up_left)).unsigned_abs() as u64;
+                    left = x;
+                    up_left = up;
                 }
             }
         }
@@ -253,47 +343,136 @@ pub(crate) fn predict_intra_encode(
                 let prev = &frame[(r - 1) * width..r * width];
                 let cur = &frame[r * width..(r + 1) * width];
                 zz_out.push(zigzag_encode(cur[0] as i32 - prev[0] as i32));
+                let mut left = cur[0] as i32;
+                let mut up_left = prev[0] as i32;
                 for c in 1..width {
-                    let pred = med2d(cur[c - 1] as i32, prev[c] as i32, prev[c - 1] as i32);
-                    zz_out.push(zigzag_encode(cur[c] as i32 - pred));
+                    let up = prev[c] as i32;
+                    let x = cur[c] as i32;
+                    zz_out.push(zigzag_encode(x - med2d(left, up, up_left)));
+                    left = x;
+                    up_left = up;
                 }
             }
         }
         (Some(m), false) => {
+            let byte_aligned = (width & 7) == 0;
             for r in 0..height {
                 let row_off = r * width;
                 let mut left = prev_row_first;
                 let mut saw_first = false;
-                for c in 0..width {
-                    let idx = row_off + c;
-                    if mask_is_valid(m, idx) {
-                        let x = frame[idx] as i32;
-                        zz_out.push(zigzag_encode(x - left));
-                        if !saw_first {
-                            prev_row_first = x;
-                            saw_first = true;
+                if byte_aligned {
+                    let row_byte_off = row_off >> 3;
+                    for cb in 0..(width >> 3) {
+                        let mb = m[row_byte_off + cb];
+                        if mb == 0 {
+                            continue;
                         }
-                        left = x;
+                        let c_base = cb * 8;
+                        if mb == 0xFF {
+                            let row_slice = &frame[row_off + c_base..row_off + c_base + 8];
+                            if !saw_first {
+                                prev_row_first = row_slice[0] as i32;
+                                saw_first = true;
+                            }
+                            for &v in row_slice {
+                                let x = v as i32;
+                                zz_out.push(zigzag_encode(x - left));
+                                left = x;
+                            }
+                        } else {
+                            for bit in 0..8 {
+                                if ((mb >> bit) & 1) != 0 {
+                                    let x = frame[row_off + c_base + bit] as i32;
+                                    zz_out.push(zigzag_encode(x - left));
+                                    if !saw_first {
+                                        prev_row_first = x;
+                                        saw_first = true;
+                                    }
+                                    left = x;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..width {
+                        let idx = row_off + c;
+                        if mask_is_valid(m, idx) {
+                            let x = frame[idx] as i32;
+                            zz_out.push(zigzag_encode(x - left));
+                            if !saw_first {
+                                prev_row_first = x;
+                                saw_first = true;
+                            }
+                            left = x;
+                        }
                     }
                 }
             }
         }
         (Some(m), true) => {
+            let byte_aligned = (width & 7) == 0;
             for r in 0..height {
                 let row_off = r * width;
                 let mut last_valid = prev_row_first;
                 let mut saw_first = false;
-                for c in 0..width {
-                    let idx = row_off + c;
-                    if mask_is_valid(m, idx) {
-                        let x = frame[idx] as i32;
-                        let pred = med2d_masked(frame, m, width, r, c, last_valid);
-                        zz_out.push(zigzag_encode(x - pred));
-                        if !saw_first {
-                            prev_row_first = x;
-                            saw_first = true;
+                if byte_aligned {
+                    let row_byte_off = row_off >> 3;
+                    let prev_byte_off = if r > 0 { (row_off - width) >> 3 } else { 0 };
+                    for cb in 0..(width >> 3) {
+                        let mb = m[row_byte_off + cb];
+                        if mb == 0 {
+                            continue;
                         }
-                        last_valid = x;
+                        let c_base = cb * 8;
+                        if mb == 0xFF
+                            && r > 0
+                            && cb > 0
+                            && m[prev_byte_off + cb] == 0xFF
+                            && (m[row_byte_off + cb - 1] & 0x80) != 0
+                            && (m[prev_byte_off + cb - 1] & 0x80) != 0
+                        {
+                            let cur_s = &frame[row_off + c_base..row_off + c_base + 8];
+                            let prev_s = &frame[row_off - width + c_base..row_off - width + c_base + 8];
+                            let mut left = frame[row_off + c_base - 1] as i32;
+                            let mut up_left = frame[row_off - width + c_base - 1] as i32;
+                            for k in 0..8 {
+                                let up = prev_s[k] as i32;
+                                let x = cur_s[k] as i32;
+                                zz_out.push(zigzag_encode(x - med2d(left, up, up_left)));
+                                left = x;
+                                up_left = up;
+                            }
+                            last_valid = left;
+                            saw_first = true;
+                        } else {
+                            for bit in 0..8 {
+                                if ((mb >> bit) & 1) != 0 {
+                                    let c = c_base + bit;
+                                    let x = frame[row_off + c] as i32;
+                                    let pred = med2d_masked(frame, m, width, r, c, last_valid);
+                                    zz_out.push(zigzag_encode(x - pred));
+                                    if !saw_first {
+                                        prev_row_first = x;
+                                        saw_first = true;
+                                    }
+                                    last_valid = x;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..width {
+                        let idx = row_off + c;
+                        if mask_is_valid(m, idx) {
+                            let x = frame[idx] as i32;
+                            let pred = med2d_masked(frame, m, width, r, c, last_valid);
+                            zz_out.push(zigzag_encode(x - pred));
+                            if !saw_first {
+                                prev_row_first = x;
+                                saw_first = true;
+                            }
+                            last_valid = x;
+                        }
                     }
                 }
             }
@@ -402,7 +581,7 @@ pub(crate) fn predict_pframe_encode(
 #[inline(always)]
 fn reconstruct_u16(pred: i32, zz: u32) -> Result<u16, DepthError> {
     let val = pred + zigzag_decode(zz);
-    if !(0..=u16::MAX as i32).contains(&val) {
+    if (val & !0xFFFF) != 0 {
         return Err(DepthError::CorruptStream(
             "reconstructed pixel out of u16 range",
         ));
@@ -410,9 +589,9 @@ fn reconstruct_u16(pred: i32, zz: u32) -> Result<u16, DepthError> {
     Ok(val as u16)
 }
 
-/// Reconstruct an intra-frame from ZigZag residuals and optional mask.
-pub(crate) fn reconstruct_intra(
-    zz: &[u32],
+/// Reconstruct an intra-frame directly from a streaming residual cursor (zero large temp alloc).
+pub(crate) fn reconstruct_intra_stream(
+    cursor: &mut ResidualCursor<'_>,
     mask: Option<&[u8]>,
     width: usize,
     height: usize,
@@ -425,100 +604,230 @@ pub(crate) fn reconstruct_intra(
 
     match (mask, use_med2d) {
         (None, false) => {
-            if zz.len() != pixel_count {
-                return Err(DepthError::CorruptStream("residual count mismatch"));
-            }
+            let mut oor = 0i32;
             for r in 0..height {
-                let row_off = r * width;
+                let row = &mut frame[r * width..(r + 1) * width];
                 let mut left = prev_row_first;
-                let first = reconstruct_u16(left, zz[row_off])?;
-                frame[row_off] = first;
-                prev_row_first = first as i32;
-                left = first as i32;
-                for c in 1..width {
-                    let v = reconstruct_u16(left, zz[row_off + c])?;
-                    frame[row_off + c] = v;
-                    left = v as i32;
+                let first = left + zigzag_decode(cursor.next_zz()?);
+                oor |= first;
+                row[0] = first as u16;
+                prev_row_first = first;
+                left = first;
+                let mut c = 1usize;
+                while c + 8 <= width {
+                    let zs = cursor.next_8()?;
+                    for (k, &z) in zs.iter().enumerate() {
+                        left += zigzag_decode(z);
+                        oor |= left;
+                        row[c + k] = left as u16;
+                    }
+                    c += 8;
                 }
+                while c < width {
+                    left += zigzag_decode(cursor.next_zz()?);
+                    oor |= left;
+                    row[c] = left as u16;
+                    c += 1;
+                }
+            }
+            if (oor & !0xFFFF) != 0 {
+                return Err(DepthError::CorruptStream(
+                    "reconstructed pixel out of u16 range",
+                ));
             }
         }
         (None, true) => {
-            if zz.len() != pixel_count {
-                return Err(DepthError::CorruptStream("residual count mismatch"));
-            }
-            frame[0] = reconstruct_u16(0, zz[0])?;
-            for c in 1..width {
-                frame[c] = reconstruct_u16(frame[c - 1] as i32, zz[c])?;
+            let mut oor = 0i32;
+            let first = zigzag_decode(cursor.next_zz()?);
+            oor |= first;
+            frame[0] = first as u16;
+            let mut left0 = first;
+            for slot in &mut frame[1..width] {
+                left0 += zigzag_decode(cursor.next_zz()?);
+                oor |= left0;
+                *slot = left0 as u16;
             }
             for r in 1..height {
-                let row_off = r * width;
-                let prev_off = row_off - width;
-                frame[row_off] = reconstruct_u16(frame[prev_off] as i32, zz[row_off])?;
-                for c in 1..width {
-                    let pred = med2d(
-                        frame[row_off + c - 1] as i32,
-                        frame[prev_off + c] as i32,
-                        frame[prev_off + c - 1] as i32,
-                    );
-                    frame[row_off + c] = reconstruct_u16(pred, zz[row_off + c])?;
+                let (top_half, cur_half) = frame.split_at_mut(r * width);
+                let prev = &top_half[(r - 1) * width..];
+                let cur = &mut cur_half[..width];
+
+                let mut up_left = prev[0] as i32;
+                let mut left = up_left + zigzag_decode(cursor.next_zz()?);
+                oor |= left;
+                cur[0] = left as u16;
+
+                let mut c = 1usize;
+                while c + 8 <= width {
+                    let zs = cursor.next_8()?;
+                    let ps = &prev[c..c + 8];
+                    let cs = &mut cur[c..c + 8];
+                    for k in 0..8 {
+                        let up = ps[k] as i32;
+                        let val = med2d(left, up, up_left) + zigzag_decode(zs[k]);
+                        oor |= val;
+                        cs[k] = val as u16;
+                        left = val;
+                        up_left = up;
+                    }
+                    c += 8;
                 }
+                while c < width {
+                    let up = prev[c] as i32;
+                    let val = med2d(left, up, up_left) + zigzag_decode(cursor.next_zz()?);
+                    oor |= val;
+                    cur[c] = val as u16;
+                    left = val;
+                    up_left = up;
+                    c += 1;
+                }
+            }
+            if (oor & !0xFFFF) != 0 {
+                return Err(DepthError::CorruptStream(
+                    "reconstructed pixel out of u16 range",
+                ));
             }
         }
         (Some(m), false) => {
-            let mut zpos = 0usize;
+            let byte_aligned = (width & 7) == 0;
+            let mut oor = 0i32;
             for r in 0..height {
                 let row_off = r * width;
                 let mut left = prev_row_first;
                 let mut saw_first = false;
-                for c in 0..width {
-                    let idx = row_off + c;
-                    if mask_is_valid(m, idx) {
-                        let z = *zz
-                            .get(zpos)
-                            .ok_or(DepthError::CorruptStream("residual underflow"))?;
-                        zpos += 1;
-                        let v = reconstruct_u16(left, z)?;
-                        frame[idx] = v;
-                        let x = v as i32;
-                        if !saw_first {
-                            prev_row_first = x;
-                            saw_first = true;
+                if byte_aligned {
+                    let row_byte_off = row_off >> 3;
+                    for cb in 0..(width >> 3) {
+                        let mb = m[row_byte_off + cb];
+                        if mb == 0 {
+                            continue;
                         }
-                        left = x;
+                        let c_base = cb * 8;
+                        if mb == 0xFF {
+                            let zs = cursor.next_8()?;
+                            let dst = &mut frame[row_off + c_base..row_off + c_base + 8];
+                            for (k, &z) in zs.iter().enumerate() {
+                                left += zigzag_decode(z);
+                                oor |= left;
+                                dst[k] = left as u16;
+                            }
+                            if !saw_first {
+                                prev_row_first = dst[0] as i32;
+                                saw_first = true;
+                            }
+                        } else {
+                            for bit in 0..8 {
+                                if ((mb >> bit) & 1) != 0 {
+                                    left += zigzag_decode(cursor.next_zz()?);
+                                    oor |= left;
+                                    frame[row_off + c_base + bit] = left as u16;
+                                    if !saw_first {
+                                        prev_row_first = left;
+                                        saw_first = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..width {
+                        let idx = row_off + c;
+                        if mask_is_valid(m, idx) {
+                            left += zigzag_decode(cursor.next_zz()?);
+                            oor |= left;
+                            frame[idx] = left as u16;
+                            if !saw_first {
+                                prev_row_first = left;
+                                saw_first = true;
+                            }
+                        }
                     }
                 }
             }
-            if zpos != zz.len() {
-                return Err(DepthError::CorruptStream("residual count mismatch"));
+            if (oor & !0xFFFF) != 0 {
+                return Err(DepthError::CorruptStream(
+                    "reconstructed pixel out of u16 range",
+                ));
             }
         }
         (Some(m), true) => {
-            let mut zpos = 0usize;
+            let byte_aligned = (width & 7) == 0;
+            let mut oor = 0i32;
             for r in 0..height {
                 let row_off = r * width;
                 let mut last_valid = prev_row_first;
                 let mut saw_first = false;
-                for c in 0..width {
-                    let idx = row_off + c;
-                    if mask_is_valid(m, idx) {
-                        let z = *zz
-                            .get(zpos)
-                            .ok_or(DepthError::CorruptStream("residual underflow"))?;
-                        zpos += 1;
-                        let pred = med2d_masked(&frame, m, width, r, c, last_valid);
-                        let v = reconstruct_u16(pred, z)?;
-                        frame[idx] = v;
-                        let x = v as i32;
-                        if !saw_first {
-                            prev_row_first = x;
-                            saw_first = true;
+                if byte_aligned {
+                    let row_byte_off = row_off >> 3;
+                    let prev_byte_off = if r > 0 { (row_off - width) >> 3 } else { 0 };
+                    for cb in 0..(width >> 3) {
+                        let mb = m[row_byte_off + cb];
+                        if mb == 0 {
+                            continue;
                         }
-                        last_valid = x;
+                        let c_base = cb * 8;
+                        if mb == 0xFF
+                            && r > 0
+                            && cb > 0
+                            && m[prev_byte_off + cb] == 0xFF
+                            && (m[row_byte_off + cb - 1] & 0x80) != 0
+                            && (m[prev_byte_off + cb - 1] & 0x80) != 0
+                        {
+                            let zs = cursor.next_8()?;
+                            let (top_half, cur_half) = frame.split_at_mut(row_off);
+                            let prev_row = &top_half[row_off - width..];
+                            let mut left = cur_half[c_base - 1] as i32;
+                            let mut up_left = prev_row[c_base - 1] as i32;
+                            let ps = &prev_row[c_base..c_base + 8];
+                            let cs = &mut cur_half[c_base..c_base + 8];
+                            for k in 0..8 {
+                                let up = ps[k] as i32;
+                                let val = med2d(left, up, up_left) + zigzag_decode(zs[k]);
+                                oor |= val;
+                                cs[k] = val as u16;
+                                left = val;
+                                up_left = up;
+                            }
+                            last_valid = left;
+                            saw_first = true;
+                        } else {
+                            for bit in 0..8 {
+                                if ((mb >> bit) & 1) != 0 {
+                                    let c = c_base + bit;
+                                    let pred = med2d_masked(&frame, m, width, r, c, last_valid);
+                                    let val = pred + zigzag_decode(cursor.next_zz()?);
+                                    oor |= val;
+                                    frame[row_off + c] = val as u16;
+                                    if !saw_first {
+                                        prev_row_first = val;
+                                        saw_first = true;
+                                    }
+                                    last_valid = val;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..width {
+                        let idx = row_off + c;
+                        if mask_is_valid(m, idx) {
+                            let pred = med2d_masked(&frame, m, width, r, c, last_valid);
+                            let val = pred + zigzag_decode(cursor.next_zz()?);
+                            oor |= val;
+                            frame[idx] = val as u16;
+                            if !saw_first {
+                                prev_row_first = val;
+                                saw_first = true;
+                            }
+                            last_valid = val;
+                        }
                     }
                 }
             }
-            if zpos != zz.len() {
-                return Err(DepthError::CorruptStream("residual count mismatch"));
+            if (oor & !0xFFFF) != 0 {
+                return Err(DepthError::CorruptStream(
+                    "reconstructed pixel out of u16 range",
+                ));
             }
         }
     }
@@ -526,10 +835,10 @@ pub(crate) fn reconstruct_intra(
     Ok(frame)
 }
 
-/// Reconstruct a P-frame using the preceding frame and per-row intra/temporal mode mask.
+/// Reconstruct a P-frame directly from a streaming residual cursor.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_pframe(
-    zz: &[u32],
+pub(crate) fn reconstruct_pframe_stream(
+    cursor: &mut ResidualCursor<'_>,
     mask: Option<&[u8]>,
     row_modes: &[u8],
     prev_frame: &[u16],
@@ -556,7 +865,8 @@ pub(crate) fn reconstruct_pframe(
     let pixel_count = width * height;
     let mut frame = vec![zero_value; pixel_count];
     let mut prev_row_first = 0i32;
-    let mut zpos = 0usize;
+    let byte_aligned = (width & 7) == 0;
+    let mut oor = 0i32;
 
     for r in 0..height {
         let row_off = r * width;
@@ -565,18 +875,78 @@ pub(crate) fn reconstruct_pframe(
         let mut saw_first = false;
 
         if mask.is_none() && is_temporal && prev_mask.is_none() {
-            // Fast all-valid temporal scanline.
-            for c in 0..width {
-                let idx = row_off + c;
-                let z = *zz
-                    .get(zpos)
-                    .ok_or(DepthError::CorruptStream("residual underflow"))?;
-                zpos += 1;
-                let v = reconstruct_u16(prev_frame[idx] as i32, z)?;
-                frame[idx] = v;
+            let prev_row = &prev_frame[row_off..row_off + width];
+            let cur_row = &mut frame[row_off..row_off + width];
+            let mut c = 0usize;
+            while c + 8 <= width {
+                let zs = cursor.next_8()?;
+                for k in 0..8 {
+                    let val = prev_row[c + k] as i32 + zigzag_decode(zs[k]);
+                    oor |= val;
+                    cur_row[c + k] = val as u16;
+                }
+                c += 8;
             }
-            prev_row_first = frame[row_off] as i32;
+            while c < width {
+                let val = prev_row[c] as i32 + zigzag_decode(cursor.next_zz()?);
+                oor |= val;
+                cur_row[c] = val as u16;
+                c += 1;
+            }
+            prev_row_first = cur_row[0] as i32;
             continue;
+        }
+
+        // Fast byte-aligned temporal row for masked LiDAR/depth scans (both current & prev valid).
+        if byte_aligned && is_temporal {
+            if let (Some(m), Some(pm)) = (mask, prev_mask) {
+                let row_byte_off = row_off >> 3;
+                for cb in 0..(width >> 3) {
+                    let mb = m[row_byte_off + cb];
+                    if mb == 0 {
+                        continue;
+                    }
+                    let c_base = cb * 8;
+                    if mb == 0xFF && pm[row_byte_off + cb] == 0xFF {
+                        let zs = cursor.next_8()?;
+                        let ps = &prev_frame[row_off + c_base..row_off + c_base + 8];
+                        let cs = &mut frame[row_off + c_base..row_off + c_base + 8];
+                        for k in 0..8 {
+                            let val = ps[k] as i32 + zigzag_decode(zs[k]);
+                            oor |= val;
+                            cs[k] = val as u16;
+                        }
+                        if !saw_first {
+                            prev_row_first = cs[0] as i32;
+                            saw_first = true;
+                        }
+                        last_valid = cs[7] as i32;
+                        continue;
+                    }
+                    for bit in 0..8 {
+                        if ((mb >> bit) & 1) != 0 {
+                            let c = c_base + bit;
+                            let idx = row_off + c;
+                            let pred = if mask_is_valid(pm, idx) {
+                                prev_frame[idx] as i32
+                            } else if use_med2d {
+                                med2d_masked(&frame, m, width, r, c, last_valid)
+                            } else {
+                                last_valid
+                            };
+                            let val = pred + zigzag_decode(cursor.next_zz()?);
+                            oor |= val;
+                            frame[idx] = val as u16;
+                            if !saw_first {
+                                prev_row_first = val;
+                                saw_first = true;
+                            }
+                            last_valid = val;
+                        }
+                    }
+                }
+                continue;
+            }
         }
 
         for c in 0..width {
@@ -589,11 +959,7 @@ pub(crate) fn reconstruct_pframe(
                 continue;
             }
 
-            let z = *zz
-                .get(zpos)
-                .ok_or(DepthError::CorruptStream("residual underflow"))?;
-            zpos += 1;
-
+            let z = cursor.next_zz()?;
             let pred = if is_temporal
                 && match prev_mask {
                     None => true,
@@ -634,8 +1000,10 @@ pub(crate) fn reconstruct_pframe(
         }
     }
 
-    if zpos != zz.len() {
-        return Err(DepthError::CorruptStream("residual count mismatch"));
+    if (oor & !0xFFFF) != 0 {
+        return Err(DepthError::CorruptStream(
+            "reconstructed pixel out of u16 range",
+        ));
     }
     Ok(frame)
 }

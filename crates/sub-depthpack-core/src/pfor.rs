@@ -658,91 +658,127 @@ fn apply_exceptions(
     Ok(())
 }
 
+/// Streaming L1-resident SIMD-PFOR residual decoder (decodes 128-element BP128 blocks on demand).
+pub(crate) struct PforResidualDecoder<'a> {
+    input: &'a [u8],
+    pos: usize,
+    remaining: usize,
+}
+
+impl<'a> PforResidualDecoder<'a> {
+    pub(crate) fn new(input: &'a [u8], count: usize) -> Result<Self, DepthError> {
+        if count == 0 && !input.is_empty() {
+            return Err(DepthError::CorruptStream(
+                "non-empty PFOR stream for zero residuals",
+            ));
+        }
+        Ok(Self {
+            input,
+            pos: 0,
+            remaining: count,
+        })
+    }
+
+    /// Decode up to `dst.len()` residuals (must be a multiple of 128 when `remaining > dst.len()`).
+    pub(crate) fn decode_chunk(&mut self, dst: &mut [u32]) -> Result<usize, DepthError> {
+        let take = dst.len().min(self.remaining);
+        if take == 0 {
+            return Ok(0);
+        }
+        debug_assert!(take == self.remaining || (take & (BLOCK_LEN - 1)) == 0);
+        self.remaining -= take;
+
+        let full_blocks = take / BLOCK_LEN;
+        for blk in 0..full_blocks {
+            let hdr = *self
+                .input
+                .get(self.pos)
+                .ok_or(DepthError::Truncated("PFOR block header"))?;
+            self.pos += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
+            }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR exception format without exception flag",
+                ));
+            }
+            let packed_len = 16 * b;
+            if self.pos + packed_len > self.input.len() {
+                return Err(DepthError::Truncated("PFOR packed block"));
+            }
+            let slice_mut: &mut [u32; BLOCK_LEN] =
+                (&mut dst[blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
+                    .try_into()
+                    .unwrap();
+            unpack_bp128(&self.input[self.pos..self.pos + packed_len], b, slice_mut);
+            self.pos += packed_len;
+
+            if has_exc {
+                apply_exceptions(self.input, &mut self.pos, b, exc_fmt, slice_mut)?;
+            }
+        }
+
+        let rem = take % BLOCK_LEN;
+        if rem > 0 {
+            let hdr = *self
+                .input
+                .get(self.pos)
+                .ok_or(DepthError::Truncated("PFOR tail block header"))?;
+            self.pos += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                return Err(DepthError::CorruptStream("PFOR tail bit-width exceeds 17"));
+            }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR tail exception format without exception flag",
+                ));
+            }
+            let packed_len = (rem * b).div_ceil(8);
+            if self.pos + packed_len > self.input.len() {
+                return Err(DepthError::Truncated("PFOR packed tail block"));
+            }
+            let slice_mut = &mut dst[full_blocks * BLOCK_LEN..take];
+            unpack_tail(&self.input[self.pos..self.pos + packed_len], rem, b, slice_mut)?;
+            self.pos += packed_len;
+
+            if has_exc {
+                apply_exceptions(self.input, &mut self.pos, b, exc_fmt, slice_mut)?;
+            }
+        }
+        Ok(take)
+    }
+
+    pub(crate) fn finish(self) -> Result<(), DepthError> {
+        if self.remaining != 0 {
+            return Err(DepthError::CorruptStream("unconsumed PFOR residuals"));
+        }
+        if self.pos != self.input.len() {
+            return Err(DepthError::CorruptStream("trailing bytes in PFOR stream"));
+        }
+        Ok(())
+    }
+}
+
 /// Decode `count` ZigZag residuals from a 128-element 4-lane SIMD-PFOR stream.
+#[cfg(test)]
 pub(crate) fn decode_pfor_residuals(
     input: &[u8],
     count: usize,
     out: &mut Vec<u32>,
 ) -> Result<(), DepthError> {
     out.clear();
-    if count == 0 {
-        if !input.is_empty() {
-            return Err(DepthError::CorruptStream(
-                "non-empty PFOR stream for zero residuals",
-            ));
-        }
-        return Ok(());
-    }
-
     out.resize(count, 0);
-    let mut pos = 0usize;
-    let full_blocks = count / BLOCK_LEN;
-
-    for blk in 0..full_blocks {
-        let hdr = *input
-            .get(pos)
-            .ok_or(DepthError::Truncated("PFOR block header"))?;
-        pos += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR exception format without exception flag",
-            ));
-        }
-        let packed_len = 16 * b;
-        if pos + packed_len > input.len() {
-            return Err(DepthError::Truncated("PFOR packed block"));
-        }
-        let slice_mut: &mut [u32; BLOCK_LEN] = (&mut out[blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
-            .try_into()
-            .unwrap();
-        unpack_bp128(&input[pos..pos + packed_len], b, slice_mut);
-        pos += packed_len;
-
-        if has_exc {
-            apply_exceptions(input, &mut pos, b, exc_fmt, slice_mut)?;
-        }
-    }
-
-    let rem = count % BLOCK_LEN;
-    if rem > 0 {
-        let hdr = *input
-            .get(pos)
-            .ok_or(DepthError::Truncated("PFOR tail block header"))?;
-        pos += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            return Err(DepthError::CorruptStream("PFOR tail bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR tail exception format without exception flag",
-            ));
-        }
-        let packed_len = (rem * b).div_ceil(8);
-        if pos + packed_len > input.len() {
-            return Err(DepthError::Truncated("PFOR packed tail block"));
-        }
-        let slice_mut = &mut out[full_blocks * BLOCK_LEN..];
-        unpack_tail(&input[pos..pos + packed_len], rem, b, slice_mut)?;
-        pos += packed_len;
-
-        if has_exc {
-            apply_exceptions(input, &mut pos, b, exc_fmt, slice_mut)?;
-        }
-    }
-
-    if pos != input.len() {
-        return Err(DepthError::CorruptStream("trailing bytes in PFOR stream"));
-    }
-    Ok(())
+    let mut dec = PforResidualDecoder::new(input, count)?;
+    let n = dec.decode_chunk(out)?;
+    debug_assert_eq!(n, count);
+    dec.finish()
 }
 
 #[cfg(test)]

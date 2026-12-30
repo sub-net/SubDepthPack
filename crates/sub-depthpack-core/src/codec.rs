@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 
 use crate::crc32c::crc32c;
 use crate::mask::{compress_zero_mask, decompress_zero_mask, extract_zero_mask};
-use crate::pfor::{decode_pfor_residuals, encode_pfor_residuals};
+use crate::pfor::encode_pfor_residuals;
 use crate::predict::{
     dequantize_frame_in_place, intra_sar, predict_intra_encode, predict_pframe_encode,
-    quantize_frame, reconstruct_intra, reconstruct_pframe,
+    quantize_frame, reconstruct_intra_stream, reconstruct_pframe_stream, ResidualCursor,
 };
-use crate::rans::{decode_rans_residuals, encode_rans_residuals};
+use crate::rans::encode_rans_residuals;
 use crate::types::{
     ChannelKind, DecodedFrame, DepthError, DepthSpec, EncodeOptions, EntropyBackend,
     FrameIndexEntry, Predictor, SdpHeader, FLAG_ALL_VALID, FLAG_IS_P_FRAME, FLAG_USES_MED_2D,
@@ -359,7 +359,6 @@ fn decode_single_raw(
     hdr: &SdpHeader,
     frame_bytes: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
-    zz_scratch: &mut Vec<u32>,
 ) -> Result<RawDecodedFrame, DepthError> {
     if frame_bytes.len() < FRAME_HEADER_LEN {
         return Err(DepthError::Truncated("per-frame header"));
@@ -435,16 +434,12 @@ fn decode_single_raw(
         Some(decompress_zero_mask(mask_slice, pixel_count, valid_count)?)
     };
 
-    if uses_recoil_rans {
-        decode_rans_residuals(residual_slice, valid_count as usize, zz_scratch)?;
-    } else {
-        decode_pfor_residuals(residual_slice, valid_count as usize, zz_scratch)?;
-    }
+    let mut cursor = ResidualCursor::new(residual_slice, valid_count as usize, uses_recoil_rans)?;
 
     let quant_pixels = if is_p_frame {
         let (prev_px, prev_m) = prev.unwrap();
-        reconstruct_pframe(
-            zz_scratch,
+        reconstruct_pframe_stream(
+            &mut cursor,
             mask.as_deref(),
             row_mode_slice,
             prev_px,
@@ -455,8 +450,8 @@ fn decode_single_raw(
             uses_med_2d,
         )?
     } else {
-        reconstruct_intra(
-            zz_scratch,
+        reconstruct_intra_stream(
+            &mut cursor,
             mask.as_deref(),
             width,
             height,
@@ -464,6 +459,7 @@ fn decode_single_raw(
             uses_med_2d,
         )?
     };
+    cursor.finish()?;
 
     Ok(RawDecodedFrame {
         is_p_frame,
@@ -499,7 +495,6 @@ pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthErr
         start_idx -= 1;
     }
 
-    let mut zz_scratch = Vec::new();
     let mut cur: Option<RawDecodedFrame> = None;
 
     for &entry in &entries[start_idx..=(frame_idx as usize)] {
@@ -507,7 +502,7 @@ pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthErr
         let prev_ref = cur
             .as_ref()
             .map(|p| (p.quant_pixels.as_slice(), p.mask.as_deref()));
-        let decoded = decode_single_raw(&hdr, slice, prev_ref, &mut zz_scratch)?;
+        let decoded = decode_single_raw(&hdr, slice, prev_ref)?;
         cur = Some(decoded);
     }
 
@@ -537,7 +532,6 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     let payload_start = HEADER_LEN + entries.len() * FRAME_INDEX_ENTRY_LEN;
 
     let mut out = Vec::with_capacity(entries.len());
-    let mut zz_scratch = Vec::new();
     let mut prev_quant: Vec<u16> = Vec::new();
     let mut prev_mask: Option<Vec<u8>> = None;
 
@@ -548,7 +542,7 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
         } else {
             Some((prev_quant.as_slice(), prev_mask.as_deref()))
         };
-        let raw = decode_single_raw(&hdr, slice, prev_ref, &mut zz_scratch)?;
+        let raw = decode_single_raw(&hdr, slice, prev_ref)?;
 
         let output_pixels = if idx + 1 == entries.len() {
             let mut last_pixels = raw.quant_pixels;

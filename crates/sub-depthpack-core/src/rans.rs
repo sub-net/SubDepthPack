@@ -3,6 +3,7 @@
 //! Supports:
 //! - 80-symbol ZigZag residual coding (`0..63` literal, `64..79` exponent class + raw extra bits)
 //! - 256-symbol byte coding (used for complex zero-bitmasks in archival mode)
+//! - Streaming L1-resident chunk decoding (zero large temporary allocations)
 
 use alloc::vec::Vec;
 
@@ -46,7 +47,6 @@ pub(crate) fn zigzag_to_class(v: u32) -> (u8, u8, u32) {
         return (v as u8, 0, 0);
     }
     if v < 2048 {
-        // 64..2048: msb in 6..=10
         let msb = 31 - v.leading_zeros();
         let sub = (v >> (msb - 1)) & 1;
         let sym = 64 + ((msb - 6) << 1) + sub;
@@ -54,7 +54,6 @@ pub(crate) fn zigzag_to_class(v: u32) -> (u8, u8, u32) {
         let base = CLASS_BASE[sym as usize];
         return (sym as u8, extra_len, v - base);
     }
-    // 2048..131072: msb in 11..=16
     let msb = 31 - v.leading_zeros();
     let sym = 74 + (msb - 11);
     let extra_len = msb as u8;
@@ -63,7 +62,6 @@ pub(crate) fn zigzag_to_class(v: u32) -> (u8, u8, u32) {
 }
 
 /// Normalize symbol counts into frequencies summing to `PROB_SCALE` (4096).
-/// Returns `(present_count, single_sym_if_constant)`.
 fn normalize_freqs<const ALPHA: usize>(
     counts: &[u32; ALPHA],
     total: u64,
@@ -174,18 +172,13 @@ fn rans_encode_step(state: &mut u32, freq: u32, cum: u32, rcp: u64, words_rev: &
         words_rev.push((x & 0xFFFF) as u16);
         x >>= 16;
     }
-    // Exact division q = x / freq for all freq in 1..=4095 and x < (freq << 20).
     let q = ((x as u128 * rcp as u128) >> 44) as u32;
     let r = x - q * freq;
     *state = (q << PROB_BITS) + r + cum;
 }
 
 /// Core 4-way rANS encoder for an arbitrary symbol slice with alphabet `<= ALPHA`.
-fn encode_syms_rans4<const ALPHA: usize>(
-    syms: &[u8],
-    extra_bytes: &[u8],
-    out: &mut Vec<u8>,
-) {
+fn encode_syms_rans4<const ALPHA: usize>(syms: &[u8], extra_bytes: &[u8], out: &mut Vec<u8>) {
     let mut counts = [0u32; ALPHA];
     for &s in syms {
         counts[s as usize] += 1;
@@ -231,9 +224,7 @@ fn encode_syms_rans4<const ALPHA: usize>(
     }
 
     out.push(MODE_RANS4);
-    // Store present_minus_1 so 256 fits in u8.
     out.push((present - 1) as u8);
-    // Recoil split count (0 = single segment).
     out.push(0u8);
 
     for (s, &f) in freqs.iter().enumerate() {
@@ -256,7 +247,6 @@ fn encode_syms_rans4<const ALPHA: usize>(
 }
 
 /// Parse the frequency table and build the 4096-entry L1-resident decode LUT.
-/// Entry format: `sym (8 bits) | (freq (12 bits) << 8) | (bias (12 bits) << 20)`.
 fn parse_rans4_header<const ALPHA: usize>(
     input: &[u8],
     pos: &mut usize,
@@ -319,10 +309,8 @@ fn parse_rans4_header<const ALPHA: usize>(
     if *pos + 24 > input.len() {
         return Err(DepthError::Truncated("rANS stream header"));
     }
-    let word_count =
-        u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
-    let extra_len =
-        u32::from_le_bytes(input[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
+    let word_count = u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let extra_len = u32::from_le_bytes(input[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
     *pos += 8;
 
     let mut st = [0u32; 4];
@@ -334,7 +322,6 @@ fn parse_rans4_header<const ALPHA: usize>(
         }
     }
 
-    // Skip optional Recoil parallel split table (24 bytes per split point).
     let split_bytes = (num_splits as usize)
         .checked_mul(24)
         .ok_or(DepthError::CorruptStream("rANS split table overflow"))?;
@@ -447,153 +434,296 @@ pub(crate) fn encode_rans_residuals(zz: &[u32], out: &mut Vec<u8>) {
     encode_syms_rans4::<RESIDUAL_ALPHABET>(&syms, &extra_bytes, out);
 }
 
+enum RansDecKind<'a> {
+    Empty,
+    Const {
+        base: u32,
+        nbits: u8,
+        br: BitReader<'a>,
+    },
+    Rans4 {
+        lut: alloc::boxed::Box<[u32; PROB_SCALE as usize]>,
+        words: &'a [u8],
+        wpos: usize,
+        st: [u32; 4],
+        br: BitReader<'a>,
+    },
+}
+
+/// Streaming L1-resident Recoil rANS residual decoder.
+pub(crate) struct RansResidualDecoder<'a> {
+    kind: RansDecKind<'a>,
+    remaining: usize,
+}
+
+impl<'a> RansResidualDecoder<'a> {
+    pub(crate) fn new(input: &'a [u8], count: usize) -> Result<Self, DepthError> {
+        if count == 0 {
+            if !input.is_empty() {
+                return Err(DepthError::CorruptStream(
+                    "non-empty rANS stream for zero residuals",
+                ));
+            }
+            return Ok(Self {
+                kind: RansDecKind::Empty,
+                remaining: 0,
+            });
+        }
+        let mode = *input
+            .first()
+            .ok_or(DepthError::Truncated("rANS mode byte"))?;
+        let mut pos = 1usize;
+
+        if mode == MODE_CONST {
+            if input.len() < 6 {
+                return Err(DepthError::Truncated("rANS constant stream"));
+            }
+            let sym = input[1] as usize;
+            if sym >= RESIDUAL_ALPHABET {
+                return Err(DepthError::CorruptStream("invalid constant rANS symbol"));
+            }
+            let extra_len = u32::from_le_bytes(input[2..6].try_into().unwrap()) as usize;
+            if 6 + extra_len != input.len() {
+                return Err(DepthError::CorruptStream("rANS constant length mismatch"));
+            }
+            let base = CLASS_BASE[sym];
+            let nbits = CLASS_EXTRA_BITS[sym];
+            if nbits == 0 && extra_len != 0 {
+                return Err(DepthError::CorruptStream("unexpected rANS extra bytes"));
+            }
+            return Ok(Self {
+                kind: RansDecKind::Const {
+                    base,
+                    nbits,
+                    br: BitReader::new(&input[6..]),
+                },
+                remaining: count,
+            });
+        }
+
+        if mode != MODE_RANS4 {
+            return Err(DepthError::CorruptStream("unknown rANS mode byte"));
+        }
+
+        let mut lut = alloc::boxed::Box::new([0u32; PROB_SCALE as usize]);
+        let (word_count, extra_len, st) =
+            parse_rans4_header::<RESIDUAL_ALPHABET>(input, &mut pos, &mut lut)?;
+        let word_bytes = word_count
+            .checked_mul(2)
+            .ok_or(DepthError::CorruptStream("rANS word count overflow"))?;
+        let words_end = pos
+            .checked_add(word_bytes)
+            .ok_or(DepthError::CorruptStream("rANS stream length overflow"))?;
+        let total_end = words_end
+            .checked_add(extra_len)
+            .ok_or(DepthError::CorruptStream("rANS stream length overflow"))?;
+        if total_end != input.len() {
+            return Err(DepthError::CorruptStream("rANS payload length mismatch"));
+        }
+
+        Ok(Self {
+            kind: RansDecKind::Rans4 {
+                lut,
+                words: &input[pos..words_end],
+                wpos: 0,
+                st,
+                br: BitReader::new(&input[words_end..total_end]),
+            },
+            remaining: count,
+        })
+    }
+
+    /// Decode up to `dst.len()` residuals (must be a multiple of 4 when `remaining > dst.len()`).
+    pub(crate) fn decode_chunk(&mut self, dst: &mut [u32]) -> Result<usize, DepthError> {
+        let take = dst.len().min(self.remaining);
+        if take == 0 {
+            return Ok(0);
+        }
+        debug_assert!(take == self.remaining || (take & 3) == 0);
+        self.remaining -= take;
+
+        match &mut self.kind {
+            RansDecKind::Empty => Ok(0),
+            RansDecKind::Const { base, nbits, br } => {
+                if *nbits == 0 {
+                    dst[..take].fill(*base);
+                } else {
+                    for slot in &mut dst[..take] {
+                        *slot = *base + br.read_bits(*nbits)?;
+                    }
+                }
+                Ok(take)
+            }
+            RansDecKind::Rans4 {
+                lut,
+                words,
+                wpos,
+                st,
+                br,
+            } => {
+                let full_quads = take / 4;
+                let mut s0 = st[0];
+                let mut s1 = st[1];
+                let mut s2 = st[2];
+                let mut s3 = st[3];
+                let mut wp = *wpos;
+                let wlen = words.len();
+                let mut q = 0usize;
+
+                // Branchless 4-way renorm with a single 64-bit load whenever >= 8 bytes remain.
+                while q < full_quads && wp + 8 <= wlen {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    let e2 = lut[(s2 & PROB_MASK) as usize];
+                    let e3 = lut[(s3 & PROB_MASK) as usize];
+
+                    s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+                    s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+                    s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+                    s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+
+                    let raw64 = u64::from_le_bytes(words[wp..wp + 8].try_into().unwrap());
+                    let n0 = usize::from(s0 < RANS_L);
+                    let n1 = usize::from(s1 < RANS_L);
+                    let n2 = usize::from(s2 < RANS_L);
+                    let n3 = usize::from(s3 < RANS_L);
+
+                    let w0 = (raw64 & 0xFFFF) as u32;
+                    let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
+                    let n01 = n0 + n1;
+                    let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
+                    let n012 = n01 + n2;
+                    let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
+
+                    s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
+                    s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
+                    s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
+                    s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
+                    wp += (n012 + n3) << 1;
+
+                    let sym0 = (e0 & 0xFF) as usize;
+                    let sym1 = (e1 & 0xFF) as usize;
+                    let sym2 = (e2 & 0xFF) as usize;
+                    let sym3 = (e3 & 0xFF) as usize;
+
+                    let out_q = &mut dst[q * 4..q * 4 + 4];
+                    if (sym0 | sym1 | sym2 | sym3) < 64 {
+                        out_q[0] = sym0 as u32;
+                        out_q[1] = sym1 as u32;
+                        out_q[2] = sym2 as u32;
+                        out_q[3] = sym3 as u32;
+                    } else {
+                        out_q[0] = CLASS_BASE[sym0] + br.read_bits(CLASS_EXTRA_BITS[sym0])?;
+                        out_q[1] = CLASS_BASE[sym1] + br.read_bits(CLASS_EXTRA_BITS[sym1])?;
+                        out_q[2] = CLASS_BASE[sym2] + br.read_bits(CLASS_EXTRA_BITS[sym2])?;
+                        out_q[3] = CLASS_BASE[sym3] + br.read_bits(CLASS_EXTRA_BITS[sym3])?;
+                    }
+                    q += 1;
+                }
+
+                // Checked tail quads near the end of `words`.
+                while q < full_quads {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    let e2 = lut[(s2 & PROB_MASK) as usize];
+                    let e3 = lut[(s3 & PROB_MASK) as usize];
+
+                    s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+                    s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+                    s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+                    s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+
+                    if s0 < RANS_L {
+                        s0 = (s0 << 16) | read_word(words, &mut wp)?;
+                    }
+                    if s1 < RANS_L {
+                        s1 = (s1 << 16) | read_word(words, &mut wp)?;
+                    }
+                    if s2 < RANS_L {
+                        s2 = (s2 << 16) | read_word(words, &mut wp)?;
+                    }
+                    if s3 < RANS_L {
+                        s3 = (s3 << 16) | read_word(words, &mut wp)?;
+                    }
+
+                    let sym0 = (e0 & 0xFF) as usize;
+                    let sym1 = (e1 & 0xFF) as usize;
+                    let sym2 = (e2 & 0xFF) as usize;
+                    let sym3 = (e3 & 0xFF) as usize;
+
+                    let out_q = &mut dst[q * 4..q * 4 + 4];
+                    if (sym0 | sym1 | sym2 | sym3) < 64 {
+                        out_q[0] = sym0 as u32;
+                        out_q[1] = sym1 as u32;
+                        out_q[2] = sym2 as u32;
+                        out_q[3] = sym3 as u32;
+                    } else {
+                        out_q[0] = CLASS_BASE[sym0] + br.read_bits(CLASS_EXTRA_BITS[sym0])?;
+                        out_q[1] = CLASS_BASE[sym1] + br.read_bits(CLASS_EXTRA_BITS[sym1])?;
+                        out_q[2] = CLASS_BASE[sym2] + br.read_bits(CLASS_EXTRA_BITS[sym2])?;
+                        out_q[3] = CLASS_BASE[sym3] + br.read_bits(CLASS_EXTRA_BITS[sym3])?;
+                    }
+                    q += 1;
+                }
+
+                *st = [s0, s1, s2, s3];
+                let tail_base = full_quads * 4;
+                for lane in 0..(take & 3) {
+                    let e = lut[(st[lane] & PROB_MASK) as usize];
+                    st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
+                    if st[lane] < RANS_L {
+                        st[lane] = (st[lane] << 16) | read_word(words, &mut wp)?;
+                    }
+                    let sym = (e & 0xFF) as usize;
+                    dst[tail_base + lane] = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
+                }
+                *wpos = wp;
+                Ok(take)
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), DepthError> {
+        if self.remaining != 0 {
+            return Err(DepthError::CorruptStream("unconsumed rANS residuals"));
+        }
+        match self.kind {
+            RansDecKind::Empty => Ok(()),
+            RansDecKind::Const { br, .. } => br.finish(),
+            RansDecKind::Rans4 {
+                words,
+                wpos,
+                st,
+                br,
+                ..
+            } => {
+                if wpos != words.len() {
+                    return Err(DepthError::CorruptStream("trailing rANS renorm words"));
+                }
+                if st != [RANS_L; 4] {
+                    return Err(DepthError::CorruptStream(
+                        "rANS final state verification failed",
+                    ));
+                }
+                br.finish()
+            }
+        }
+    }
+}
+
 /// Decode `count` ZigZag residuals from a 4-way Recoil rANS stream into `out`.
+#[cfg(test)]
 pub(crate) fn decode_rans_residuals(
     input: &[u8],
     count: usize,
     out: &mut Vec<u32>,
 ) -> Result<(), DepthError> {
     out.clear();
-    if count == 0 {
-        if !input.is_empty() {
-            return Err(DepthError::CorruptStream(
-                "non-empty rANS stream for zero residuals",
-            ));
-        }
-        return Ok(());
-    }
-    let mode = *input
-        .first()
-        .ok_or(DepthError::Truncated("rANS mode byte"))?;
-    let mut pos = 1usize;
-
-    if mode == MODE_CONST {
-        if input.len() < 6 {
-            return Err(DepthError::Truncated("rANS constant stream"));
-        }
-        let sym = input[1] as usize;
-        if sym >= RESIDUAL_ALPHABET {
-            return Err(DepthError::CorruptStream("invalid constant rANS symbol"));
-        }
-        let extra_len = u32::from_le_bytes(input[2..6].try_into().unwrap()) as usize;
-        if 6 + extra_len != input.len() {
-            return Err(DepthError::CorruptStream("rANS constant length mismatch"));
-        }
-        let base = CLASS_BASE[sym];
-        let nbits = CLASS_EXTRA_BITS[sym];
-        out.reserve(count);
-        if nbits == 0 {
-            if extra_len != 0 {
-                return Err(DepthError::CorruptStream("unexpected rANS extra bytes"));
-            }
-            out.resize(count, base);
-            return Ok(());
-        }
-        let mut br = BitReader::new(&input[6..]);
-        for _ in 0..count {
-            let extra = br.read_bits(nbits)?;
-            out.push(base + extra);
-        }
-        br.finish()?;
-        return Ok(());
-    }
-
-    if mode != MODE_RANS4 {
-        return Err(DepthError::CorruptStream("unknown rANS mode byte"));
-    }
-
-    let mut lut = [0u32; PROB_SCALE as usize];
-    let (word_count, extra_len, mut st) = parse_rans4_header::<RESIDUAL_ALPHABET>(input, &mut pos, &mut lut)?;
-    let word_bytes = word_count
-        .checked_mul(2)
-        .ok_or(DepthError::CorruptStream("rANS word count overflow"))?;
-    let words_end = pos
-        .checked_add(word_bytes)
-        .ok_or(DepthError::CorruptStream("rANS stream length overflow"))?;
-    let total_end = words_end
-        .checked_add(extra_len)
-        .ok_or(DepthError::CorruptStream("rANS stream length overflow"))?;
-    if total_end != input.len() {
-        return Err(DepthError::CorruptStream("rANS payload length mismatch"));
-    }
-
-    let words = &input[pos..words_end];
-    let extra_slice = &input[words_end..total_end];
-    let mut wpos = 0usize;
-    let mut br = BitReader::new(extra_slice);
     out.resize(count, 0);
-
-    let full_quads = count / 4;
-    let mut s0 = st[0];
-    let mut s1 = st[1];
-    let mut s2 = st[2];
-    let mut s3 = st[3];
-
-    for q in 0..full_quads {
-        let e0 = lut[(s0 & PROB_MASK) as usize];
-        let e1 = lut[(s1 & PROB_MASK) as usize];
-        let e2 = lut[(s2 & PROB_MASK) as usize];
-        let e3 = lut[(s3 & PROB_MASK) as usize];
-
-        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
-        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
-        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
-        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
-
-        if s0 < RANS_L {
-            s0 = (s0 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s1 < RANS_L {
-            s1 = (s1 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s2 < RANS_L {
-            s2 = (s2 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s3 < RANS_L {
-            s3 = (s3 << 16) | read_word(words, &mut wpos)?;
-        }
-
-        let sym0 = (e0 & 0xFF) as usize;
-        let sym1 = (e1 & 0xFF) as usize;
-        let sym2 = (e2 & 0xFF) as usize;
-        let sym3 = (e3 & 0xFF) as usize;
-
-        let dst = &mut out[q * 4..q * 4 + 4];
-        if (sym0 | sym1 | sym2 | sym3) < 64 {
-            dst[0] = sym0 as u32;
-            dst[1] = sym1 as u32;
-            dst[2] = sym2 as u32;
-            dst[3] = sym3 as u32;
-        } else {
-            dst[0] = CLASS_BASE[sym0] + br.read_bits(CLASS_EXTRA_BITS[sym0])?;
-            dst[1] = CLASS_BASE[sym1] + br.read_bits(CLASS_EXTRA_BITS[sym1])?;
-            dst[2] = CLASS_BASE[sym2] + br.read_bits(CLASS_EXTRA_BITS[sym2])?;
-            dst[3] = CLASS_BASE[sym3] + br.read_bits(CLASS_EXTRA_BITS[sym3])?;
-        }
-    }
-
-    st = [s0, s1, s2, s3];
-    let tail_base = full_quads * 4;
-    for lane in 0..(count & 3) {
-        let e = lut[(st[lane] & PROB_MASK) as usize];
-        st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
-        if st[lane] < RANS_L {
-            st[lane] = (st[lane] << 16) | read_word(words, &mut wpos)?;
-        }
-        let sym = (e & 0xFF) as usize;
-        out[tail_base + lane] = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
-    }
-
-    if wpos != words.len() {
-        return Err(DepthError::CorruptStream("trailing rANS renorm words"));
-    }
-    if st != [RANS_L; 4] {
-        return Err(DepthError::CorruptStream(
-            "rANS final state verification failed",
-        ));
-    }
-    br.finish()?;
-    Ok(())
+    let mut dec = RansResidualDecoder::new(input, count)?;
+    let n = dec.decode_chunk(out)?;
+    debug_assert_eq!(n, count);
+    dec.finish()
 }
 
 /// Encode an arbitrary byte slice using 4-way Recoil rANS (used for bitmask compression).
@@ -604,7 +734,7 @@ pub(crate) fn encode_rans_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     encode_syms_rans4::<BYTE_ALPHABET>(bytes, &[], out);
 }
 
-/// Decode `count` bytes from a 4-way Recoil rANS byte stream.
+/// Decode `count` bytes from a 4-way Recoil rANS byte stream (with branchless renorm).
 pub(crate) fn decode_rans_bytes(
     input: &[u8],
     count: usize,
@@ -645,7 +775,8 @@ pub(crate) fn decode_rans_bytes(
     }
 
     let mut lut = [0u32; PROB_SCALE as usize];
-    let (word_count, extra_len, mut st) = parse_rans4_header::<BYTE_ALPHABET>(input, &mut pos, &mut lut)?;
+    let (word_count, extra_len, mut st) =
+        parse_rans4_header::<BYTE_ALPHABET>(input, &mut pos, &mut lut)?;
     if extra_len != 0 {
         return Err(DepthError::CorruptStream(
             "unexpected extra bytes in rANS byte stream",
@@ -659,16 +790,56 @@ pub(crate) fn decode_rans_bytes(
     }
 
     let words = &input[pos..];
+    let wlen = words.len();
     let mut wpos = 0usize;
-    out.reserve(count);
+    out.resize(count, 0);
 
     let full_quads = count / 4;
     let mut s0 = st[0];
     let mut s1 = st[1];
     let mut s2 = st[2];
     let mut s3 = st[3];
+    let mut q = 0usize;
 
-    for _ in 0..full_quads {
+    while q < full_quads && wpos + 8 <= wlen {
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+
+        let raw64 = u64::from_le_bytes(words[wpos..wpos + 8].try_into().unwrap());
+        let n0 = usize::from(s0 < RANS_L);
+        let n1 = usize::from(s1 < RANS_L);
+        let n2 = usize::from(s2 < RANS_L);
+        let n3 = usize::from(s3 < RANS_L);
+
+        let w0 = (raw64 & 0xFFFF) as u32;
+        let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
+        let n01 = n0 + n1;
+        let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
+        let n012 = n01 + n2;
+        let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
+
+        s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
+        s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
+        s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
+        s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
+        wpos += (n012 + n3) << 1;
+
+        let dst_q = &mut out[q * 4..q * 4 + 4];
+        dst_q[0] = (e0 & 0xFF) as u8;
+        dst_q[1] = (e1 & 0xFF) as u8;
+        dst_q[2] = (e2 & 0xFF) as u8;
+        dst_q[3] = (e3 & 0xFF) as u8;
+        q += 1;
+    }
+
+    while q < full_quads {
         let e0 = lut[(s0 & PROB_MASK) as usize];
         let e1 = lut[(s1 & PROB_MASK) as usize];
         let e2 = lut[(s2 & PROB_MASK) as usize];
@@ -692,20 +863,23 @@ pub(crate) fn decode_rans_bytes(
             s3 = (s3 << 16) | read_word(words, &mut wpos)?;
         }
 
-        out.push((e0 & 0xFF) as u8);
-        out.push((e1 & 0xFF) as u8);
-        out.push((e2 & 0xFF) as u8);
-        out.push((e3 & 0xFF) as u8);
+        let dst_q = &mut out[q * 4..q * 4 + 4];
+        dst_q[0] = (e0 & 0xFF) as u8;
+        dst_q[1] = (e1 & 0xFF) as u8;
+        dst_q[2] = (e2 & 0xFF) as u8;
+        dst_q[3] = (e3 & 0xFF) as u8;
+        q += 1;
     }
 
     st = [s0, s1, s2, s3];
+    let tail_base = full_quads * 4;
     for lane in 0..(count & 3) {
         let e = lut[(st[lane] & PROB_MASK) as usize];
         st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
         if st[lane] < RANS_L {
             st[lane] = (st[lane] << 16) | read_word(words, &mut wpos)?;
         }
-        out.push((e & 0xFF) as u8);
+        out[tail_base + lane] = (e & 0xFF) as u8;
     }
 
     if wpos != words.len() {
@@ -777,7 +951,20 @@ mod tests {
         decode_rans_residuals(&enc, data.len(), &mut dec).unwrap();
         assert_eq!(dec, data);
 
-        // Constant single-symbol stream with extra bits
+        // Also test chunked streaming decode in 128-element slices.
+        let mut streamer = RansResidualDecoder::new(&enc, data.len()).unwrap();
+        let mut streamed = Vec::new();
+        let mut buf = [0u32; 128];
+        loop {
+            let n = streamer.decode_chunk(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            streamed.extend_from_slice(&buf[..n]);
+        }
+        streamer.finish().unwrap();
+        assert_eq!(streamed, data);
+
         let constant = vec![12345u32; 77];
         enc.clear();
         encode_rans_residuals(&constant, &mut enc);
