@@ -975,7 +975,7 @@ fn parse_rans4_header<const ALPHA: usize>(
         }
     }
 
-    if *pos + 24 > input.len() {
+    if input.len() - *pos < 24 {
         return Err(DepthError::Truncated("rANS stream header"));
     }
     let word_count = u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
@@ -994,7 +994,7 @@ fn parse_rans4_header<const ALPHA: usize>(
     let split_bytes = (num_splits as usize)
         .checked_mul(24)
         .ok_or(DepthError::CorruptStream("rANS split table overflow"))?;
-    if *pos + split_bytes > input.len() {
+    if split_bytes > input.len() - *pos {
         return Err(DepthError::Truncated("rANS split table"));
     }
     *pos += split_bytes;
@@ -1090,7 +1090,7 @@ fn parse_tans4_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
         *dst = sym_packed[s] | (nb << TANS_NB_SHIFT) | (base << TANS_BASE_SHIFT);
     }
 
-    if *pos + 16 > input.len() {
+    if input.len() - *pos < 16 {
         return Err(DepthError::Truncated("tANS stream header"));
     }
     let stream_len = u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
@@ -1217,7 +1217,7 @@ fn parse_tans8_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
         };
     }
 
-    if *pos + 28 > input.len() {
+    if input.len() - *pos < 28 {
         return Err(DepthError::Truncated("tANS8 stream header"));
     }
     let stream_a_len = u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
@@ -1330,7 +1330,7 @@ fn convert_lut_to_zigzag(lut: &mut [u32; PROB_SCALE as usize]) {
 
 #[inline(always)]
 fn read_word(words: &[u8], idx: &mut usize) -> Result<u32, DepthError> {
-    if *idx + 2 > words.len() {
+    if words.len() - *idx < 2 {
         return Err(DepthError::CorruptStream("rANS word underflow"));
     }
     let v = u16::from_le_bytes([words[*idx], words[*idx + 1]]) as u32;
@@ -2801,7 +2801,7 @@ impl<'a> RansResidualDecoder<'a> {
                 return Err(DepthError::CorruptStream("invalid constant rANS symbol"));
             }
             let extra_len = u32::from_le_bytes(input[2..6].try_into().unwrap()) as usize;
-            if 6 + extra_len != input.len() {
+            if extra_len != input.len() - 6 {
                 return Err(DepthError::CorruptStream("rANS constant length mismatch"));
             }
             let base = CLASS_BASE[sym];
@@ -4162,13 +4162,27 @@ mod tests {
             }
         }
 
-        // Stress bit-13 piggyback with 100% slow symbols across > 4096 elements (triggers 1024 + 256 + var + tail).
-        let all_slow: Vec<u32> = (0..4117u32)
+        // Stress bit-13 piggyback with 100% slow symbols where both streams exceed 1032 B so
+        // decode_tans8_block_1024, decode_tans8_block_256, decode_tans8_var_i32, and checked tail
+        // all execute and invoke fix_slow_slice_i32.
+        let all_slow: Vec<u32> = (0..12_301u32)
             .map(|i| 64 + ((i * 997) % (131_070 - 64)))
             .collect();
         enc.clear();
         encode_rans_residuals(&all_slow, &mut enc);
         assert_eq!(enc[0], MODE_TANS8);
+        let present = enc[1] as usize + 1;
+        let mut hdr_end = 3usize;
+        for _ in 0..present {
+            hdr_end += 1;
+            let _ = read_freq_varint(&enc, &mut hdr_end).unwrap();
+        }
+        let sa_len = u32::from_le_bytes(enc[hdr_end..hdr_end + 4].try_into().unwrap()) as usize;
+        let sb_len = u32::from_le_bytes(enc[hdr_end + 4..hdr_end + 8].try_into().unwrap()) as usize;
+        assert!(
+            sa_len >= 1032 && sb_len >= 1032,
+            "expected both streams >= 1032 B to exercise 1024-symbol kernel, got sa={sa_len} sb={sb_len}"
+        );
         let expected_slow: Vec<i32> = all_slow.iter().map(|&v| zigzag_decode_u32(v)).collect();
         let mut dec = RansResidualDecoder::new(&enc, all_slow.len(), &mut lut).unwrap();
         let mut got_slow = Vec::with_capacity(all_slow.len());
@@ -4390,6 +4404,13 @@ mod tests {
         )
         .is_err());
         assert!(try_dec_res(&[MODE_TANS8, 1, 0, 0, 10, 1, 10], 8, &mut lut).is_err());
+
+        // Crafted MODE_CONST with extra_len near u32::MAX (would wrap `6 + extra_len` on 32-bit wasm32)
+        for &bad_extra in &[u32::MAX, u32::MAX - 5, u32::MAX - 6] {
+            let mut crafted = vec![MODE_CONST, 64];
+            crafted.extend_from_slice(&bad_extra.to_le_bytes());
+            assert!(try_dec_res(&crafted, 8, &mut lut).is_err());
+        }
 
         // Byte stream truncations and corruptions for MODE_TANS8
         let bdata: Vec<u8> = (0..521).map(|i| (i * 23) as u8).collect();
