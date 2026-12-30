@@ -3,6 +3,7 @@
 **SubDepthPack** is a pure-Rust `#![no_std]` + `alloc` lossless (and optional bounded-quantization) codec for 16-bit RGB-D depth frames, 16-bit radiometric thermal frames, and multi-line LiDAR range scan sequences.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubDepthPack>
+- **GitHub mirror:** <https://github.com/sub-net/SubDepthPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
 - **Container format:** `SDP1` (little-endian wire integers, CRC32C-checked header, metric/SI scale metadata)
 
 ## Pipeline (`SDP1`)
