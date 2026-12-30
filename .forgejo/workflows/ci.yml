@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subdepthpack-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check core (no_std scalar, simd, and wasm32)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --no-default-features -p sub-depthpack-core
+          cargo check --locked --no-default-features --features simd -p sub-depthpack-core
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-depthpack-core --target wasm32-unknown-unknown
+            cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-depthpack-wasm --target wasm32-unknown-unknown
+          fi
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test (scalar core + full workspace with all features)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --no-default-features -p sub-depthpack-core --no-fail-fast
+          cargo test --locked --workspace --all-features --no-fail-fast
+      - name: Release build, CLI smoke, benchmark gates, C99 FFI smoke, and Debian packaging
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked --release -p sub-depthpack-cli --bin sub-depthpack
+          cargo build --locked --release -p sub-depthpack-ffi --features simd
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          work="${RUNNER_TEMP:-/tmp}/subdepthpack-ci"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib" "${work}/debs"
+
+          # CLI smoke: pack, info, unpack, verify, measure
+          python3 - "${work}/sample.raw" <<'PY'
+          import struct, sys
+          w, h = 64, 48
+          out = bytearray()
+          for f in range(4):
+              for r in range(h):
+                  for c in range(w):
+                      v = 0 if r < 8 else (2000 + r * 15 + c * 2 + f * 3)
+                      out.extend(struct.pack("<H", v))
+          open(sys.argv[1], "wb").write(out)
+          PY
+          "${bin_dir}/sub-depthpack" pack --width 64 --height 48 --channel depth --predictor med2d --backend rans "${work}/sample.raw" "${work}/sample.sdp"
+          "${bin_dir}/sub-depthpack" info "${work}/sample.sdp"
+          "${bin_dir}/sub-depthpack" unpack "${work}/sample.sdp" "${work}/sample.out.raw"
+          cmp "${work}/sample.raw" "${work}/sample.out.raw"
+          "${bin_dir}/sub-depthpack" verify "${work}/sample.sdp"
+          "${bin_dir}/sub-depthpack" verify --width 64 --height 48 --predictor horiz --backend pfor "${work}/sample.raw"
+          "${bin_dir}/sub-depthpack" measure --check-gates
+
+          # C99 FFI smoke test
+          cp "${bin_dir}/libsub_depthpack.so" "${work}/lib/libsub_depthpack.so.0.1.0"
+          ln -s libsub_depthpack.so.0.1.0 "${work}/lib/libsub_depthpack.so.0"
+          ln -s libsub_depthpack.so.0 "${work}/lib/libsub_depthpack.so"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-depthpack-ffi/include \
+            -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_depthpack \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+
+          # Debian packaging smoke
+          packaging/build-debs.sh --out-dir "${work}/debs" --bin-dir "${bin_dir}"
+          (cd "${work}/debs" && sha256sum -c SHA256SUMS)
+          rm -rf "${work}"

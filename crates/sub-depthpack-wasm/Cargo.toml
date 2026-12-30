@@ -1,0 +1,23 @@
+[package]
+name = "sub-depthpack-wasm"
+description = "WebAssembly (wasm-bindgen) encoder and decoder for SubDepthPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["depth", "lidar", "thermal", "wasm", "webassembly"]
+categories = ["compression", "wasm", "multimedia"]
+
+[features]
+default = []
+simd = ["sub-depthpack-core/simd"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sub-depthpack-core = { path = "../sub-depthpack-core" }
+wasm-bindgen = "0.2"

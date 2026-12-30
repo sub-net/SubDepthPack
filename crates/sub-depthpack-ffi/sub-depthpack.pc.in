@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-depthpack
+Description: SubDepthPack C99 lossless 16-bit depth, thermal, and LiDAR codec
+URL: https://git.exil.es/algo/SubDepthPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_depthpack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

@@ -1,0 +1,20 @@
+[package]
+name = "sub-depthpack-core"
+description = "SubDepthPack: no_std + alloc lossless 16-bit depth, thermal, and LiDAR range scan codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["depth", "lidar", "thermal", "codec", "no-std"]
+categories = ["compression", "multimedia", "no-std"]
+
+[features]
+default = []
+simd = []
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]

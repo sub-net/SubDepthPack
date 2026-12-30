@@ -1,0 +1,21 @@
+[package]
+name = "sub-depthpack-cli"
+description = "Command-line pack, unpack, info, verify, and measure tool for SubDepthPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["simd"]
+simd = ["sub-depthpack-core/simd"]
+
+[[bin]]
+name = "sub-depthpack"
+path = "src/main.rs"
+
+[dependencies]
+sub-depthpack-core = { path = "../sub-depthpack-core" }

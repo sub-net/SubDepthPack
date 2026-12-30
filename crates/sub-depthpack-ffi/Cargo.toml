@@ -1,0 +1,23 @@
+[package]
+name = "sub-depthpack-ffi"
+description = "C99 FFI (cdylib + staticlib + rlib) for SubDepthPack 16-bit depth, thermal, and LiDAR codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["depth", "lidar", "thermal", "ffi", "c99"]
+categories = ["compression", "multimedia", "api-bindings"]
+
+[features]
+default = []
+simd = ["sub-depthpack-core/simd"]
+
+[lib]
+name = "sub_depthpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-depthpack-core = { path = "../sub-depthpack-core" }

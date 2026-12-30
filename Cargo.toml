@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-depthpack-core",
+    "crates/sub-depthpack-cli",
+    "crates/sub-depthpack-ffi",
+    "crates/sub-depthpack-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubDepthPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubDepthPack contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
