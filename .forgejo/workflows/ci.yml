@@ -27,6 +27,7 @@ jobs:
             cargo check --locked --no-default-features -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-depthpack-wasm --target wasm32-unknown-unknown
+            cargo check --locked -p sub-depthpack-wgpu --target wasm32-unknown-unknown
           fi
       - name: Clippy
         run: |

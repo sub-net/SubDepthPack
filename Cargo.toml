@@ -5,6 +5,7 @@ members = [
     "crates/sub-depthpack-cli",
     "crates/sub-depthpack-ffi",
     "crates/sub-depthpack-wasm",
+    "crates/sub-depthpack-wgpu",
 ]
 
 [workspace.package]

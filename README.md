@@ -15,7 +15,7 @@
    - `MED_2D`: JPEG-LS / LOCO-I 2D Median Edge Detector with masked-neighbor fallback, suited to RGB-D depth and radiometric thermal frames.
 5. **ZigZag + dual entropy backends:**
    - `SIMD_PFOR`: 128-element 4-lane vertical BP128 bit-packing with patched exceptions for high-throughput scan decode.
-   - `RECOIL_RANS`: 4-way interleaved 16-bit-renorm Recoil rANS over 80 residual symbol classes plus raw extra bits for archival compression ratios.
+   - `RECOIL_RANS`: 4-way interleaved 11-bit tANS/FSE (with full v0.1.0 Recoil rANS decode support) over 80 residual symbol classes plus raw extra bits for archival compression ratios.
 
 ## Spatial Orientation
 
@@ -29,6 +29,7 @@ Buffers are row-major `u16` slices indexed as `pixels[row * width + col]`. The o
 | `crates/sub-depthpack-cli` | `sub-depthpack` binary (`pack`, `unpack`, `info`, `verify`, `measure`) |
 | `crates/sub-depthpack-ffi` | Panic-safe C99 ABI (`libsub_depthpack.so.0`, header `include/sub_depthpack.h`, `sub-depthpack.pc.in`) |
 | `crates/sub-depthpack-wasm` | `wasm-bindgen` encoder, decoder, and header reader for `wasm32-unknown-unknown` |
+| `crates/sub-depthpack-wgpu` | Portable `wgpu` WGSL GPU compute decoder for `SIMD_PFOR + HORIZ_DELTA` streams |
 
 ## CLI Examples
 
