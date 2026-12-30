@@ -73,8 +73,9 @@ jobs:
           "${bin_dir}/sub-depthpack" measure --check-gates
 
           # C99 FFI smoke test
-          cp "${bin_dir}/libsub_depthpack.so" "${work}/lib/libsub_depthpack.so.0.1.0"
-          ln -s libsub_depthpack.so.0.1.0 "${work}/lib/libsub_depthpack.so.0"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          cp "${bin_dir}/libsub_depthpack.so" "${work}/lib/libsub_depthpack.so.${ver}"
+          ln -s "libsub_depthpack.so.${ver}" "${work}/lib/libsub_depthpack.so.0"
           ln -s libsub_depthpack.so.0 "${work}/lib/libsub_depthpack.so"
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
             packaging/smoke_c_ffi.c \
