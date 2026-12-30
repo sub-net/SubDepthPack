@@ -153,7 +153,14 @@ fn choose_bit_width_scalar(block: &[u32], is_full_block: bool) -> (usize, usize,
     (best_b, best_exc, best_fmt)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
 #[inline(always)]
 fn finish_full_block_from_bit_lens(bit_lens: &[u8; BLOCK_LEN], max_bits: usize) -> (usize, usize, u8) {
     let mut h0 = [0u8; MAX_BITS + 1];
@@ -399,6 +406,189 @@ unsafe fn choose_bit_width_avx2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) 
     choose_bit_width_scalar(block, true)
 }
 
+/// Choose the exact cost-minimal base bit-width `b in 0..=17` for a full 128-element block (aarch64 NEON).
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+fn choose_bit_width_neon(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
+    use core::arch::aarch64::*;
+
+    // SAFETY: NEON is baseline on aarch64; `block` has 128 `u32` elements.
+    unsafe {
+        let ptr = block.as_ptr();
+        let mut or0 = vdupq_n_u32(0);
+        let mut or1 = vdupq_n_u32(0);
+        let mut or2 = vdupq_n_u32(0);
+        let mut or3 = vdupq_n_u32(0);
+        let mut p = [vdupq_n_u8(0); 8];
+
+        for (i, slot) in p.iter_mut().enumerate() {
+            let base = i * 16;
+            let a = vld1q_u32(ptr.add(base));
+            let b = vld1q_u32(ptr.add(base + 4));
+            let c = vld1q_u32(ptr.add(base + 8));
+            let d = vld1q_u32(ptr.add(base + 12));
+            or0 = vorrq_u32(or0, a);
+            or1 = vorrq_u32(or1, b);
+            or2 = vorrq_u32(or2, c);
+            or3 = vorrq_u32(or3, d);
+            let ab = vcombine_u16(vqmovn_u32(a), vqmovn_u32(b));
+            let cd = vcombine_u16(vqmovn_u32(c), vqmovn_u32(d));
+            *slot = vcombine_u8(vqmovn_u16(ab), vqmovn_u16(cd));
+        }
+
+        let or128 = vorrq_u32(vorrq_u32(or0, or1), vorrq_u32(or2, or3));
+        let or64 = vorr_u32(vget_low_u32(or128), vget_high_u32(or128));
+        let or_all = vget_lane_u32::<0>(or64) | vget_lane_u32::<1>(or64);
+
+        if or_all == 0 {
+            return (0, 0, 0);
+        }
+        let max_bits = (32 - or_all.leading_zeros() as usize).min(MAX_BITS);
+
+        if max_bits <= 8 {
+            let zero = vdupq_n_u8(0);
+            let mut best_b = max_bits;
+            let mut best_exc = 0usize;
+            let mut best_cost = 16 * max_bits;
+
+            for b in 0..max_bits {
+                let thresh = vdupq_n_u8(((1u32 << b) - 1) as u8);
+                // `vcgtq_u8` produces 0xFF (-1 mod 256) where `p[k] > thresh`; subtracting accumulates +1/hit.
+                let mut acc = zero;
+                for &pv in &p {
+                    acc = vsubq_u8(acc, vcgtq_u8(pv, thresh));
+                }
+                let exc = vaddlvq_u8(acc) as usize;
+                let cost = 16 * b + 1 + exc * 2;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_b = b;
+                    best_exc = exc;
+                }
+            }
+            return (best_b, best_exc, 0);
+        }
+
+        // Hardware `vclzq_u32` computes exact `32 - clz(v)` across the entire `u32` range.
+        let v32 = vdupq_n_u32(32);
+        let cap = vdupq_n_u8(MAX_BITS as u8);
+        let mut bit_lens = [0u8; BLOCK_LEN];
+        for i in 0..8 {
+            let base = i * 16;
+            let e0 = vsubq_u32(v32, vclzq_u32(vld1q_u32(ptr.add(base))));
+            let e1 = vsubq_u32(v32, vclzq_u32(vld1q_u32(ptr.add(base + 4))));
+            let e2 = vsubq_u32(v32, vclzq_u32(vld1q_u32(ptr.add(base + 8))));
+            let e3 = vsubq_u32(v32, vclzq_u32(vld1q_u32(ptr.add(base + 12))));
+            let ab = vcombine_u16(vqmovn_u32(e0), vqmovn_u32(e1));
+            let cd = vcombine_u16(vqmovn_u32(e2), vqmovn_u32(e3));
+            let bl = vminq_u8(vcombine_u8(vqmovn_u16(ab), vqmovn_u16(cd)), cap);
+            vst1q_u8(bit_lens.as_mut_ptr().add(base), bl);
+        }
+        finish_full_block_from_bit_lens(&bit_lens, max_bits)
+    }
+}
+
+/// Choose the exact cost-minimal base bit-width `b in 0..=17` for a full 128-element block (WASM128).
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+fn choose_bit_width_wasm(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
+    use core::arch::wasm32::*;
+
+    // SAFETY: `simd128` is enabled via `target_feature`; `block` has 128 `u32` elements.
+    unsafe {
+        let ptr = block.as_ptr();
+        let mut or0 = u32x4_splat(0);
+        let mut or1 = u32x4_splat(0);
+        let mut or2 = u32x4_splat(0);
+        let mut or3 = u32x4_splat(0);
+        let mut p = [u32x4_splat(0); 8];
+
+        for (i, slot) in p.iter_mut().enumerate() {
+            let base = i * 16;
+            let a = v128_load(ptr.add(base).cast());
+            let b = v128_load(ptr.add(base + 4).cast());
+            let c = v128_load(ptr.add(base + 8).cast());
+            let d = v128_load(ptr.add(base + 12).cast());
+            or0 = v128_or(or0, a);
+            or1 = v128_or(or1, b);
+            or2 = v128_or(or2, c);
+            or3 = v128_or(or3, d);
+            let ab = u16x8_narrow_i32x4(a, b);
+            let cd = u16x8_narrow_i32x4(c, d);
+            *slot = u8x16_narrow_i16x8(ab, cd);
+        }
+
+        let or128 = v128_or(v128_or(or0, or1), v128_or(or2, or3));
+        let or_all = u32x4_extract_lane::<0>(or128)
+            | u32x4_extract_lane::<1>(or128)
+            | u32x4_extract_lane::<2>(or128)
+            | u32x4_extract_lane::<3>(or128);
+
+        if or_all == 0 {
+            return (0, 0, 0);
+        }
+        let max_bits = (32 - or_all.leading_zeros() as usize).min(MAX_BITS);
+
+        if max_bits <= 8 {
+            let mut best_b = max_bits;
+            let mut best_exc = 0usize;
+            let mut best_cost = 16 * max_bits;
+
+            for b in 0..max_bits {
+                let thresh = u8x16_splat(((1u32 << b) - 1) as u8);
+                let s0 = i8x16_add(u8x16_gt(p[0], thresh), u8x16_gt(p[1], thresh));
+                let s1 = i8x16_add(u8x16_gt(p[2], thresh), u8x16_gt(p[3], thresh));
+                let s2 = i8x16_add(u8x16_gt(p[4], thresh), u8x16_gt(p[5], thresh));
+                let s3 = i8x16_add(u8x16_gt(p[6], thresh), u8x16_gt(p[7], thresh));
+                let pos = i8x16_neg(i8x16_add(i8x16_add(s0, s1), i8x16_add(s2, s3)));
+                let sum16 = i16x8_extadd_pairwise_u8x16(pos);
+                let sum32 = i32x4_extadd_pairwise_u16x8(sum16);
+                let exc = (u32x4_extract_lane::<0>(sum32)
+                    + u32x4_extract_lane::<1>(sum32)
+                    + u32x4_extract_lane::<2>(sum32)
+                    + u32x4_extract_lane::<3>(sum32)) as usize;
+
+                let cost = 16 * b + 1 + exc * 2;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_b = b;
+                    best_exc = exc;
+                }
+            }
+            return (best_b, best_exc, 0);
+        }
+
+        if or_all < (1u32 << 23) {
+            let bias = u8x16_splat(126);
+            let cap = u8x16_splat(MAX_BITS as u8);
+            let mut bit_lens = [0u8; BLOCK_LEN];
+            for i in 0..8 {
+                let base = i * 16;
+                let e0 = u32x4_shr(f32x4_convert_i32x4(v128_load(ptr.add(base).cast())), 23);
+                let e1 = u32x4_shr(
+                    f32x4_convert_i32x4(v128_load(ptr.add(base + 4).cast())),
+                    23,
+                );
+                let e2 = u32x4_shr(
+                    f32x4_convert_i32x4(v128_load(ptr.add(base + 8).cast())),
+                    23,
+                );
+                let e3 = u32x4_shr(
+                    f32x4_convert_i32x4(v128_load(ptr.add(base + 12).cast())),
+                    23,
+                );
+                let packed = u8x16_narrow_i16x8(
+                    u16x8_narrow_i32x4(e0, e1),
+                    u16x8_narrow_i32x4(e2, e3),
+                );
+                let bl = u8x16_min(u8x16_sub_sat(packed, bias), cap);
+                v128_store(bit_lens.as_mut_ptr().add(base).cast(), bl);
+            }
+            return finish_full_block_from_bit_lens(&bit_lens, max_bits);
+        }
+    }
+
+    choose_bit_width_scalar(block, true)
+}
+
 /// Choose the exact cost-minimal base bit-width `b in 0..=17` for a block.
 #[inline]
 fn choose_bit_width(block: &[u32], is_full_block: bool) -> (usize, usize, u8) {
@@ -411,6 +601,16 @@ fn choose_bit_width(block: &[u32], is_full_block: bool) -> (usize, usize, u8) {
         } else {
             choose_bit_width_sse2(arr)
         };
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if is_full_block && block.len() == BLOCK_LEN {
+        let arr: &[u32; BLOCK_LEN] = block.try_into().unwrap();
+        return choose_bit_width_neon(arr);
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    if is_full_block && block.len() == BLOCK_LEN {
+        let arr: &[u32; BLOCK_LEN] = block.try_into().unwrap();
+        return choose_bit_width_wasm(arr);
     }
     choose_bit_width_scalar(block, is_full_block)
 }
@@ -559,7 +759,14 @@ fn unpack_bp128_scalar(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
 macro_rules! unroll_32 {
     ($g:ident => $body:block) => {{
         { const $g: usize = 0; $body }
@@ -1008,224 +1215,378 @@ fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
     }
 }
 
-/// aarch64 NEON 4-lane BP128 pack/unpack (bit-exact with scalar).
+/// Unrolled constant-`B` aarch64 NEON 4-lane BP128 pack: writes `16 * B` bytes directly to `dst`
+/// with zero stack array and immediate constant shifts.
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+macro_rules! pack_bp128_neon_body {
+    ($b:literal, $vals:expr, $dst:expr) => {{
+        use core::arch::aarch64::*;
+
+        const B: usize = $b;
+        let mask = vdupq_n_u32((1u32 << B) - 1);
+        let src_ptr = $vals.as_ptr();
+        let dst: *mut u8 = $dst;
+        let mut acc = vdupq_n_u32(0);
+
+        unroll_32!(G => {
+            const BIT_POS: usize = (G * B) % 32;
+            const WORD_IDX: usize = (G * B) / 32;
+            const NEXT_POS: usize = BIT_POS + B;
+            const SH_L: i32 = if BIT_POS > 0 { BIT_POS as i32 } else { 1 };
+            const SH_R: i32 = if NEXT_POS > 32 {
+                (32 - BIT_POS) as i32
+            } else {
+                1
+            };
+
+            let v = vandq_u32(vld1q_u32(src_ptr.add(G * 4)), mask);
+            if BIT_POS == 0 {
+                acc = v;
+            } else {
+                acc = vsliq_n_u32::<SH_L>(acc, v);
+            }
+            if NEXT_POS >= 32 {
+                vst1q_u8(dst.add(WORD_IDX * 16), vreinterpretq_u8_u32(acc));
+                if G < 31 && NEXT_POS > 32 {
+                    acc = vshrq_n_u32::<SH_R>(v);
+                }
+            }
+        });
+    }};
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[allow(unused_assignments)]
+#[inline(never)]
+unsafe fn pack_bp128_neon(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
+    match b {
+        1 => pack_bp128_neon_body!(1, vals, dst),
+        2 => pack_bp128_neon_body!(2, vals, dst),
+        3 => pack_bp128_neon_body!(3, vals, dst),
+        4 => pack_bp128_neon_body!(4, vals, dst),
+        5 => pack_bp128_neon_body!(5, vals, dst),
+        6 => pack_bp128_neon_body!(6, vals, dst),
+        7 => pack_bp128_neon_body!(7, vals, dst),
+        8 => pack_bp128_neon_body!(8, vals, dst),
+        9 => pack_bp128_neon_body!(9, vals, dst),
+        10 => pack_bp128_neon_body!(10, vals, dst),
+        11 => pack_bp128_neon_body!(11, vals, dst),
+        12 => pack_bp128_neon_body!(12, vals, dst),
+        13 => pack_bp128_neon_body!(13, vals, dst),
+        14 => pack_bp128_neon_body!(14, vals, dst),
+        15 => pack_bp128_neon_body!(15, vals, dst),
+        16 => pack_bp128_neon_body!(16, vals, dst),
+        17 => pack_bp128_neon_body!(17, vals, dst),
+        _ => unreachable!(),
+    }
+}
+
+/// aarch64 NEON 4-lane BP128 pack (bit-exact with scalar, zero stack array).
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     if b == 0 {
         return;
     }
-    use core::arch::aarch64::*;
-
+    debug_assert!(b <= MAX_BITS);
     let byte_len = 16 * b;
     out.reserve(byte_len);
     let start = out.len();
-
-    // SAFETY: NEON is mandatory on aarch64; `reserve(byte_len)` guarantees writable capacity.
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: NEON is mandatory on aarch64; `reserve(byte_len)` guarantees `byte_len`
+    // writable bytes in `spare_capacity_mut`, and `pack_bp128_neon` initializes every byte.
     unsafe {
-        let dst = out.as_mut_ptr().add(start);
-        let mask = vdupq_n_u32((1u32 << b) - 1);
-        let mut acc = vdupq_n_u32(0);
-        let mut word_idx = 0usize;
-        let mut bit_pos = 0usize;
-
-        for g in 0..32 {
-            let v = vandq_u32(vld1q_u32(vals.as_ptr().add(g * 4)), mask);
-            let sh_l = vdupq_n_s32(bit_pos as i32);
-            acc = if bit_pos == 0 {
-                v
-            } else {
-                vorrq_u32(acc, vshlq_u32(v, sh_l))
-            };
-
-            let next_pos = bit_pos + b;
-            if next_pos >= 32 {
-                vst1q_u8(dst.add(word_idx * 16), vreinterpretq_u8_u32(acc));
-                word_idx += 1;
-                let spill = next_pos - 32;
-                if spill > 0 {
-                    let sh_r = vdupq_n_s32(-((32 - bit_pos) as i32));
-                    acc = vshlq_u32(v, sh_r);
-                }
-                bit_pos = spill;
-            } else {
-                bit_pos = next_pos;
-            }
-        }
+        pack_bp128_neon(vals, b, dst);
         out.set_len(start + byte_len);
     }
 }
 
+/// Unrolled constant-`B` aarch64 NEON 4-lane BP128 unpack (optional fused SIMD unzigzag).
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
-    if b == 0 {
-        out.fill(0);
-        return;
-    }
-    use core::arch::aarch64::*;
+macro_rules! unpack_bp128_neon_body {
+    ($b:literal, $unzigzag:expr, $src:expr, $out:expr) => {{
+        use core::arch::aarch64::*;
 
+        const B: usize = $b;
+        let src: *const u8 = $src;
+        let out: *mut u32 = $out;
+        let mask = vdupq_n_u32((1u32 << B) - 1);
+        let one = vdupq_n_u32(1);
+        let zero = vdupq_n_u32(0);
+        let mut cur = vdupq_n_u32(0);
+
+        unroll_32!(G => {
+            const BIT_POS: usize = (G * B) % 32;
+            const WORD_IDX: usize = (G * B) / 32;
+            const NEXT_POS: usize = BIT_POS + B;
+            const SH_R: i32 = if BIT_POS > 0 { BIT_POS as i32 } else { 1 };
+            const SH_L: i32 = if NEXT_POS > 32 {
+                (32 - BIT_POS) as i32
+            } else {
+                1
+            };
+
+            if BIT_POS == 0 {
+                cur = vreinterpretq_u32_u8(vld1q_u8(src.add(WORD_IDX * 16)));
+            }
+            let mut v = if BIT_POS == 0 {
+                cur
+            } else {
+                vshrq_n_u32::<SH_R>(cur)
+            };
+            if NEXT_POS > 32 {
+                let next = vreinterpretq_u32_u8(vld1q_u8(src.add((WORD_IDX + 1) * 16)));
+                v = vsliq_n_u32::<SH_L>(v, next);
+                if G < 31 {
+                    cur = next;
+                }
+            }
+            if NEXT_POS != 32 {
+                v = vandq_u32(v, mask);
+            }
+            if $unzigzag {
+                let half = vshrq_n_u32::<1>(v);
+                let sign = vsubq_u32(zero, vandq_u32(v, one));
+                v = veorq_u32(half, sign);
+            }
+            vst1q_u32(out.add(G * 4), v);
+        });
+    }};
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[allow(unused_assignments)]
+#[inline(never)]
+unsafe fn unpack_bp128_neon<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
+    use core::arch::aarch64::*;
+    match b {
+        0 => {
+            let zero = vdupq_n_u32(0);
+            for g in 0..32 {
+                vst1q_u32(out.add(g * 4), zero);
+            }
+        }
+        1 => unpack_bp128_neon_body!(1, UNZIGZAG, src, out),
+        2 => unpack_bp128_neon_body!(2, UNZIGZAG, src, out),
+        3 => unpack_bp128_neon_body!(3, UNZIGZAG, src, out),
+        4 => unpack_bp128_neon_body!(4, UNZIGZAG, src, out),
+        5 => unpack_bp128_neon_body!(5, UNZIGZAG, src, out),
+        6 => unpack_bp128_neon_body!(6, UNZIGZAG, src, out),
+        7 => unpack_bp128_neon_body!(7, UNZIGZAG, src, out),
+        8 => unpack_bp128_neon_body!(8, UNZIGZAG, src, out),
+        9 => unpack_bp128_neon_body!(9, UNZIGZAG, src, out),
+        10 => unpack_bp128_neon_body!(10, UNZIGZAG, src, out),
+        11 => unpack_bp128_neon_body!(11, UNZIGZAG, src, out),
+        12 => unpack_bp128_neon_body!(12, UNZIGZAG, src, out),
+        13 => unpack_bp128_neon_body!(13, UNZIGZAG, src, out),
+        14 => unpack_bp128_neon_body!(14, UNZIGZAG, src, out),
+        15 => unpack_bp128_neon_body!(15, UNZIGZAG, src, out),
+        16 => unpack_bp128_neon_body!(16, UNZIGZAG, src, out),
+        17 => unpack_bp128_neon_body!(17, UNZIGZAG, src, out),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
+#[inline]
+fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
+    debug_assert!(b <= MAX_BITS);
     debug_assert!(src.len() >= 16 * b);
     // SAFETY: NEON is mandatory on aarch64; caller verified `src.len() >= 16 * b`.
     unsafe {
-        let mask = vdupq_n_u32((1u32 << b) - 1);
-        let mut cur = vdupq_n_u32(0);
-        let mut word_idx = 0usize;
-        let mut bit_pos = 0usize;
-        for g in 0..32 {
-            if bit_pos == 0 {
-                cur = vreinterpretq_u32_u8(vld1q_u8(src.as_ptr().add(word_idx * 16)));
-            }
-            let sh_r = vdupq_n_s32(-(bit_pos as i32));
-            let mut v = vshlq_u32(cur, sh_r);
-
-            let next_pos = bit_pos + b;
-            if next_pos >= 32 {
-                word_idx += 1;
-                let spill = next_pos - 32;
-                if spill > 0 {
-                    let next = vreinterpretq_u32_u8(vld1q_u8(src.as_ptr().add(word_idx * 16)));
-                    let sh_l = vdupq_n_s32((32 - bit_pos) as i32);
-                    v = vorrq_u32(v, vshlq_u32(next, sh_l));
-                    cur = next;
-                }
-                bit_pos = spill;
-            } else {
-                bit_pos = next_pos;
-            }
-
-            vst1q_u32(out.as_mut_ptr().add(g * 4), vandq_u32(v, mask));
-        }
+        unpack_bp128_neon::<false>(src.as_ptr(), b, out.as_mut_ptr());
     }
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-#[allow(dead_code)]
+#[inline]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
-    if b == 0 {
-        out.fill(0);
-        return;
-    }
-    use core::arch::aarch64::*;
-
-    let mut tmp = [0u32; BLOCK_LEN];
-    unpack_bp128(src, b, &mut tmp);
-    // SAFETY: NEON is mandatory on aarch64; both `tmp` and `out` have 128 elements.
+    debug_assert!(b <= MAX_BITS);
+    debug_assert!(src.len() >= 16 * b);
+    // SAFETY: NEON is mandatory on aarch64; caller verified `src.len() >= 16 * b` and `out`
+    // has 128 `i32`s (identical layout to `[u32; 128]`), written with fused SIMD unzigzag.
     unsafe {
-        let one = vdupq_n_u32(1);
-        let zero = vdupq_n_u32(0);
-        for g in 0..32 {
-            let v = vld1q_u32(tmp.as_ptr().add(g * 4));
-            let half = vshrq_n_u32::<1>(v);
-            let sign = vsubq_u32(zero, vandq_u32(v, one));
-            let signed = vreinterpretq_s32_u32(veorq_u32(half, sign));
-            vst1q_s32(out.as_mut_ptr().add(g * 4), signed);
-        }
+        unpack_bp128_neon::<true>(src.as_ptr(), b, out.as_mut_ptr().cast());
     }
 }
 
-/// WASM128 4-lane BP128 pack/unpack (bit-exact with scalar).
+/// Unrolled constant-`B` WASM128 4-lane BP128 pack: writes `16 * B` bytes directly to `dst`
+/// with zero stack array and constant shift amounts.
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+macro_rules! pack_bp128_wasm_body {
+    ($b:literal, $vals:expr, $dst:expr) => {{
+        use core::arch::wasm32::*;
+
+        const B: usize = $b;
+        let mask = u32x4_splat((1u32 << B) - 1);
+        let src_ptr = $vals.as_ptr();
+        let dst: *mut u8 = $dst;
+        let mut acc = u32x4_splat(0);
+
+        unroll_32!(G => {
+            const BIT_POS: usize = (G * B) % 32;
+            const WORD_IDX: usize = (G * B) / 32;
+            const NEXT_POS: usize = BIT_POS + B;
+
+            let v = v128_and(v128_load(src_ptr.add(G * 4).cast()), mask);
+            if BIT_POS == 0 {
+                acc = v;
+            } else {
+                acc = v128_or(acc, u32x4_shl(v, BIT_POS as u32));
+            }
+            if NEXT_POS >= 32 {
+                v128_store(dst.add(WORD_IDX * 16).cast(), acc);
+                if G < 31 && NEXT_POS > 32 {
+                    acc = u32x4_shr(v, (32 - BIT_POS) as u32);
+                }
+            }
+        });
+    }};
+}
+
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(unused_assignments)]
+#[inline(never)]
+unsafe fn pack_bp128_wasm(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
+    match b {
+        1 => pack_bp128_wasm_body!(1, vals, dst),
+        2 => pack_bp128_wasm_body!(2, vals, dst),
+        3 => pack_bp128_wasm_body!(3, vals, dst),
+        4 => pack_bp128_wasm_body!(4, vals, dst),
+        5 => pack_bp128_wasm_body!(5, vals, dst),
+        6 => pack_bp128_wasm_body!(6, vals, dst),
+        7 => pack_bp128_wasm_body!(7, vals, dst),
+        8 => pack_bp128_wasm_body!(8, vals, dst),
+        9 => pack_bp128_wasm_body!(9, vals, dst),
+        10 => pack_bp128_wasm_body!(10, vals, dst),
+        11 => pack_bp128_wasm_body!(11, vals, dst),
+        12 => pack_bp128_wasm_body!(12, vals, dst),
+        13 => pack_bp128_wasm_body!(13, vals, dst),
+        14 => pack_bp128_wasm_body!(14, vals, dst),
+        15 => pack_bp128_wasm_body!(15, vals, dst),
+        16 => pack_bp128_wasm_body!(16, vals, dst),
+        17 => pack_bp128_wasm_body!(17, vals, dst),
+        _ => unreachable!(),
+    }
+}
+
+/// WASM128 4-lane BP128 pack (bit-exact with scalar, zero stack array).
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
 fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     if b == 0 {
         return;
     }
-    use core::arch::wasm32::*;
-
+    debug_assert!(b <= MAX_BITS);
     let byte_len = 16 * b;
     out.reserve(byte_len);
     let start = out.len();
-
-    // SAFETY: simd128 is enabled via target_feature; `reserve(byte_len)` guarantees writable capacity.
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: `simd128` is enabled via `target_feature`; `reserve(byte_len)` guarantees
+    // `byte_len` writable bytes in `spare_capacity_mut`, and `pack_bp128_wasm` initializes all.
     unsafe {
-        let dst = out.as_mut_ptr().add(start);
-        let mask = u32x4_splat((1u32 << b) - 1);
-        let mut acc = u32x4_splat(0);
-        let mut word_idx = 0usize;
-        let mut bit_pos = 0usize;
-
-        for g in 0..32 {
-            let v = v128_and(v128_load(vals.as_ptr().add(g * 4).cast()), mask);
-            acc = if bit_pos == 0 {
-                v
-            } else {
-                v128_or(acc, u32x4_shl(v, bit_pos as u32))
-            };
-
-            let next_pos = bit_pos + b;
-            if next_pos >= 32 {
-                v128_store(dst.add(word_idx * 16).cast(), acc);
-                word_idx += 1;
-                let spill = next_pos - 32;
-                if spill > 0 {
-                    acc = u32x4_shr(v, (32 - bit_pos) as u32);
-                }
-                bit_pos = spill;
-            } else {
-                bit_pos = next_pos;
-            }
-        }
+        pack_bp128_wasm(vals, b, dst);
         out.set_len(start + byte_len);
     }
 }
 
+/// Unrolled constant-`B` WASM128 4-lane BP128 unpack (optional fused SIMD unzigzag).
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
-    if b == 0 {
-        out.fill(0);
-        return;
-    }
-    use core::arch::wasm32::*;
+macro_rules! unpack_bp128_wasm_body {
+    ($b:literal, $unzigzag:expr, $src:expr, $out:expr) => {{
+        use core::arch::wasm32::*;
 
-    debug_assert!(src.len() >= 16 * b);
-    // SAFETY: simd128 is enabled via target_feature; caller verified `src.len() >= 16 * b`.
-    unsafe {
-        let mask = u32x4_splat((1u32 << b) - 1);
+        const B: usize = $b;
+        let src: *const u8 = $src;
+        let out: *mut u32 = $out;
+        let mask = u32x4_splat((1u32 << B) - 1);
+        let one = u32x4_splat(1);
         let mut cur = u32x4_splat(0);
-        let mut word_idx = 0usize;
-        let mut bit_pos = 0usize;
-        for g in 0..32 {
-            if bit_pos == 0 {
-                cur = v128_load(src.as_ptr().add(word_idx * 16).cast());
+
+        unroll_32!(G => {
+            const BIT_POS: usize = (G * B) % 32;
+            const WORD_IDX: usize = (G * B) / 32;
+            const NEXT_POS: usize = BIT_POS + B;
+
+            if BIT_POS == 0 {
+                cur = v128_load(src.add(WORD_IDX * 16).cast());
             }
-            let mut v = u32x4_shr(cur, bit_pos as u32);
-            let next_pos = bit_pos + b;
-            if next_pos >= 32 {
-                word_idx += 1;
-                let spill = next_pos - 32;
-                if spill > 0 {
-                    let next = v128_load(src.as_ptr().add(word_idx * 16).cast());
-                    v = v128_or(v, u32x4_shl(next, (32 - bit_pos) as u32));
+            let mut v = if BIT_POS == 0 {
+                cur
+            } else {
+                u32x4_shr(cur, BIT_POS as u32)
+            };
+            if NEXT_POS > 32 {
+                let next = v128_load(src.add((WORD_IDX + 1) * 16).cast());
+                v = v128_or(v, u32x4_shl(next, (32 - BIT_POS) as u32));
+                if G < 31 {
                     cur = next;
                 }
-                bit_pos = spill;
-            } else {
-                bit_pos = next_pos;
             }
-            v128_store(out.as_mut_ptr().add(g * 4).cast(), v128_and(v, mask));
+            if NEXT_POS != 32 {
+                v = v128_and(v, mask);
+            }
+            if $unzigzag {
+                let half = u32x4_shr(v, 1);
+                let sign = i32x4_neg(v128_and(v, one));
+                v = v128_xor(half, sign);
+            }
+            v128_store(out.add(G * 4).cast(), v);
+        });
+    }};
+}
+
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(unused_assignments)]
+#[inline(never)]
+unsafe fn unpack_bp128_wasm<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
+    use core::arch::wasm32::*;
+    match b {
+        0 => {
+            let zero = u32x4_splat(0);
+            for g in 0..32 {
+                v128_store(out.add(g * 4).cast(), zero);
+            }
         }
+        1 => unpack_bp128_wasm_body!(1, UNZIGZAG, src, out),
+        2 => unpack_bp128_wasm_body!(2, UNZIGZAG, src, out),
+        3 => unpack_bp128_wasm_body!(3, UNZIGZAG, src, out),
+        4 => unpack_bp128_wasm_body!(4, UNZIGZAG, src, out),
+        5 => unpack_bp128_wasm_body!(5, UNZIGZAG, src, out),
+        6 => unpack_bp128_wasm_body!(6, UNZIGZAG, src, out),
+        7 => unpack_bp128_wasm_body!(7, UNZIGZAG, src, out),
+        8 => unpack_bp128_wasm_body!(8, UNZIGZAG, src, out),
+        9 => unpack_bp128_wasm_body!(9, UNZIGZAG, src, out),
+        10 => unpack_bp128_wasm_body!(10, UNZIGZAG, src, out),
+        11 => unpack_bp128_wasm_body!(11, UNZIGZAG, src, out),
+        12 => unpack_bp128_wasm_body!(12, UNZIGZAG, src, out),
+        13 => unpack_bp128_wasm_body!(13, UNZIGZAG, src, out),
+        14 => unpack_bp128_wasm_body!(14, UNZIGZAG, src, out),
+        15 => unpack_bp128_wasm_body!(15, UNZIGZAG, src, out),
+        16 => unpack_bp128_wasm_body!(16, UNZIGZAG, src, out),
+        17 => unpack_bp128_wasm_body!(17, UNZIGZAG, src, out),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(all(test, feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
+    debug_assert!(b <= MAX_BITS);
+    debug_assert!(src.len() >= 16 * b);
+    // SAFETY: `simd128` is enabled via `target_feature`; caller verified `src.len() >= 16 * b`.
+    unsafe {
+        unpack_bp128_wasm::<false>(src.as_ptr(), b, out.as_mut_ptr());
     }
 }
 
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(dead_code)]
+#[inline]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
-    if b == 0 {
-        out.fill(0);
-        return;
-    }
-    use core::arch::wasm32::*;
-
-    let mut tmp = [0u32; BLOCK_LEN];
-    unpack_bp128(src, b, &mut tmp);
-    // SAFETY: simd128 is enabled via target_feature; both `tmp` and `out` have 128 elements.
+    debug_assert!(b <= MAX_BITS);
+    debug_assert!(src.len() >= 16 * b);
+    // SAFETY: `simd128` is enabled via `target_feature`; caller verified `src.len() >= 16 * b`
+    // and `out` has 128 `i32`s (identical layout to `[u32; 128]`), written with fused SIMD unzigzag.
     unsafe {
-        let one = u32x4_splat(1);
-        let zero = u32x4_splat(0);
-        for g in 0..32 {
-            let v = v128_load(tmp.as_ptr().add(g * 4).cast());
-            let half = u32x4_shr(v, 1);
-            let sign = i32x4_sub(zero, v128_and(v, one));
-            v128_store(out.as_mut_ptr().add(g * 4).cast(), v128_xor(half, sign));
-        }
+        unpack_bp128_wasm::<true>(src.as_ptr(), b, out.as_mut_ptr().cast());
     }
 }
 

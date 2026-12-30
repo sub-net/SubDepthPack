@@ -284,7 +284,14 @@ fn mask_row_state(row_mask: &[u8]) -> u8 {
 }
 
 /// Return the column index of the first valid pixel in a byte-aligned mask row, or `None`.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
 #[inline(always)]
 fn first_valid_col(row_mask: &[u8]) -> Option<usize> {
     let mut byte_off = 0usize;
@@ -306,8 +313,231 @@ fn first_valid_col(row_mask: &[u8]) -> Option<usize> {
 }
 
 // =============================================================================
+// Shared SIMD helpers (x86_64, aarch64 NEON, wasm32 simd128)
+// =============================================================================
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[inline(always)]
+fn fits_i16(d: i32) -> bool {
+    (d.wrapping_add(0x8000) & !0xFFFF) == 0
+}
+
+// 4 KiB byte-shuffle table: expands `cnt = mb.count_ones()` packed i16s into their
+// bit positions in `mb`, filling 0-bit lanes with 0x80 (zero on PSHUFB / TBL / swizzle).
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+const fn build_expand_shuf_i16() -> [[u8; 16]; 256] {
+    let mut tbl = [[0x80u8; 16]; 256];
+    let mut mb = 0usize;
+    while mb < 256 {
+        let mut src = 0u8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((mb >> bit) & 1) != 0 {
+                tbl[mb][bit * 2] = src * 2;
+                tbl[mb][bit * 2 + 1] = src * 2 + 1;
+                src += 1;
+            }
+            bit += 1;
+        }
+        mb += 1;
+    }
+    tbl
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+static EXPAND_SHUF_I16: [[u8; 16]; 256] = build_expand_shuf_i16();
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[derive(Clone, Copy)]
+enum PrevRowSource {
+    Known(i32),
+    InStrip { k: usize, fc: usize },
+}
+
+/// Analyze whether a `STRIP_H`-row masked strip can safely run the diagonal wavefront
+/// without any unresolved cross-row `prev_row_first` dependency.
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[inline]
+fn analyze_masked_strip<const STRIP_H: usize>(
+    mask: &[u8],
+    r0: usize,
+    width: usize,
+    prev_row_first: i32,
+) -> (bool, [Option<usize>; STRIP_H], [PrevRowSource; STRIP_H]) {
+    let row_bytes = width >> 3;
+    let mut fc = [None; STRIP_H];
+    let mut sources = [PrevRowSource::Known(prev_row_first); STRIP_H];
+    let mut cur_src = PrevRowSource::Known(prev_row_first);
+    let mut ok = true;
+
+    for k in 0..STRIP_H {
+        let r = r0 + k;
+        let row_m = &mask[r * row_bytes..(r + 1) * row_bytes];
+        let first = first_valid_col(row_m);
+        fc[k] = first;
+        sources[k] = cur_src;
+        if let Some(c0) = first {
+            let b_ok = mask_is_valid(mask, (r - 1) * width + c0);
+            let c_ok = c0 > 0 && mask_is_valid(mask, (r - 1) * width + c0 - 1);
+            if !b_ok && !c_ok {
+                if let PrevRowSource::InStrip { k: kp, fc: fcp } = cur_src {
+                    let kp_end = if STRIP_H == 16 && kp < 8 {
+                        24 - kp
+                    } else {
+                        STRIP_H - kp
+                    };
+                    if fcp >= kp_end {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            cur_src = PrevRowSource::InStrip { k, fc: c0 };
+        }
+    }
+    (ok, fc, sources)
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[cold]
+#[inline(never)]
+fn reconstruct_unmasked_strip_from_i32(
+    frame: &mut [u16],
+    r0: usize,
+    rows: usize,
+    width: usize,
+    res: &[i32],
+    oor: &mut i32,
+) {
+    let mut o = *oor;
+    for k in 0..rows {
+        let r = r0 + k;
+        let row_res = &res[k * width..(k + 1) * width];
+        let (top_half, cur_half) = frame.split_at_mut(r * width);
+        let prev = &top_half[(r - 1) * width..];
+        let cur = &mut cur_half[..width];
+        let mut up_left = prev[0] as i32;
+        let mut left = up_left + row_res[0];
+        o |= left;
+        cur[0] = left as u16;
+        for c in 1..width {
+            let up = prev[c] as i32;
+            let val = med2d(left, up, up_left) + row_res[c];
+            o |= val;
+            cur[c] = val as u16;
+            left = val;
+            up_left = up;
+        }
+    }
+    *oor = o;
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_masked_strip_from_i32(
+    frame: &mut [u16],
+    mask: &[u8],
+    r0: usize,
+    rows: usize,
+    width: usize,
+    res: &[i32],
+    prev_row_first: &mut i32,
+    oor: &mut i32,
+) {
+    let mut o = *oor;
+    for k in 0..rows {
+        let r = r0 + k;
+        let row_off = r * width;
+        let row_res = &res[k * width..(k + 1) * width];
+        let mut last_valid = *prev_row_first;
+        let mut saw_first = false;
+        for c in 0..width {
+            if mask_is_valid(mask, row_off + c) {
+                let pred = med2d_masked(frame, mask, width, r, c, last_valid);
+                let val = pred + row_res[c];
+                o |= val;
+                frame[row_off + c] = val as u16;
+                if !saw_first {
+                    *prev_row_first = val;
+                    saw_first = true;
+                }
+                last_valid = val;
+            }
+        }
+    }
+    *oor = o;
+}
+
+/// Branchless 8x8 bit-matrix transpose on `u64`: byte `k` bit `t` -> `out[t]` bit `k`.
+#[cfg(any(test, all(feature = "simd", target_arch = "aarch64")))]
+#[inline(always)]
+fn transpose_8x8_bits_u64(mut x: u64) -> [u8; 8] {
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AAu64;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCCu64;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0u64;
+    x ^= t ^ (t << 28);
+    x.to_le_bytes()
+}
+
+// =============================================================================
 // x86_64 SIMD kernels (runtime AVX2 detection via CPUID+XGETBV + SSE2 fallback)
 // =============================================================================
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+use simd_x86 as simd_arch;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod simd_x86 {
@@ -317,8 +547,10 @@ mod simd_x86 {
     use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
-        first_valid_col, med2d, med2d_masked, reconstruct_med2d_masked_row_scalar,
-        reconstruct_med2d_unmasked_row_scalar, zigzag_encode, ResidualCursor,
+        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
+        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
+        reconstruct_unmasked_strip_from_i32, zigzag_encode, PrevRowSource, ResidualCursor,
+        EXPAND_SHUF_I16,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -1086,29 +1318,6 @@ mod simd_x86 {
         }
     }
 
-    // 4 KiB PSHUFB table: expands `cnt = mb.count_ones()` packed i16s into their
-    // bit positions in `mb`, filling 0-bit lanes with 0x80 (PSHUFB zero).
-    const fn build_expand_shuf_i16() -> [[u8; 16]; 256] {
-        let mut tbl = [[0x80u8; 16]; 256];
-        let mut mb = 0usize;
-        while mb < 256 {
-            let mut src = 0u8;
-            let mut bit = 0usize;
-            while bit < 8 {
-                if ((mb >> bit) & 1) != 0 {
-                    tbl[mb][bit * 2] = src * 2;
-                    tbl[mb][bit * 2 + 1] = src * 2 + 1;
-                    src += 1;
-                }
-                bit += 1;
-            }
-            mb += 1;
-        }
-        tbl
-    }
-
-    static EXPAND_SHUF_I16: [[u8; 16]; 256] = build_expand_shuf_i16();
-
     // 8 KiB VPERMD table: compresses set-bit lanes of `mb` into contiguous prefix `[0..popcnt(mb)]`.
     const fn build_compress_perm_u32() -> [[i32; 8]; 256] {
         let mut tbl = [[0i32; 8]; 256];
@@ -1499,11 +1708,6 @@ mod simd_x86 {
     // Signed i32 -> i16 bulk pack helpers (detects wide residuals outside i16)
     // -------------------------------------------------------------------------
 
-    #[inline(always)]
-    fn fits_i16(d: i32) -> bool {
-        (d.wrapping_add(0x8000) & !0xFFFF) == 0
-    }
-
     #[target_feature(enable = "avx2")]
     unsafe fn pack_i32_to_i16_avx2(src: &[i32], dst: &mut [i16]) -> bool {
         let n = src.len();
@@ -1663,7 +1867,7 @@ mod simd_x86 {
         let avx2 = has_avx2();
         let mut r = 1usize;
 
-        if avx2 && width >= 24 && height >= 17 {
+        if avx2 && width >= 32 && height >= 17 {
             let mut strip_res = vec![0i16; 16 * width];
             while r + 16 <= height {
                 let total = 16 * width;
@@ -1747,40 +1951,9 @@ mod simd_x86 {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    fn reconstruct_unmasked_strip_from_i32(
-        frame: &mut [u16],
-        r0: usize,
-        rows: usize,
-        width: usize,
-        res: &[i32],
-        oor: &mut i32,
-    ) {
-        let mut o = *oor;
-        for k in 0..rows {
-            let r = r0 + k;
-            let row_res = &res[k * width..(k + 1) * width];
-            let (top_half, cur_half) = frame.split_at_mut(r * width);
-            let prev = &top_half[(r - 1) * width..];
-            let cur = &mut cur_half[..width];
-            let mut up_left = prev[0] as i32;
-            let mut left = up_left + row_res[0];
-            o |= left;
-            cur[0] = left as u16;
-            for c in 1..width {
-                let up = prev[c] as i32;
-                let val = med2d(left, up, up_left) + row_res[c];
-                o |= val;
-                cur[c] = val as u16;
-                left = val;
-                up_left = up;
-            }
-        }
-        *oor = o;
-    }
-
-    /// 16-row AVX2 diagonal wavefront MED_2D kernel in biased `i16` (`pixel ^ 0x8000`).
+    /// 16-row AVX2 staggered dual-lane (8+8) diagonal wavefront MED_2D kernel in biased `i16`.
+    /// Decouples low 128-bit lane (rows `r0..r0+8` at `d0`) and high 128-bit lane (rows `r0+8..r0+16`
+    /// at `d0 - 16`) so `b` is formed by a single 1-cycle in-lane `vpalignr` (zero cross-lane `vperm2i128`!).
     /// Exact OOR check via `vpaddsw(pred, res) ^ val`.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn reconstruct_med2d_unmasked_strip_avx2_16(
@@ -1790,10 +1963,12 @@ mod simd_x86 {
         strip_res: &[i16],
         oor: &mut i32,
     ) {
-        debug_assert!(r0 >= 1 && width >= 24);
+        debug_assert!(r0 >= 1 && width >= 32);
         let mut o = *oor;
 
-        // 1. Triangular prologue: row r0 + k, cols 0..=(15 - k)
+        // 1. Staggered triangular prologue:
+        //    Half A (k = 0..8):  row r0 + k, cols 0..(24 - k)
+        //    Half B (k = 8..16): row r0 + k, cols 0..(16 - k)
         for k in 0..16usize {
             let r = r0 + k;
             let row_res = &strip_res[k * width..(k + 1) * width];
@@ -1804,7 +1979,7 @@ mod simd_x86 {
             let mut left = up_left + *row_res.get_unchecked(0) as i32;
             o |= left;
             *cur.get_unchecked_mut(0) = left as u16;
-            let end_c = 16 - k;
+            let end_c = if k < 8 { 24 - k } else { 16 - k };
             for c in 1..end_c {
                 let up = *prev.get_unchecked(c) as i32;
                 let val = med2d(left, up, up_left) + *row_res.get_unchecked(c) as i32;
@@ -1815,43 +1990,53 @@ mod simd_x86 {
             }
         }
 
-        // 2. Initialize diagonal state vectors `a` and `c` at d0 = 16
+        // 2. Initialize staggered diagonal state vectors `a` and `c` at d0 = 24 / d_b = 8
         let mut a_init = [0i16; 16];
         let mut c_init = [0i16; 16];
-        for k in 0..16usize {
-            let col = 15 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+        for k in 0..8usize {
+            let col_a = 23 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col_a) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
+            let col_b = 7 - k;
+            a_init[8 + k] = (*frame.get_unchecked((r0 + 8 + k) * width + col_b) ^ 0x8000) as i16;
+            c_init[8 + k] =
+                (*frame.get_unchecked((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
         }
         let mut a = _mm256_loadu_si256(a_init.as_ptr() as *const __m256i);
         let mut c = _mm256_loadu_si256(c_init.as_ptr() as *const __m256i);
         let sign16 = _mm256_set1_epi16(i16::MIN);
         let mut oor_v = _mm256_setzero_si256();
 
-        let top_ptr = frame.as_ptr().add((r0 - 1) * width);
-        let f_ptr = frame.as_mut_ptr().add(r0 * width);
+        let frame_ptr = frame.as_mut_ptr();
+        let top_a_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let top_b_ptr = frame_ptr.add((r0 + 7) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
 
-        let mut d0 = 16usize;
+        let mut d0 = 24usize;
         while d0 + 8 <= width {
+            let d_b = d0 - 16;
             // Load 16 rows x 8 cols of residuals into 8 YMM registers (low=rows 0..8, high=rows 8..16)
             let mut m = [_mm256_setzero_si256(); 8];
             for (k, slot) in m.iter_mut().enumerate() {
                 let lo = _mm_loadu_si128(res_ptr.add(k * width + (d0 - k)) as *const __m128i);
-                let hi = _mm_loadu_si128(
-                    res_ptr.add((k + 8) * width + (d0 - k - 8)) as *const __m128i,
-                );
+                let hi = _mm_loadu_si128(res_ptr.add((k + 8) * width + (d_b - k)) as *const __m128i);
                 *slot = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
             }
             transpose8x8_i16_avx2(&mut m);
 
+            let top_a8 = _mm_loadu_si128(top_a_ptr.add(d0) as *const __m128i);
+            let top_b8 = _mm_loadu_si128(top_b_ptr.add(d_b) as *const __m128i);
+            let mut top_pair = _mm256_xor_si256(
+                _mm256_inserti128_si256(_mm256_castsi128_si256(top_a8), top_b8, 1),
+                sign16,
+            );
+
             let mut out_v = [_mm256_setzero_si256(); 8];
             for t in 0..8usize {
-                let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
-                // Place `top_s` in lane 7 of low 128-bit lane for alignr(..., 14)
-                let top_vec = _mm256_castsi128_si256(_mm_slli_si128(_mm_cvtsi32_si128(top_s as i32), 14));
-                let shifted = _mm256_permute2x128_si256(top_vec, a, 0x20);
-                let b = _mm256_alignr_epi8(a, shifted, 14);
+                let top_s = _mm256_slli_si256(top_pair, 14);
+                top_pair = _mm256_srli_si256(top_pair, 2);
+                let b = _mm256_alignr_epi8(a, top_s, 14);
 
                 let res = m[t];
                 let lo = _mm256_min_epi16(a, b);
@@ -1880,7 +2065,7 @@ mod simd_x86 {
                     _mm256_castsi256_si128(u),
                 );
                 _mm_storeu_si128(
-                    f_ptr.add((k + 8) * width + (d0 - k - 8)) as *mut __m128i,
+                    f_ptr.add((k + 8) * width + (d_b - k)) as *mut __m128i,
                     _mm256_extracti128_si256(u, 1),
                 );
             }
@@ -1891,10 +2076,10 @@ mod simd_x86 {
             o |= -1;
         }
 
-        // 3. Triangular epilogue: row r0 + k, cols (d0 - k)..width
+        // 3. Staggered triangular epilogue (row r0+7 finishes before r0+8 starts)
         for k in 0..16usize {
             let r = r0 + k;
-            let start_c = d0 - k;
+            let start_c = if k < 8 { d0 - k } else { d0 - 16 - (k - 8) };
             if start_c < width {
                 let row_res = &strip_res[k * width..(k + 1) * width];
                 let (top_half, cur_half) = frame.split_at_mut(r * width);
@@ -2036,50 +2221,6 @@ mod simd_x86 {
     // Masked MED_2D Diagonal Wavefront Decode (16-row AVX2 + 8-row SSE2)
     // -------------------------------------------------------------------------
 
-    #[derive(Clone, Copy)]
-    pub(super) enum PrevRowSource {
-        Known(i32),
-        InStrip { k: usize, fc: usize },
-    }
-
-    /// Analyze whether a `STRIP_H`-row masked strip can safely run the diagonal wavefront
-    /// without any unresolved cross-row `prev_row_first` dependency.
-    #[inline]
-    fn analyze_masked_strip<const STRIP_H: usize>(
-        mask: &[u8],
-        r0: usize,
-        width: usize,
-        prev_row_first: i32,
-    ) -> (bool, [Option<usize>; STRIP_H], [PrevRowSource; STRIP_H]) {
-        let row_bytes = width >> 3;
-        let mut fc = [None; STRIP_H];
-        let mut sources = [PrevRowSource::Known(prev_row_first); STRIP_H];
-        let mut cur_src = PrevRowSource::Known(prev_row_first);
-        let mut ok = true;
-
-        for k in 0..STRIP_H {
-            let r = r0 + k;
-            let row_m = &mask[r * row_bytes..(r + 1) * row_bytes];
-            let first = first_valid_col(row_m);
-            fc[k] = first;
-            sources[k] = cur_src;
-            if let Some(c0) = first {
-                let b_ok = mask_is_valid(mask, (r - 1) * width + c0);
-                let c_ok = c0 > 0 && mask_is_valid(mask, (r - 1) * width + c0 - 1);
-                if !b_ok && !c_ok {
-                    if let PrevRowSource::InStrip { k: kp, fc: fcp } = cur_src {
-                        if fcp >= STRIP_H - kp {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                cur_src = PrevRowSource::InStrip { k, fc: c0 };
-            }
-        }
-        (ok, fc, sources)
-    }
-
     /// AVX2 branchless masked-row residual expander (inlined 0xFF bulk i32->i16 pack + PSHUFB mixed-byte scatter).
     #[target_feature(enable = "avx2")]
     unsafe fn expand_masked_row_residuals_avx2(
@@ -2108,7 +2249,17 @@ mod simd_x86 {
                 if let Some(ref mut w) = wide_opt {
                     w[c0..c1].fill(0);
                 } else {
-                    dst_i16[c0..c1].fill(0);
+                    let mut z = c0;
+                    while z + 16 <= c1 {
+                        _mm256_storeu_si256(d_ptr.add(z) as *mut __m256i, zero256);
+                        z += 16;
+                    }
+                    if z < c1 {
+                        _mm_storeu_si128(
+                            d_ptr.add(z) as *mut __m128i,
+                            _mm256_castsi256_si128(zero256),
+                        );
+                    }
                 }
                 continue;
             }
@@ -2374,43 +2525,6 @@ mod simd_x86 {
         Ok(wide_opt)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn reconstruct_masked_strip_from_i32(
-        frame: &mut [u16],
-        mask: &[u8],
-        r0: usize,
-        rows: usize,
-        width: usize,
-        res: &[i32],
-        prev_row_first: &mut i32,
-        oor: &mut i32,
-    ) {
-        let mut o = *oor;
-        for k in 0..rows {
-            let r = r0 + k;
-            let row_off = r * width;
-            let row_res = &res[k * width..(k + 1) * width];
-            let mut last_valid = *prev_row_first;
-            let mut saw_first = false;
-            for c in 0..width {
-                if mask_is_valid(mask, row_off + c) {
-                    let pred = med2d_masked(frame, mask, width, r, c, last_valid);
-                    let val = pred + row_res[c];
-                    o |= val;
-                    frame[row_off + c] = val as u16;
-                    if !saw_first {
-                        *prev_row_first = val;
-                        saw_first = true;
-                    }
-                    last_valid = val;
-                }
-            }
-        }
-        *oor = o;
-    }
-
     /// Reconstruct a masked MED_2D frame (rows `1..height`, byte-aligned width).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconstruct_med2d_masked_rows(
@@ -2428,7 +2542,7 @@ mod simd_x86 {
         let row_bytes = width >> 3;
         let mut r = 1usize;
 
-        if avx2 && width >= 24 && height >= 17 {
+        if avx2 && width >= 32 && height >= 17 {
             let mut strip_res = vec![0i16; 16 * width];
             while r + 16 <= height {
                 let (can_wave, fc, sources) =
@@ -2601,7 +2715,10 @@ mod simd_x86 {
         _mm256_cmpeq_epi16(_mm256_and_si256(bcast, bit_masks), bit_masks)
     }
 
-    /// 16-row AVX2 masked diagonal wavefront MED_2D kernel in biased `i16`.
+    /// 16-row AVX2 staggered dual-lane (8+8) masked diagonal wavefront MED_2D kernel in biased `i16`.
+    /// Decouples low 128-bit lane (rows `r0..r0+8` at `d0`) and high 128-bit lane (rows `r0+8..r0+16`
+    /// at `d0 - 16`) for 1-cycle in-lane `vpalignr` `b` formation, pre-fuses `res` before the final
+    /// `vpblendvb` (6-cycle mixed critical path), and packs tile mask bytes in GPRs with zero stack stall.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn reconstruct_med2d_masked_strip_avx2_16(
@@ -2616,12 +2733,14 @@ mod simd_x86 {
         prev_row_first: &mut i32,
         oor: &mut i32,
     ) {
-        debug_assert!(r0 >= 1 && width >= 24 && (width & 7) == 0);
+        debug_assert!(r0 >= 1 && width >= 32 && (width & 7) == 0);
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 16];
 
-        // 1. Triangular prologue: row r0 + k, cols 0..=(15 - k)
+        // 1. Staggered triangular prologue:
+        //    Half A (k = 0..8):  row r0 + k, cols 0..(24 - k)
+        //    Half B (k = 8..16): row r0 + k, cols 0..(16 - k)
         for k in 0..16usize {
             let r = r0 + k;
             let row_off = r * width;
@@ -2629,14 +2748,15 @@ mod simd_x86 {
             let mut last_valid = match sources[k] {
                 PrevRowSource::Known(v) => v,
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
-                    if fcp < 16 - kp {
+                    let kp_end = if kp < 8 { 24 - kp } else { 16 - kp };
+                    if fcp < kp_end {
                         *frame.get_unchecked((r0 + kp) * width + fcp) as i32
                     } else {
                         0
                     }
                 }
             };
-            let end_c = 16 - k;
+            let end_c = if k < 8 { 24 - k } else { 16 - k };
             for col in 0..end_c {
                 if mask_is_valid(mask, row_off + col) {
                     let pred = med2d_masked(frame, mask, width, r, col, last_valid);
@@ -2649,20 +2769,30 @@ mod simd_x86 {
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
         }
 
-        // 2. Initialize diagonal state vectors and bitmasks at d0 = 16
+        // 2. Initialize staggered diagonal state vectors and bitmasks at d0 = 24 / d_b = 8
         let mut a_init = [0i16; 16];
         let mut c_init = [0i16; 16];
         let mut a_ok_bits = 0u16;
         let mut c_ok_bits = 0u16;
-        for k in 0..16usize {
-            let col = 15 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
-            if mask_is_valid(mask, (r0 + k) * width + col) {
+        for k in 0..8usize {
+            let col_a = 23 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col_a) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
+            if mask_is_valid(mask, (r0 + k) * width + col_a) {
                 a_ok_bits |= 1u16 << k;
             }
-            if mask_is_valid(mask, (r0 + k - 1) * width + col) {
+            if mask_is_valid(mask, (r0 + k - 1) * width + col_a) {
                 c_ok_bits |= 1u16 << k;
+            }
+            let col_b = 7 - k;
+            a_init[8 + k] = (*frame.get_unchecked((r0 + 8 + k) * width + col_b) ^ 0x8000) as i16;
+            c_init[8 + k] =
+                (*frame.get_unchecked((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
+            if mask_is_valid(mask, (r0 + 8 + k) * width + col_b) {
+                a_ok_bits |= 1u16 << (8 + k);
+            }
+            if mask_is_valid(mask, (r0 + 7 + k) * width + col_b) {
+                c_ok_bits |= 1u16 << (8 + k);
             }
         }
 
@@ -2676,37 +2806,42 @@ mod simd_x86 {
         );
         let mut oor_v = _mm256_setzero_si256();
 
-        let top_ptr = frame.as_ptr().add((r0 - 1) * width);
-        let f_ptr = frame.as_mut_ptr().add(r0 * width);
+        let frame_ptr = frame.as_mut_ptr();
+        let top_a_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let top_b_ptr = frame_ptr.add((r0 + 7) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
         let m_ptr = mask.as_ptr();
 
-        let mut d0 = 16usize;
+        let mut d0 = 24usize;
         while d0 + 8 <= width {
+            let d_b = d0 - 16;
             let q = d0 >> 3;
-            let top_m = *m_ptr.add((r0 - 1) * row_bytes + q);
+            let q_b = q - 2;
+            let top_m_a = *m_ptr.add((r0 - 1) * row_bytes + q);
+            let top_m_b = *m_ptr.add((r0 + 7) * row_bytes + q_b);
 
-            // Extract 16 bytes (one 8-pixel window per row at col d0 - k)
-            let mut row_mb = [0u8; 16];
-            row_mb[0] = *m_ptr.add(r0 * row_bytes + q);
-            for (k, slot) in row_mb.iter_mut().enumerate().take(8).skip(1) {
+            // Pack 16 staggered mask bytes directly into GPRs (avoids stack store-forwarding stall)
+            let mut mb_w0 = *m_ptr.add(r0 * row_bytes + q) as u64;
+            for k in 1..8usize {
                 let p = m_ptr.add((r0 + k) * row_bytes + q - 1);
                 let w = u16::from_le_bytes([*p, *p.add(1)]);
-                *slot = (w >> (8 - k)) as u8;
+                mb_w0 |= ((w >> (8 - k)) as u8 as u64) << (k * 8);
             }
-            row_mb[8] = *m_ptr.add((r0 + 8) * row_bytes + q - 1);
-            for (k, slot) in row_mb.iter_mut().enumerate().skip(9) {
-                let p = m_ptr.add((r0 + k) * row_bytes + q - 2);
+            let mut mb_w1 = *m_ptr.add((r0 + 8) * row_bytes + q_b) as u64;
+            for j in 1..8usize {
+                let p = m_ptr.add((r0 + 8 + j) * row_bytes + q_b - 1);
                 let w = u16::from_le_bytes([*p, *p.add(1)]);
-                *slot = (w >> (16 - k)) as u8;
+                mb_w1 |= ((w >> (8 - j)) as u8 as u64) << (j * 8);
             }
-
-            let mb_vec = _mm_loadu_si128(row_mb.as_ptr() as *const __m128i);
-            let mb_w0 = _mm_cvtsi128_si64(mb_vec) as u64;
-            let mb_w1 = _mm_cvtsi128_si64(_mm_srli_si128(mb_vec, 8)) as u64;
 
             // Fast skip: completely empty 16x8 tile (e.g., sky band)
-            if (mb_w0 | mb_w1) == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+            if (mb_w0 | mb_w1) == 0
+                && top_m_a == 0
+                && top_m_b == 0
+                && a_ok_bits == 0
+                && c_ok_bits == 0
+            {
                 d0 += 8;
                 continue;
             }
@@ -2715,27 +2850,31 @@ mod simd_x86 {
             let mut m = [_mm256_setzero_si256(); 8];
             for (k, slot) in m.iter_mut().enumerate() {
                 let lo = _mm_loadu_si128(res_ptr.add(k * width + (d0 - k)) as *const __m128i);
-                let hi = _mm_loadu_si128(
-                    res_ptr.add((k + 8) * width + (d0 - k - 8)) as *const __m128i,
-                );
+                let hi = _mm_loadu_si128(res_ptr.add((k + 8) * width + (d_b - k)) as *const __m128i);
                 *slot = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
             }
             transpose8x8_i16_avx2(&mut m);
 
+            let top_a8 = _mm_loadu_si128(top_a_ptr.add(d0) as *const __m128i);
+            let top_b8 = _mm_loadu_si128(top_b_ptr.add(d_b) as *const __m128i);
+            let mut top_pair = _mm256_xor_si256(
+                _mm256_inserti128_si256(_mm256_castsi128_si256(top_a8), top_b8, 1),
+                sign16,
+            );
+
             let mut out_v = [_mm256_setzero_si256(); 8];
 
-            // Fast path: 100% valid tile (all 16 rows + top + incoming edges valid)
+            // Fast path: 100% valid tile (all 16 rows + both top rows + incoming edges valid)
             if (mb_w0 & mb_w1) == u64::MAX
-                && top_m == 0xFF
+                && top_m_a == 0xFF
+                && top_m_b == 0xFF
                 && a_ok_bits == 0xFFFF
                 && c_ok_bits == 0xFFFF
             {
                 for t in 0..8usize {
-                    let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
-                    let top_vec =
-                        _mm256_castsi128_si256(_mm_slli_si128(_mm_cvtsi32_si128(top_s as i32), 14));
-                    let shifted = _mm256_permute2x128_si256(top_vec, a, 0x20);
-                    let b = _mm256_alignr_epi8(a, shifted, 14);
+                    let top_s = _mm256_slli_si256(top_pair, 14);
+                    top_pair = _mm256_srli_si256(top_pair, 2);
+                    let b = _mm256_alignr_epi8(a, top_s, 14);
 
                     let res = m[t];
                     let lo = _mm256_min_epi16(a, b);
@@ -2758,7 +2897,7 @@ mod simd_x86 {
             } else {
                 // Transpose 16x8 mask bits into 8 x u16 step_bits[0..8] via pmovmskb
                 let mut step_bits = [0u16; 8];
-                let mut mv = mb_vec;
+                let mut mv = _mm_set_epi64x(mb_w1 as i64, mb_w0 as i64);
                 for t in (0..8usize).rev() {
                     step_bits[t] = _mm_movemask_epi8(mv) as u16;
                     mv = _mm_add_epi8(mv, mv);
@@ -2768,14 +2907,13 @@ mod simd_x86 {
                 let mut m_c = expand_u16_mask_to_i16x16_avx2(c_ok_bits, bit_masks);
 
                 for t in 0..8usize {
-                    let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
-                    let top_vec =
-                        _mm256_castsi128_si256(_mm_slli_si128(_mm_cvtsi32_si128(top_s as i32), 14));
-                    let shifted = _mm256_permute2x128_si256(top_vec, a, 0x20);
-                    let b = _mm256_alignr_epi8(a, shifted, 14);
+                    let top_s = _mm256_slli_si256(top_pair, 14);
+                    top_pair = _mm256_srli_si256(top_pair, 2);
+                    let b = _mm256_alignr_epi8(a, top_s, 14);
 
-                    let top_ok = ((top_m >> t) & 1) as u16;
-                    let b_ok_bits = (a_ok_bits << 1) | top_ok;
+                    let top_ok_a = ((top_m_a >> t) & 1) as u16;
+                    let top_ok_b = ((top_m_b >> t) & 1) as u16;
+                    let b_ok_bits = ((a_ok_bits << 1) & 0xFEFE) | top_ok_a | (top_ok_b << 8);
                     let cur_ok_bits = step_bits[t];
 
                     let m_b = expand_u16_mask_to_i16x16_avx2(b_ok_bits, bit_masks);
@@ -2784,27 +2922,29 @@ mod simd_x86 {
                     let m_abc = _mm256_and_si256(m_ab, m_c);
 
                     let res = m[t];
-                    // MED_2D prediction
+                    // MED_2D + residual fused before final blend
                     let lo = _mm256_min_epi16(a, b);
                     let hi = _mm256_max_epi16(a, b);
                     let ab = _mm256_add_epi16(a, b);
                     let mc = _mm256_max_epi16(c, lo);
+                    let abr = _mm256_add_epi16(ab, res);
                     let clamped = _mm256_min_epi16(mc, hi);
-                    let med_pred = _mm256_sub_epi16(ab, clamped);
+                    let med_val = _mm256_sub_epi16(abr, clamped);
 
-                    // Fallback 5-case prediction (parallel with MED_2D!)
-                    let avg = _mm256_add_epi16(
-                        _mm256_and_si256(a, b),
+                    // Fallback 5-case prediction + residual fused in parallel with MED_2D!
+                    let avg_val = _mm256_add_epi16(
+                        _mm256_add_epi16(_mm256_and_si256(a, b), res),
                         _mm256_srai_epi16(_mm256_xor_si256(a, b), 1),
                     );
                     let no_ab = _mm256_blendv_epi8(last_valid_v, c, m_c);
                     let one_or_none = _mm256_blendv_epi8(_mm256_blendv_epi8(no_ab, b, m_b), a, m_a);
-                    let fb_pred = _mm256_blendv_epi8(one_or_none, avg, m_ab);
+                    let oon_val = _mm256_add_epi16(one_or_none, res);
+                    let fb_val = _mm256_blendv_epi8(oon_val, avg_val, m_ab);
 
-                    let pred = _mm256_blendv_epi8(fb_pred, med_pred, m_abc);
-                    let val = _mm256_add_epi16(pred, res);
+                    let val = _mm256_blendv_epi8(fb_val, med_val, m_abc);
 
-                    // Exact OOR check off critical path (invalid lanes have res==0 -> sat==val!)
+                    // Exact OOR check off critical path (val - res == pred mod 2^16; invalid lanes have res==0)
+                    let pred = _mm256_sub_epi16(val, res);
                     let sat = _mm256_adds_epi16(pred, res);
                     oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
 
@@ -2827,7 +2967,7 @@ mod simd_x86 {
                     _mm256_castsi256_si128(ov),
                 );
                 _mm_storeu_si128(
-                    f_ptr.add((k + 8) * width + (d0 - k - 8)) as *mut __m128i,
+                    f_ptr.add((k + 8) * width + (d_b - k)) as *mut __m128i,
                     _mm256_extracti128_si256(ov, 1),
                 );
             }
@@ -2838,12 +2978,12 @@ mod simd_x86 {
             o |= -1;
         }
 
-        // 3. Epilogue: row r0 + k, cols (d0 - k)..width
+        // 3. Staggered triangular epilogue (row r0+7 finishes before r0+8 starts)
         let mut lv_end = [0i16; 16];
         _mm256_storeu_si256(lv_end.as_mut_ptr() as *mut __m256i, last_valid_v);
         for k in 0..16usize {
             let r = r0 + k;
-            let start_c = d0 - k;
+            let start_c = if k < 8 { d0 - k } else { d0 - 16 - (k - 8) };
             if start_c < width {
                 let row_off = r * width;
                 let row_res = &strip_res[k * width..(k + 1) * width];
@@ -3096,10 +3236,2451 @@ mod simd_x86 {
 }
 
 // =============================================================================
+// aarch64 NEON SIMD kernels (mandatory baseline NEON)
+// =============================================================================
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+use simd_neon as simd_arch;
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+mod simd_neon {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::arch::aarch64::*;
+
+    use super::{
+        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
+        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
+        reconstruct_unmasked_strip_from_i32, transpose_8x8_bits_u64, zigzag_encode, PrevRowSource,
+        ResidualCursor, EXPAND_SHUF_I16,
+    };
+    use crate::mask::mask_is_valid;
+    use crate::types::DepthError;
+
+    static BIT_MASKS_U16: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+    // -------------------------------------------------------------------------
+    // Horizontal prefix sum & temporal add (LiDAR / HorizDelta decode hot path)
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    pub(super) fn horiz_prefix_sum_u16(
+        res: &[i32],
+        dst: &mut [u16],
+        left: &mut i32,
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, dst.len());
+        // SAFETY: NEON is baseline on aarch64; slice bounds are enforced by loop conditions.
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let mut carry = vdupq_n_s32(*left);
+            let mut oor_v = zero;
+            let mut i = 0usize;
+            let r_ptr = res.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+
+            while i + 8 <= n {
+                let d0 = vld1q_s32(r_ptr.add(i));
+                let t0 = vaddq_s32(d0, vextq_s32::<3>(zero, d0));
+                let p0 = vaddq_s32(t0, vextq_s32::<2>(zero, t0));
+
+                let d1 = vld1q_s32(r_ptr.add(i + 4));
+                let t1 = vaddq_s32(d1, vextq_s32::<3>(zero, d1));
+                let p1 = vaddq_s32(t1, vextq_s32::<2>(zero, t1));
+
+                let v0 = vaddq_s32(p0, carry);
+                let carry1 = vdupq_laneq_s32::<3>(v0);
+                let v1 = vaddq_s32(p1, carry1);
+                carry = vdupq_laneq_s32::<3>(v1);
+
+                oor_v = vorrq_s32(oor_v, vorrq_s32(v0, v1));
+                let packed = vcombine_u16(
+                    vmovn_u32(vreinterpretq_u32_s32(v0)),
+                    vmovn_u32(vreinterpretq_u32_s32(v1)),
+                );
+                vst1q_u16(d_ptr.add(i), packed);
+                i += 8;
+            }
+
+            let o32 = vgetq_lane_s32::<0>(oor_v)
+                | vgetq_lane_s32::<1>(oor_v)
+                | vgetq_lane_s32::<2>(oor_v)
+                | vgetq_lane_s32::<3>(oor_v);
+            let mut oor_s = *oor | o32;
+            let mut l = vgetq_lane_s32::<0>(carry);
+
+            while i < n {
+                l += *r_ptr.add(i);
+                oor_s |= l;
+                *d_ptr.add(i) = l as u16;
+                i += 1;
+            }
+            *left = l;
+            *oor = oor_s;
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn temporal_add_u16(
+        prev: &[u16],
+        res: &[i32],
+        dst: &mut [u16],
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, prev.len());
+        debug_assert_eq!(n, dst.len());
+        // SAFETY: NEON is baseline on aarch64; slice bounds are enforced by loop conditions.
+        unsafe {
+            let mut oor_v = vdupq_n_s32(0);
+            let mut i = 0usize;
+            let p_ptr = prev.as_ptr();
+            let r_ptr = res.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+
+            while i + 8 <= n {
+                let p16 = vld1q_u16(p_ptr.add(i));
+                let p0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p16)));
+                let p1 = vreinterpretq_s32_u32(vmovl_high_u16(p16));
+                let d0 = vld1q_s32(r_ptr.add(i));
+                let d1 = vld1q_s32(r_ptr.add(i + 4));
+                let v0 = vaddq_s32(p0, d0);
+                let v1 = vaddq_s32(p1, d1);
+                oor_v = vorrq_s32(oor_v, vorrq_s32(v0, v1));
+                let packed = vcombine_u16(
+                    vmovn_u32(vreinterpretq_u32_s32(v0)),
+                    vmovn_u32(vreinterpretq_u32_s32(v1)),
+                );
+                vst1q_u16(d_ptr.add(i), packed);
+                i += 8;
+            }
+
+            let o32 = vgetq_lane_s32::<0>(oor_v)
+                | vgetq_lane_s32::<1>(oor_v)
+                | vgetq_lane_s32::<2>(oor_v)
+                | vgetq_lane_s32::<3>(oor_v);
+            let mut oor_s = *oor | o32;
+
+            while i < n {
+                let v = *p_ptr.add(i) as i32 + *r_ptr.add(i);
+                oor_s |= v;
+                *d_ptr.add(i) = v as u16;
+                i += 1;
+            }
+            *oor = oor_s;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // P-frame SAR & horizontal/temporal row encode kernels
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    pub(super) fn pframe_row_sar(cur: &[u16], prev: &[u16], prev_row_first: i32) -> (u64, u64) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        if width == 0 {
+            return (0, 0);
+        }
+        // SAFETY: NEON is baseline on aarch64; `width > 0` checked above.
+        unsafe {
+            let c0 = *cur.get_unchecked(0) as i32;
+            let mut sar_i = (c0 - prev_row_first).unsigned_abs() as u64;
+            let mut sar_t = (c0 - *prev.get_unchecked(0) as i32).unsigned_abs() as u64;
+
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            let mut c = 1usize;
+
+            while c + 8 <= width {
+                // Flush every 8,192 px (1,024 iters) to prevent u32 lane overflow.
+                let chunk_end = (c + 8192).min(width - ((width - c) & 7));
+                let mut acc_i = vdupq_n_u32(0);
+                let mut acc_t = vdupq_n_u32(0);
+                while c < chunk_end {
+                    let x = vld1q_u16(c_ptr.add(c));
+                    let l = vld1q_u16(c_ptr.add(c - 1));
+                    let p = vld1q_u16(p_ptr.add(c));
+                    acc_i = vpadalq_u16(acc_i, vabdq_u16(x, l));
+                    acc_t = vpadalq_u16(acc_t, vabdq_u16(x, p));
+                    c += 8;
+                }
+                sar_i += vaddvq_u32(acc_i) as u64;
+                sar_t += vaddvq_u32(acc_t) as u64;
+            }
+
+            while c < width {
+                let x = *c_ptr.add(c) as i32;
+                let l = *c_ptr.add(c - 1) as i32;
+                let p = *p_ptr.add(c) as i32;
+                sar_i += (x - l).unsigned_abs() as u64;
+                sar_t += (x - p).unsigned_abs() as u64;
+                c += 1;
+            }
+            (sar_i, sar_t)
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_horiz_row(cur: &[u16], prev_row_first: i32, out: &mut Vec<u32>) {
+        let width = cur.len();
+        if width == 0 {
+            return;
+        }
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: NEON is baseline on aarch64; `reserve(width)` guarantees writable capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let src = cur.as_ptr();
+            *dst = zigzag_encode(*src as i32 - prev_row_first);
+            let mut c = 1usize;
+            while c + 8 <= width {
+                let x16 = vld1q_u16(src.add(c));
+                let l16 = vld1q_u16(src.add(c - 1));
+                let d0 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(x16))),
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(l16))),
+                );
+                let d1 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_high_u16(x16)),
+                    vreinterpretq_s32_u32(vmovl_high_u16(l16)),
+                );
+                let z0 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d0)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d0)),
+                );
+                let z1 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d1)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d1)),
+                );
+                vst1q_u32(dst.add(c), z0);
+                vst1q_u32(dst.add(c + 4), z1);
+                c += 8;
+            }
+            while c < width {
+                *dst.add(c) = zigzag_encode(*src.add(c) as i32 - *src.add(c - 1) as i32);
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_temporal_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: NEON is baseline on aarch64; `reserve(width)` guarantees writable capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            let mut c = 0usize;
+            while c + 8 <= width {
+                let x16 = vld1q_u16(c_ptr.add(c));
+                let p16 = vld1q_u16(p_ptr.add(c));
+                let d0 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(x16))),
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p16))),
+                );
+                let d1 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_high_u16(x16)),
+                    vreinterpretq_s32_u32(vmovl_high_u16(p16)),
+                );
+                let z0 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d0)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d0)),
+                );
+                let z1 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d1)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d1)),
+                );
+                vst1q_u32(dst.add(c), z0);
+                vst1q_u32(dst.add(c + 4), z1);
+                c += 8;
+            }
+            while c < width {
+                *dst.add(c) = zigzag_encode(*c_ptr.add(c) as i32 - *p_ptr.add(c) as i32);
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // MED_2D Encode NEON kernels (unmasked & masked)
+    // -------------------------------------------------------------------------
+
+    #[inline(always)]
+    unsafe fn expand_u8_mask_to_u16x8_neon(bits: u8, bit_masks: uint16x8_t) -> uint16x8_t {
+        vtstq_u16(vdupq_n_u16(bits as u16), bit_masks)
+    }
+
+    #[inline(always)]
+    unsafe fn blend_neon(if_false: int16x8_t, if_true: int16x8_t, mask: uint16x8_t) -> int16x8_t {
+        vbslq_s16(mask, if_true, if_false)
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_med2d_unmasked_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        if width == 0 {
+            return;
+        }
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: NEON is baseline on aarch64; `reserve(width)` guarantees writable capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            *dst = zigzag_encode(*c_ptr as i32 - *p_ptr as i32);
+            let sign16 = vdupq_n_s16(i16::MIN);
+            let mut c = 1usize;
+
+            while c + 8 <= width {
+                let x16 = vld1q_u16(c_ptr.add(c));
+                let a_s = veorq_s16(vreinterpretq_s16_u16(vld1q_u16(c_ptr.add(c - 1))), sign16);
+                let b_s = veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c))), sign16);
+                let c_s = veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c - 1))), sign16);
+
+                let lo = vminq_s16(a_s, b_s);
+                let hi = vmaxq_s16(a_s, b_s);
+                let clamped = vminq_s16(vmaxq_s16(c_s, lo), hi);
+                let pred = vreinterpretq_u16_s16(veorq_s16(
+                    vsubq_s16(vaddq_s16(a_s, b_s), clamped),
+                    sign16,
+                ));
+
+                let d0 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(x16))),
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(pred))),
+                );
+                let d1 = vsubq_s32(
+                    vreinterpretq_s32_u32(vmovl_high_u16(x16)),
+                    vreinterpretq_s32_u32(vmovl_high_u16(pred)),
+                );
+                let z0 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d0)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d0)),
+                );
+                let z1 = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(d1)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(d1)),
+                );
+                vst1q_u32(dst.add(c), z0);
+                vst1q_u32(dst.add(c + 4), z1);
+                c += 8;
+            }
+
+            while c < width {
+                let a = *c_ptr.add(c - 1) as i32;
+                let b = *p_ptr.add(c) as i32;
+                let cv = *p_ptr.add(c - 1) as i32;
+                let x = *c_ptr.add(c) as i32;
+                *dst.add(c) = zigzag_encode(x - med2d(a, b, cv));
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_med2d_masked_row(
+        cur: &[u16],
+        prev: &[u16],
+        cur_m: &[u8],
+        prev_m: &[u8],
+        prev_row_first: &mut i32,
+        out: &mut Vec<u32>,
+    ) {
+        let width = cur.len();
+        let n_bytes = width >> 3;
+        out.reserve(width);
+        let mut last_valid = *prev_row_first;
+        let mut saw_first = false;
+        // SAFETY: NEON is baseline on aarch64; `(width & 7) == 0` and `reserve(width)` holds.
+        unsafe {
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            let sign16 = vdupq_n_s16(i16::MIN);
+            let bit_masks = vld1q_u16(BIT_MASKS_U16.as_ptr());
+
+            for cb in 0..n_bytes {
+                let mb = *cur_m.get_unchecked(cb);
+                if mb == 0 {
+                    continue;
+                }
+                let pmb = *prev_m.get_unchecked(cb);
+                let c_base = cb << 3;
+                let a_in = if cb > 0 { (*cur_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
+                let c_in = if cb > 0 { (*prev_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
+
+                if cb > 0 && mb == 0xFF && pmb == 0xFF && a_in != 0 && c_in != 0 {
+                    let x16 = vld1q_u16(c_ptr.add(c_base));
+                    let a_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(c_ptr.add(c_base - 1))), sign16);
+                    let b_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c_base))), sign16);
+                    let c_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c_base - 1))), sign16);
+                    let lo = vminq_s16(a_s, b_s);
+                    let hi = vmaxq_s16(a_s, b_s);
+                    let clamped = vminq_s16(vmaxq_s16(c_s, lo), hi);
+                    let pred = vreinterpretq_u16_s16(veorq_s16(
+                        vsubq_s16(vaddq_s16(a_s, b_s), clamped),
+                        sign16,
+                    ));
+                    let d0 = vsubq_s32(
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(x16))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(pred))),
+                    );
+                    let d1 = vsubq_s32(
+                        vreinterpretq_s32_u32(vmovl_high_u16(x16)),
+                        vreinterpretq_s32_u32(vmovl_high_u16(pred)),
+                    );
+                    let z0 = veorq_u32(
+                        vreinterpretq_u32_s32(vshlq_n_s32::<1>(d0)),
+                        vreinterpretq_u32_s32(vshrq_n_s32::<31>(d0)),
+                    );
+                    let z1 = veorq_u32(
+                        vreinterpretq_u32_s32(vshlq_n_s32::<1>(d1)),
+                        vreinterpretq_u32_s32(vshrq_n_s32::<31>(d1)),
+                    );
+                    let base = out.len();
+                    let dst = out.as_mut_ptr().add(base);
+                    vst1q_u32(dst, z0);
+                    vst1q_u32(dst.add(4), z1);
+                    out.set_len(base + 8);
+                    if !saw_first {
+                        *prev_row_first = *c_ptr.add(c_base) as i32;
+                        saw_first = true;
+                    }
+                    last_valid = *c_ptr.add(c_base + 7) as i32;
+                    continue;
+                }
+
+                let a_ok_8 = (mb << 1) | a_in;
+                let b_ok_8 = pmb;
+                let c_ok_8 = (pmb << 1) | c_in;
+                let needs_lv = mb & !(a_ok_8 | b_ok_8 | c_ok_8);
+                if cb > 0 && needs_lv == 0 {
+                    let x16 = vld1q_u16(c_ptr.add(c_base));
+                    let a_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(c_ptr.add(c_base - 1))), sign16);
+                    let b_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c_base))), sign16);
+                    let c_s =
+                        veorq_s16(vreinterpretq_s16_u16(vld1q_u16(p_ptr.add(c_base - 1))), sign16);
+
+                    let lo = vminq_s16(a_s, b_s);
+                    let hi = vmaxq_s16(a_s, b_s);
+                    let med = vsubq_s16(vaddq_s16(a_s, b_s), vminq_s16(vmaxq_s16(c_s, lo), hi));
+                    let avg = vaddq_s16(
+                        vandq_s16(a_s, b_s),
+                        vshrq_n_s16::<1>(veorq_s16(a_s, b_s)),
+                    );
+
+                    let m_a = expand_u8_mask_to_u16x8_neon(a_ok_8, bit_masks);
+                    let m_b = expand_u8_mask_to_u16x8_neon(b_ok_8, bit_masks);
+                    let m_c = expand_u8_mask_to_u16x8_neon(c_ok_8, bit_masks);
+                    let m_ab = vandq_u16(m_a, m_b);
+                    let m_abc = vandq_u16(m_ab, m_c);
+
+                    let one_or_c = blend_neon(blend_neon(c_s, b_s, m_b), a_s, m_a);
+                    let fb = blend_neon(one_or_c, avg, m_ab);
+                    let pred = vreinterpretq_u16_s16(veorq_s16(blend_neon(fb, med, m_abc), sign16));
+
+                    let d0 = vsubq_s32(
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(x16))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(pred))),
+                    );
+                    let d1 = vsubq_s32(
+                        vreinterpretq_s32_u32(vmovl_high_u16(x16)),
+                        vreinterpretq_s32_u32(vmovl_high_u16(pred)),
+                    );
+                    let z0 = veorq_u32(
+                        vreinterpretq_u32_s32(vshlq_n_s32::<1>(d0)),
+                        vreinterpretq_u32_s32(vshrq_n_s32::<31>(d0)),
+                    );
+                    let z1 = veorq_u32(
+                        vreinterpretq_u32_s32(vshlq_n_s32::<1>(d1)),
+                        vreinterpretq_u32_s32(vshrq_n_s32::<31>(d1)),
+                    );
+
+                    let mut base = out.len();
+                    let dst = out.as_mut_ptr();
+                    if mb == 0xFF {
+                        vst1q_u32(dst.add(base), z0);
+                        vst1q_u32(dst.add(base + 4), z1);
+                        out.set_len(base + 8);
+                    } else {
+                        let mut tmp = [0u32; 8];
+                        vst1q_u32(tmp.as_mut_ptr(), z0);
+                        vst1q_u32(tmp.as_mut_ptr().add(4), z1);
+                        let mut bits = mb;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            *dst.add(base) = *tmp.get_unchecked(bit);
+                            base += 1;
+                            bits &= bits - 1;
+                        }
+                        out.set_len(base);
+                    }
+                    if !saw_first {
+                        *prev_row_first = *c_ptr.add(c_base + mb.trailing_zeros() as usize) as i32;
+                        saw_first = true;
+                    }
+                    let hi_bit = 7 - mb.leading_zeros() as usize;
+                    last_valid = *c_ptr.add(c_base + hi_bit) as i32;
+                    continue;
+                }
+
+                let mut a_ok = a_in != 0;
+                let mut c_ok = c_in != 0;
+                let mut left = if a_ok { *c_ptr.add(c_base - 1) as i32 } else { 0 };
+                let mut up_left = if c_ok { *p_ptr.add(c_base - 1) as i32 } else { 0 };
+                for bit in 0..8 {
+                    let cur_valid = ((mb >> bit) & 1) != 0;
+                    let b_ok = ((pmb >> bit) & 1) != 0;
+                    let up = *p_ptr.add(c_base + bit) as i32;
+                    if cur_valid {
+                        let x = *c_ptr.add(c_base + bit) as i32;
+                        let pred = if a_ok && b_ok && c_ok {
+                            med2d(left, up, up_left)
+                        } else if a_ok && b_ok {
+                            (left + up) >> 1
+                        } else if a_ok {
+                            left
+                        } else if b_ok {
+                            up
+                        } else if c_ok {
+                            up_left
+                        } else {
+                            last_valid
+                        };
+                        out.push(zigzag_encode(x - pred));
+                        if !saw_first {
+                            *prev_row_first = x;
+                            saw_first = true;
+                        }
+                        last_valid = x;
+                        left = x;
+                    }
+                    a_ok = cur_valid;
+                    c_ok = b_ok;
+                    up_left = up;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed i32 -> i16 pack & 8x8 i16 in-register transpose (NEON)
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    unsafe fn pack_i32_to_i16_neon(src: &[i32], dst: &mut [i16]) -> bool {
+        let n = src.len();
+        debug_assert_eq!(n, dst.len());
+        let bias32 = vdupq_n_s32(0x8000);
+        let mut or_v = vdupq_n_s32(0);
+        let mut i = 0usize;
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+
+        while i + 8 <= n {
+            let d0 = vld1q_s32(s_ptr.add(i));
+            let d1 = vld1q_s32(s_ptr.add(i + 4));
+            or_v = vorrq_s32(
+                or_v,
+                vorrq_s32(vaddq_s32(d0, bias32), vaddq_s32(d1, bias32)),
+            );
+            vst1q_s16(d_ptr.add(i), vcombine_s16(vqmovn_s32(d0), vqmovn_s32(d1)));
+            i += 8;
+        }
+
+        let mut or_s = vgetq_lane_s32::<0>(or_v)
+            | vgetq_lane_s32::<1>(or_v)
+            | vgetq_lane_s32::<2>(or_v)
+            | vgetq_lane_s32::<3>(or_v);
+        while i < n {
+            let d = *s_ptr.add(i);
+            or_s |= d.wrapping_add(0x8000);
+            *d_ptr.add(i) = d as i16;
+            i += 1;
+        }
+        (or_s & !0xFFFF) == 0
+    }
+
+    #[inline(always)]
+    unsafe fn transpose8x8_i16_neon(r: &mut [int16x8_t; 8]) {
+        let t0 = vzip1q_s16(r[0], r[1]);
+        let t1 = vzip2q_s16(r[0], r[1]);
+        let t2 = vzip1q_s16(r[2], r[3]);
+        let t3 = vzip2q_s16(r[2], r[3]);
+        let t4 = vzip1q_s16(r[4], r[5]);
+        let t5 = vzip2q_s16(r[4], r[5]);
+        let t6 = vzip1q_s16(r[6], r[7]);
+        let t7 = vzip2q_s16(r[6], r[7]);
+
+        let u0 = vzip1q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2));
+        let u1 = vzip2q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2));
+        let u2 = vzip1q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3));
+        let u3 = vzip2q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3));
+        let u4 = vzip1q_s32(vreinterpretq_s32_s16(t4), vreinterpretq_s32_s16(t6));
+        let u5 = vzip2q_s32(vreinterpretq_s32_s16(t4), vreinterpretq_s32_s16(t6));
+        let u6 = vzip1q_s32(vreinterpretq_s32_s16(t5), vreinterpretq_s32_s16(t7));
+        let u7 = vzip2q_s32(vreinterpretq_s32_s16(t5), vreinterpretq_s32_s16(t7));
+
+        r[0] = vreinterpretq_s16_s64(vzip1q_s64(
+            vreinterpretq_s64_s32(u0),
+            vreinterpretq_s64_s32(u4),
+        ));
+        r[1] = vreinterpretq_s16_s64(vzip2q_s64(
+            vreinterpretq_s64_s32(u0),
+            vreinterpretq_s64_s32(u4),
+        ));
+        r[2] = vreinterpretq_s16_s64(vzip1q_s64(
+            vreinterpretq_s64_s32(u1),
+            vreinterpretq_s64_s32(u5),
+        ));
+        r[3] = vreinterpretq_s16_s64(vzip2q_s64(
+            vreinterpretq_s64_s32(u1),
+            vreinterpretq_s64_s32(u5),
+        ));
+        r[4] = vreinterpretq_s16_s64(vzip1q_s64(
+            vreinterpretq_s64_s32(u2),
+            vreinterpretq_s64_s32(u6),
+        ));
+        r[5] = vreinterpretq_s16_s64(vzip2q_s64(
+            vreinterpretq_s64_s32(u2),
+            vreinterpretq_s64_s32(u6),
+        ));
+        r[6] = vreinterpretq_s16_s64(vzip1q_s64(
+            vreinterpretq_s64_s32(u3),
+            vreinterpretq_s64_s32(u7),
+        ));
+        r[7] = vreinterpretq_s16_s64(vzip2q_s64(
+            vreinterpretq_s64_s32(u3),
+            vreinterpretq_s64_s32(u7),
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // Unmasked 8-row NEON Diagonal Wavefront MED_2D Decode
+    // -------------------------------------------------------------------------
+
+    pub(super) fn reconstruct_med2d_unmasked_rows(
+        cursor: &mut ResidualCursor<'_>,
+        frame: &mut [u16],
+        width: usize,
+        height: usize,
+        oor: &mut i32,
+    ) -> Result<(), DepthError> {
+        let mut r = 1usize;
+
+        if width >= 16 && r + 8 <= height {
+            let mut strip_res = vec![0i16; 8 * width];
+            while r + 8 <= height {
+                let total = 8 * width;
+                let mut wide_opt: Option<Vec<i32>> = None;
+                let mut filled = 0usize;
+                while filled < total {
+                    let chunk = cursor.take_chunk(total - filled)?;
+                    if let Some(ref mut wbuf) = wide_opt {
+                        wbuf.extend_from_slice(chunk);
+                    } else if !unsafe {
+                        pack_i32_to_i16_neon(chunk, &mut strip_res[filled..filled + chunk.len()])
+                    } {
+                        let mut wbuf = Vec::with_capacity(total);
+                        for &v in &strip_res[..filled] {
+                            wbuf.push(v as i32);
+                        }
+                        wbuf.extend_from_slice(chunk);
+                        wide_opt = Some(wbuf);
+                    }
+                    filled += chunk.len();
+                }
+                if let Some(wbuf) = wide_opt {
+                    reconstruct_unmasked_strip_from_i32(frame, r, 8, width, &wbuf, oor);
+                } else {
+                    unsafe {
+                        reconstruct_med2d_unmasked_strip_neon_8(frame, r, width, &strip_res, oor);
+                    }
+                }
+                r += 8;
+            }
+        }
+
+        while r < height {
+            reconstruct_med2d_unmasked_row_scalar(cursor, frame, r, width, oor)?;
+            r += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    unsafe fn reconstruct_med2d_unmasked_strip_neon_8(
+        frame: &mut [u16],
+        r0: usize,
+        width: usize,
+        strip_res: &[i16],
+        oor: &mut i32,
+    ) {
+        debug_assert!(r0 >= 1 && width >= 16);
+        let mut o = *oor;
+
+        // 1. Prologue: row r0 + k, cols 0..(8 - k)
+        for k in 0..8usize {
+            let r = r0 + k;
+            let row_res = &strip_res[k * width..(k + 1) * width];
+            let (top_half, cur_half) = frame.split_at_mut(r * width);
+            let prev = &top_half[(r - 1) * width..];
+            let cur = &mut cur_half[..width];
+            let mut up_left = *prev.get_unchecked(0) as i32;
+            let mut left = up_left + *row_res.get_unchecked(0) as i32;
+            o |= left;
+            *cur.get_unchecked_mut(0) = left as u16;
+            let end_c = 8 - k;
+            for col in 1..end_c {
+                let up = *prev.get_unchecked(col) as i32;
+                let val = med2d(left, up, up_left) + *row_res.get_unchecked(col) as i32;
+                o |= val;
+                *cur.get_unchecked_mut(col) = val as u16;
+                left = val;
+                up_left = up;
+            }
+        }
+
+        let mut a_init = [0i16; 8];
+        let mut c_init = [0i16; 8];
+        for k in 0..8usize {
+            let col = 7 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+        }
+        let mut a = vld1q_s16(a_init.as_ptr());
+        let mut c = vld1q_s16(c_init.as_ptr());
+        let sign16 = vdupq_n_s16(i16::MIN);
+        let mut oor_v = vdupq_n_s16(0);
+
+        let frame_ptr = frame.as_mut_ptr();
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
+        let res_ptr = strip_res.as_ptr();
+
+        let mut d0 = 8usize;
+        while d0 + 8 <= width {
+            let mut m = [vdupq_n_s16(0); 8];
+            for (k, slot) in m.iter_mut().enumerate() {
+                *slot = vld1q_s16(res_ptr.add(k * width + (d0 - k)));
+            }
+            transpose8x8_i16_neon(&mut m);
+
+            let mut out_v = [vdupq_n_s16(0); 8];
+            for t in 0..8usize {
+                let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
+                let b = vextq_s16::<7>(vdupq_n_s16(top_s), a);
+
+                let res = m[t];
+                let lo = vminq_s16(a, b);
+                let hi = vmaxq_s16(a, b);
+                let ab = vaddq_s16(a, b);
+                let mc = vmaxq_s16(c, lo);
+                let abr = vaddq_s16(ab, res);
+                let clamped = vminq_s16(mc, hi);
+                let val = vsubq_s16(abr, clamped);
+
+                let pred = vsubq_s16(ab, clamped);
+                let sat = vqaddq_s16(pred, res);
+                oor_v = vorrq_s16(oor_v, veorq_s16(val, sat));
+
+                out_v[t] = val;
+                c = b;
+                a = val;
+            }
+
+            transpose8x8_i16_neon(&mut out_v);
+            for (k, &ov) in out_v.iter().enumerate() {
+                let u = vreinterpretq_u16_s16(veorq_s16(ov, sign16));
+                vst1q_u16(f_ptr.add(k * width + (d0 - k)), u);
+            }
+            d0 += 8;
+        }
+
+        if vmaxvq_u32(vreinterpretq_u32_s16(oor_v)) != 0 {
+            o |= -1;
+        }
+
+        // 3. Epilogue: row r0 + k, cols (d0 - k)..width
+        for k in 0..8usize {
+            let r = r0 + k;
+            let start_c = d0 - k;
+            if start_c < width {
+                let row_res = &strip_res[k * width..(k + 1) * width];
+                let (top_half, cur_half) = frame.split_at_mut(r * width);
+                let prev = &top_half[(r - 1) * width..];
+                let cur = &mut cur_half[..width];
+                let mut left = *cur.get_unchecked(start_c - 1) as i32;
+                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                for col in start_c..width {
+                    let up = *prev.get_unchecked(col) as i32;
+                    let val = med2d(left, up, up_left) + *row_res.get_unchecked(col) as i32;
+                    o |= val;
+                    *cur.get_unchecked_mut(col) = val as u16;
+                    left = val;
+                    up_left = up;
+                }
+            }
+        }
+        *oor = o;
+    }
+
+    // -------------------------------------------------------------------------
+    // Masked 8-row NEON Diagonal Wavefront MED_2D Decode
+    // -------------------------------------------------------------------------
+
+    unsafe fn expand_masked_row_residuals_neon(
+        cursor: &mut ResidualCursor<'_>,
+        row_m: &[u8],
+        dst_i16: &mut [i16],
+    ) -> Result<Option<Vec<i32>>, DepthError> {
+        let width = dst_i16.len();
+        let n_bytes = row_m.len();
+        let mut wide_opt: Option<Vec<i32>> = None;
+        let zero16 = vdupq_n_s16(0);
+        let bias32 = vdupq_n_s32(0x8000);
+        let d_ptr = dst_i16.as_mut_ptr();
+        let mut cb = 0usize;
+
+        while cb < n_bytes {
+            let mb = *row_m.get_unchecked(cb);
+            if mb == 0 {
+                let run_start = cb;
+                while cb < n_bytes && *row_m.get_unchecked(cb) == 0 {
+                    cb += 1;
+                }
+                let c0 = run_start << 3;
+                let c1 = cb << 3;
+                if let Some(ref mut w) = wide_opt {
+                    w[c0..c1].fill(0);
+                } else {
+                    let mut z = c0;
+                    while z < c1 {
+                        vst1q_s16(d_ptr.add(z), zero16);
+                        z += 8;
+                    }
+                }
+                continue;
+            }
+            if mb == 0xFF {
+                let run_start = cb;
+                while cb < n_bytes && *row_m.get_unchecked(cb) == 0xFF {
+                    cb += 1;
+                }
+                let mut off = run_start << 3;
+                let end = cb << 3;
+                while off < end {
+                    let chunk = cursor.take_chunk(end - off)?;
+                    let clen = chunk.len();
+                    if let Some(ref mut w) = wide_opt {
+                        w[off..off + clen].copy_from_slice(chunk);
+                    } else if !pack_i32_to_i16_neon(chunk, &mut dst_i16[off..off + clen]) {
+                        let mut w = vec![0i32; width];
+                        for (dst_s, &src_s) in w[..off].iter_mut().zip(&dst_i16[..off]) {
+                            *dst_s = src_s as i32;
+                        }
+                        w[off..off + clen].copy_from_slice(chunk);
+                        wide_opt = Some(w);
+                    }
+                    off += clen;
+                }
+                continue;
+            }
+
+            // Mixed mask byte: 1-instruction TBL scatter when >= 8 buffered residuals remain
+            let c_base = cb << 3;
+            let cnt = mb.count_ones() as usize;
+            if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
+                let d0 = vld1q_s32(cursor.buf.as_ptr().add(cursor.pos));
+                let d1 = vld1q_s32(cursor.buf.as_ptr().add(cursor.pos + 4));
+                let or_v = vorrq_s32(vaddq_s32(d0, bias32), vaddq_s32(d1, bias32));
+                let or_s = vgetq_lane_s32::<0>(or_v)
+                    | vgetq_lane_s32::<1>(or_v)
+                    | vgetq_lane_s32::<2>(or_v)
+                    | vgetq_lane_s32::<3>(or_v);
+                if (or_s & !0xFFFF) == 0 {
+                    let p16 = vcombine_s16(vqmovn_s32(d0), vqmovn_s32(d1));
+                    let shuf = vld1q_u8(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr());
+                    let scattered = vreinterpretq_s16_u8(vqtbl1q_u8(
+                        vreinterpretq_u8_s16(p16),
+                        shuf,
+                    ));
+                    vst1q_s16(d_ptr.add(c_base), scattered);
+                    cursor.pos += cnt;
+                    cb += 1;
+                    continue;
+                }
+            }
+
+            if let Some(ref mut w) = wide_opt {
+                w[c_base..c_base + 8].fill(0);
+                let mut bits = mb;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    w[c_base + bit] = cursor.next_res()?;
+                    bits &= bits - 1;
+                }
+            } else {
+                vst1q_s16(d_ptr.add(c_base), zero16);
+                let mut bits = mb;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let d = cursor.next_res()?;
+                    if !fits_i16(d) {
+                        let mut w = vec![0i32; width];
+                        for (dst_s, &src_s) in
+                            w[..(c_base + 8)].iter_mut().zip(&dst_i16[..(c_base + 8)])
+                        {
+                            *dst_s = src_s as i32;
+                        }
+                        w[c_base + bit] = d;
+                        bits &= bits - 1;
+                        while bits != 0 {
+                            let b2 = bits.trailing_zeros() as usize;
+                            w[c_base + b2] = cursor.next_res()?;
+                            bits &= bits - 1;
+                        }
+                        wide_opt = Some(w);
+                        break;
+                    }
+                    *d_ptr.add(c_base + bit) = d as i16;
+                    bits &= bits - 1;
+                }
+            }
+            cb += 1;
+        }
+
+        Ok(wide_opt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconstruct_med2d_masked_rows(
+        cursor: &mut ResidualCursor<'_>,
+        frame: &mut [u16],
+        mask: &[u8],
+        width: usize,
+        height: usize,
+        zero_value: u16,
+        prev_row_first: &mut i32,
+        oor: &mut i32,
+    ) -> Result<(), DepthError> {
+        debug_assert!((width & 7) == 0);
+        let row_bytes = width >> 3;
+        let mut r = 1usize;
+
+        if width >= 16 && r + 8 <= height {
+            let mut strip_res = vec![0i16; 8 * width];
+            while r + 8 <= height {
+                let (can_wave, fc, sources) =
+                    analyze_masked_strip::<8>(mask, r, width, *prev_row_first);
+                if fc.iter().all(Option::is_none) {
+                    r += 8;
+                    continue;
+                }
+                if !can_wave {
+                    reconstruct_med2d_masked_row_scalar(
+                        cursor,
+                        frame,
+                        mask,
+                        r,
+                        width,
+                        prev_row_first,
+                        oor,
+                    )?;
+                    r += 1;
+                    continue;
+                }
+
+                let mut wide_strip: Option<Vec<i32>> = None;
+                for k in 0..8usize {
+                    let row_m = &mask[(r + k) * row_bytes..(r + k + 1) * row_bytes];
+                    if fc[k].is_none() {
+                        strip_res[k * width..(k + 1) * width].fill(0);
+                        if let Some(ref mut ws) = wide_strip {
+                            ws[k * width..(k + 1) * width].fill(0);
+                        }
+                        continue;
+                    }
+                    let row_wide = unsafe {
+                        expand_masked_row_residuals_neon(
+                            cursor,
+                            row_m,
+                            &mut strip_res[k * width..(k + 1) * width],
+                        )?
+                    };
+                    if let Some(rw) = row_wide {
+                        let ws = wide_strip.get_or_insert_with(|| {
+                            let mut v = vec![0i32; 8 * width];
+                            for j in 0..k {
+                                for c in 0..width {
+                                    v[j * width + c] = strip_res[j * width + c] as i32;
+                                }
+                            }
+                            v
+                        });
+                        ws[k * width..(k + 1) * width].copy_from_slice(&rw);
+                    } else if let Some(ref mut ws) = wide_strip {
+                        for c in 0..width {
+                            ws[k * width + c] = strip_res[k * width + c] as i32;
+                        }
+                    }
+                }
+
+                if let Some(ws) = wide_strip {
+                    reconstruct_masked_strip_from_i32(
+                        frame,
+                        mask,
+                        r,
+                        8,
+                        width,
+                        &ws,
+                        prev_row_first,
+                        oor,
+                    );
+                } else {
+                    unsafe {
+                        reconstruct_med2d_masked_strip_neon_8(
+                            frame,
+                            mask,
+                            r,
+                            width,
+                            zero_value,
+                            &strip_res,
+                            &fc,
+                            &sources,
+                            prev_row_first,
+                            oor,
+                        );
+                    }
+                }
+                r += 8;
+            }
+        }
+
+        while r < height {
+            reconstruct_med2d_masked_row_scalar(cursor, frame, mask, r, width, prev_row_first, oor)?;
+            r += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn reconstruct_med2d_masked_strip_neon_8(
+        frame: &mut [u16],
+        mask: &[u8],
+        r0: usize,
+        width: usize,
+        zero_value: u16,
+        strip_res: &[i16],
+        fc: &[Option<usize>; 8],
+        sources: &[PrevRowSource; 8],
+        prev_row_first: &mut i32,
+        oor: &mut i32,
+    ) {
+        debug_assert!(r0 >= 1 && width >= 16 && (width & 7) == 0);
+        let row_bytes = width >> 3;
+        let mut o = *oor;
+        let mut lv_init = [0i16; 8];
+
+        // 1. Prologue: row r0 + k, cols 0..(8 - k)
+        for k in 0..8usize {
+            let r = r0 + k;
+            let row_off = r * width;
+            let row_res = &strip_res[k * width..(k + 1) * width];
+            let mut last_valid = match sources[k] {
+                PrevRowSource::Known(v) => v,
+                PrevRowSource::InStrip { k: kp, fc: fcp } => {
+                    if fcp < 8 - kp {
+                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                    } else {
+                        0
+                    }
+                }
+            };
+            let end_c = 8 - k;
+            for col in 0..end_c {
+                if mask_is_valid(mask, row_off + col) {
+                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let val = pred + *row_res.get_unchecked(col) as i32;
+                    o |= val;
+                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    last_valid = val;
+                }
+            }
+            lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
+        }
+
+        let mut a_init = [0i16; 8];
+        let mut c_init = [0i16; 8];
+        let mut a_ok_bits = 0u8;
+        let mut c_ok_bits = 0u8;
+        for k in 0..8usize {
+            let col = 7 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            if mask_is_valid(mask, (r0 + k) * width + col) {
+                a_ok_bits |= 1u8 << k;
+            }
+            if mask_is_valid(mask, (r0 + k - 1) * width + col) {
+                c_ok_bits |= 1u8 << k;
+            }
+        }
+
+        let mut a = vld1q_s16(a_init.as_ptr());
+        let mut c = vld1q_s16(c_init.as_ptr());
+        let mut last_valid_v = vld1q_s16(lv_init.as_ptr());
+        let sign16 = vdupq_n_s16(i16::MIN);
+        let zero_val_v = vdupq_n_s16(zero_value as i16);
+        let bit_masks = vld1q_u16(BIT_MASKS_U16.as_ptr());
+        let mut oor_v = vdupq_n_s16(0);
+
+        let frame_ptr = frame.as_mut_ptr();
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
+        let res_ptr = strip_res.as_ptr();
+        let m_ptr = mask.as_ptr();
+
+        let mut d0 = 8usize;
+        while d0 + 8 <= width {
+            let q = d0 >> 3;
+            let top_m = *m_ptr.add((r0 - 1) * row_bytes + q);
+
+            let mut mb_u64 = *m_ptr.add(r0 * row_bytes + q) as u64;
+            for k in 1..8usize {
+                let p = m_ptr.add((r0 + k) * row_bytes + q - 1);
+                let w = u16::from_le_bytes([*p, *p.add(1)]);
+                mb_u64 |= ((w >> (8 - k)) as u8 as u64) << (k * 8);
+            }
+
+            if mb_u64 == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+                d0 += 8;
+                continue;
+            }
+
+            let mut m = [vdupq_n_s16(0); 8];
+            for (k, slot) in m.iter_mut().enumerate() {
+                *slot = vld1q_s16(res_ptr.add(k * width + (d0 - k)));
+            }
+            transpose8x8_i16_neon(&mut m);
+
+            let mut out_v = [vdupq_n_s16(0); 8];
+            if mb_u64 == u64::MAX && top_m == 0xFF && a_ok_bits == 0xFF && c_ok_bits == 0xFF {
+                for t in 0..8usize {
+                    let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
+                    let b = vextq_s16::<7>(vdupq_n_s16(top_s), a);
+
+                    let res = m[t];
+                    let lo = vminq_s16(a, b);
+                    let hi = vmaxq_s16(a, b);
+                    let ab = vaddq_s16(a, b);
+                    let mc = vmaxq_s16(c, lo);
+                    let abr = vaddq_s16(ab, res);
+                    let clamped = vminq_s16(mc, hi);
+                    let val = vsubq_s16(abr, clamped);
+
+                    let pred = vsubq_s16(ab, clamped);
+                    let sat = vqaddq_s16(pred, res);
+                    oor_v = vorrq_s16(oor_v, veorq_s16(val, sat));
+
+                    out_v[t] = veorq_s16(val, sign16);
+                    c = b;
+                    a = val;
+                }
+                last_valid_v = a;
+            } else {
+                let step_bits = transpose_8x8_bits_u64(mb_u64);
+                let mut m_a = expand_u8_mask_to_u16x8_neon(a_ok_bits, bit_masks);
+                let mut m_c = expand_u8_mask_to_u16x8_neon(c_ok_bits, bit_masks);
+
+                for t in 0..8usize {
+                    let top_s = (*top_ptr.add(d0 + t) ^ 0x8000) as i16;
+                    let b = vextq_s16::<7>(vdupq_n_s16(top_s), a);
+
+                    let top_ok = (top_m >> t) & 1;
+                    let b_ok_bits = (a_ok_bits << 1) | top_ok;
+                    let cur_ok_bits = step_bits[t];
+
+                    let m_b = expand_u8_mask_to_u16x8_neon(b_ok_bits, bit_masks);
+                    let m_cur = expand_u8_mask_to_u16x8_neon(cur_ok_bits, bit_masks);
+                    let m_ab = vandq_u16(m_a, m_b);
+                    let m_abc = vandq_u16(m_ab, m_c);
+
+                    let res = m[t];
+                    let lo = vminq_s16(a, b);
+                    let hi = vmaxq_s16(a, b);
+                    let ab = vaddq_s16(a, b);
+                    let mc = vmaxq_s16(c, lo);
+                    let abr = vaddq_s16(ab, res);
+                    let clamped = vminq_s16(mc, hi);
+                    let med_val = vsubq_s16(abr, clamped);
+
+                    let avg_val = vaddq_s16(
+                        vaddq_s16(vandq_s16(a, b), res),
+                        vshrq_n_s16::<1>(veorq_s16(a, b)),
+                    );
+                    let no_ab = blend_neon(last_valid_v, c, m_c);
+                    let one_or_none = blend_neon(blend_neon(no_ab, b, m_b), a, m_a);
+                    let oon_val = vaddq_s16(one_or_none, res);
+                    let fb_val = blend_neon(oon_val, avg_val, m_ab);
+
+                    let val = blend_neon(fb_val, med_val, m_abc);
+
+                    let pred = vsubq_s16(val, res);
+                    let sat = vqaddq_s16(pred, res);
+                    oor_v = vorrq_s16(oor_v, veorq_s16(val, sat));
+
+                    last_valid_v = blend_neon(last_valid_v, val, m_cur);
+                    out_v[t] = blend_neon(zero_val_v, veorq_s16(val, sign16), m_cur);
+
+                    c = b;
+                    a = val;
+                    c_ok_bits = b_ok_bits;
+                    a_ok_bits = cur_ok_bits;
+                    m_c = m_b;
+                    m_a = m_cur;
+                }
+            }
+
+            transpose8x8_i16_neon(&mut out_v);
+            for (k, &ov) in out_v.iter().enumerate() {
+                vst1q_u16(f_ptr.add(k * width + (d0 - k)), vreinterpretq_u16_s16(ov));
+            }
+            d0 += 8;
+        }
+
+        if vmaxvq_u32(vreinterpretq_u32_s16(oor_v)) != 0 {
+            o |= -1;
+        }
+
+        let mut lv_end = [0i16; 8];
+        vst1q_s16(lv_end.as_mut_ptr(), last_valid_v);
+        for k in 0..8usize {
+            let r = r0 + k;
+            let start_c = d0 - k;
+            if start_c < width {
+                let row_off = r * width;
+                let row_res = &strip_res[k * width..(k + 1) * width];
+                let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
+                for col in start_c..width {
+                    if mask_is_valid(mask, row_off + col) {
+                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let val = pred + *row_res.get_unchecked(col) as i32;
+                        o |= val;
+                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        last_valid = val;
+                    }
+                }
+            }
+        }
+
+        for k in (0..8usize).rev() {
+            if let Some(c0) = fc[k] {
+                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                break;
+            }
+        }
+        *oor = o;
+    }
+}
+
+// =============================================================================
+// wasm32 simd128 kernels (`target_feature = "simd128"`)
+// =============================================================================
+
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+use simd_wasm as simd_arch;
+
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd_wasm {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::arch::wasm32::*;
+
+    use super::{
+        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
+        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
+        reconstruct_unmasked_strip_from_i32, zigzag_encode, PrevRowSource, ResidualCursor,
+        EXPAND_SHUF_I16,
+    };
+    use crate::mask::mask_is_valid;
+    use crate::types::DepthError;
+
+    // -------------------------------------------------------------------------
+    // Horizontal prefix sum & temporal add (LiDAR / HorizDelta decode hot path)
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    pub(super) fn horiz_prefix_sum_u16(
+        res: &[i32],
+        dst: &mut [u16],
+        left: &mut i32,
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, dst.len());
+        // SAFETY: `simd128` is enabled via `target_feature`; slice bounds enforced by loops.
+        unsafe {
+            let zero = i32x4_splat(0);
+            let mut carry = i32x4_splat(*left);
+            let mut oor_v = zero;
+            let mut i = 0usize;
+            let r_ptr = res.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+
+            while i + 8 <= n {
+                let d0 = v128_load(r_ptr.add(i).cast());
+                let t0 = i32x4_add(d0, i32x4_shuffle::<3, 4, 5, 6>(zero, d0));
+                let p0 = i32x4_add(t0, i32x4_shuffle::<2, 3, 4, 5>(zero, t0));
+
+                let d1 = v128_load(r_ptr.add(i + 4).cast());
+                let t1 = i32x4_add(d1, i32x4_shuffle::<3, 4, 5, 6>(zero, d1));
+                let p1 = i32x4_add(t1, i32x4_shuffle::<2, 3, 4, 5>(zero, t1));
+
+                let v0 = i32x4_add(p0, carry);
+                let carry1 = i32x4_shuffle::<3, 3, 3, 3>(v0, v0);
+                let v1 = i32x4_add(p1, carry1);
+                carry = i32x4_shuffle::<3, 3, 3, 3>(v1, v1);
+
+                oor_v = v128_or(oor_v, v128_or(v0, v1));
+                v128_store(d_ptr.add(i).cast(), u16x8_narrow_i32x4(v0, v1));
+                i += 8;
+            }
+
+            let o32 = i32x4_extract_lane::<0>(oor_v)
+                | i32x4_extract_lane::<1>(oor_v)
+                | i32x4_extract_lane::<2>(oor_v)
+                | i32x4_extract_lane::<3>(oor_v);
+            let mut oor_s = *oor | o32;
+            let mut l = i32x4_extract_lane::<0>(carry);
+
+            while i < n {
+                l += *r_ptr.add(i);
+                oor_s |= l;
+                *d_ptr.add(i) = l as u16;
+                i += 1;
+            }
+            *left = l;
+            *oor = oor_s;
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn temporal_add_u16(
+        prev: &[u16],
+        res: &[i32],
+        dst: &mut [u16],
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, prev.len());
+        debug_assert_eq!(n, dst.len());
+        // SAFETY: `simd128` is enabled via `target_feature`; slice bounds enforced by loops.
+        unsafe {
+            let mut oor_v = i32x4_splat(0);
+            let mut i = 0usize;
+            let p_ptr = prev.as_ptr();
+            let r_ptr = res.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+
+            while i + 8 <= n {
+                let p16 = v128_load(p_ptr.add(i).cast());
+                let p0 = i32x4_extend_low_u16x8(p16);
+                let p1 = i32x4_extend_high_u16x8(p16);
+                let d0 = v128_load(r_ptr.add(i).cast());
+                let d1 = v128_load(r_ptr.add(i + 4).cast());
+                let v0 = i32x4_add(p0, d0);
+                let v1 = i32x4_add(p1, d1);
+                oor_v = v128_or(oor_v, v128_or(v0, v1));
+                v128_store(d_ptr.add(i).cast(), u16x8_narrow_i32x4(v0, v1));
+                i += 8;
+            }
+
+            let o32 = i32x4_extract_lane::<0>(oor_v)
+                | i32x4_extract_lane::<1>(oor_v)
+                | i32x4_extract_lane::<2>(oor_v)
+                | i32x4_extract_lane::<3>(oor_v);
+            let mut oor_s = *oor | o32;
+
+            while i < n {
+                let v = *p_ptr.add(i) as i32 + *r_ptr.add(i);
+                oor_s |= v;
+                *d_ptr.add(i) = v as u16;
+                i += 1;
+            }
+            *oor = oor_s;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // P-frame SAR & horizontal/temporal row encode kernels
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    pub(super) fn pframe_row_sar(cur: &[u16], prev: &[u16], prev_row_first: i32) -> (u64, u64) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        if width == 0 {
+            return (0, 0);
+        }
+        // SAFETY: `simd128` is enabled via `target_feature`; `width > 0` checked above.
+        unsafe {
+            let c0 = *cur.get_unchecked(0) as i32;
+            let mut sar_i = (c0 - prev_row_first).unsigned_abs() as u64;
+            let mut sar_t = (c0 - *prev.get_unchecked(0) as i32).unsigned_abs() as u64;
+
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            let mut c = 1usize;
+
+            while c + 8 <= width {
+                let chunk_end = (c + 8192).min(width - ((width - c) & 7));
+                let mut acc_i = u32x4_splat(0);
+                let mut acc_t = u32x4_splat(0);
+                while c < chunk_end {
+                    let x = v128_load(c_ptr.add(c).cast());
+                    let l = v128_load(c_ptr.add(c - 1).cast());
+                    let p = v128_load(p_ptr.add(c).cast());
+                    let di = v128_or(u16x8_sub_sat(x, l), u16x8_sub_sat(l, x));
+                    let dt = v128_or(u16x8_sub_sat(x, p), u16x8_sub_sat(p, x));
+                    acc_i = i32x4_add(acc_i, i32x4_extadd_pairwise_u16x8(di));
+                    acc_t = i32x4_add(acc_t, i32x4_extadd_pairwise_u16x8(dt));
+                    c += 8;
+                }
+                sar_i += u32x4_extract_lane::<0>(acc_i) as u64
+                    + u32x4_extract_lane::<1>(acc_i) as u64
+                    + u32x4_extract_lane::<2>(acc_i) as u64
+                    + u32x4_extract_lane::<3>(acc_i) as u64;
+                sar_t += u32x4_extract_lane::<0>(acc_t) as u64
+                    + u32x4_extract_lane::<1>(acc_t) as u64
+                    + u32x4_extract_lane::<2>(acc_t) as u64
+                    + u32x4_extract_lane::<3>(acc_t) as u64;
+            }
+
+            while c < width {
+                let x = *c_ptr.add(c) as i32;
+                let l = *c_ptr.add(c - 1) as i32;
+                let p = *p_ptr.add(c) as i32;
+                sar_i += (x - l).unsigned_abs() as u64;
+                sar_t += (x - p).unsigned_abs() as u64;
+                c += 1;
+            }
+            (sar_i, sar_t)
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_horiz_row(cur: &[u16], prev_row_first: i32, out: &mut Vec<u32>) {
+        let width = cur.len();
+        if width == 0 {
+            return;
+        }
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: `simd128` is enabled via `target_feature`; `reserve(width)` guarantees capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let src = cur.as_ptr();
+            *dst = zigzag_encode(*src as i32 - prev_row_first);
+            let mut c = 1usize;
+            while c + 8 <= width {
+                let x16 = v128_load(src.add(c).cast());
+                let l16 = v128_load(src.add(c - 1).cast());
+                let d0 = i32x4_sub(i32x4_extend_low_u16x8(x16), i32x4_extend_low_u16x8(l16));
+                let d1 = i32x4_sub(i32x4_extend_high_u16x8(x16), i32x4_extend_high_u16x8(l16));
+                let z0 = v128_xor(i32x4_shl(d0, 1), i32x4_shr(d0, 31));
+                let z1 = v128_xor(i32x4_shl(d1, 1), i32x4_shr(d1, 31));
+                v128_store(dst.add(c).cast(), z0);
+                v128_store(dst.add(c + 4).cast(), z1);
+                c += 8;
+            }
+            while c < width {
+                *dst.add(c) = zigzag_encode(*src.add(c) as i32 - *src.add(c - 1) as i32);
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_temporal_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: `simd128` is enabled via `target_feature`; `reserve(width)` guarantees capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            let mut c = 0usize;
+            while c + 8 <= width {
+                let x16 = v128_load(c_ptr.add(c).cast());
+                let p16 = v128_load(p_ptr.add(c).cast());
+                let d0 = i32x4_sub(i32x4_extend_low_u16x8(x16), i32x4_extend_low_u16x8(p16));
+                let d1 = i32x4_sub(i32x4_extend_high_u16x8(x16), i32x4_extend_high_u16x8(p16));
+                let z0 = v128_xor(i32x4_shl(d0, 1), i32x4_shr(d0, 31));
+                let z1 = v128_xor(i32x4_shl(d1, 1), i32x4_shr(d1, 31));
+                v128_store(dst.add(c).cast(), z0);
+                v128_store(dst.add(c + 4).cast(), z1);
+                c += 8;
+            }
+            while c < width {
+                *dst.add(c) = zigzag_encode(*c_ptr.add(c) as i32 - *p_ptr.add(c) as i32);
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // MED_2D Encode WASM128 kernels (unmasked & masked)
+    // -------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn expand_u8_mask_to_i16x8_wasm(bits: u8, bit_masks: v128) -> v128 {
+        i16x8_eq(v128_and(u16x8_splat(bits as u16), bit_masks), bit_masks)
+    }
+
+    #[inline(always)]
+    fn blend_wasm(if_false: v128, if_true: v128, mask: v128) -> v128 {
+        v128_bitselect(if_true, if_false, mask)
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_med2d_unmasked_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
+        let width = cur.len();
+        debug_assert_eq!(width, prev.len());
+        if width == 0 {
+            return;
+        }
+        let base = out.len();
+        out.reserve(width);
+        // SAFETY: `simd128` is enabled via `target_feature`; `reserve(width)` guarantees capacity.
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+            *dst = zigzag_encode(*c_ptr as i32 - *p_ptr as i32);
+            let sign16 = i16x8_splat(i16::MIN);
+            let mut c = 1usize;
+
+            while c + 8 <= width {
+                let x16 = v128_load(c_ptr.add(c).cast());
+                let a_s = v128_xor(v128_load(c_ptr.add(c - 1).cast()), sign16);
+                let b_s = v128_xor(v128_load(p_ptr.add(c).cast()), sign16);
+                let c_s = v128_xor(v128_load(p_ptr.add(c - 1).cast()), sign16);
+
+                let lo = i16x8_min(a_s, b_s);
+                let hi = i16x8_max(a_s, b_s);
+                let clamped = i16x8_min(i16x8_max(c_s, lo), hi);
+                let pred = v128_xor(i16x8_sub(i16x8_add(a_s, b_s), clamped), sign16);
+
+                let d0 = i32x4_sub(i32x4_extend_low_u16x8(x16), i32x4_extend_low_u16x8(pred));
+                let d1 = i32x4_sub(i32x4_extend_high_u16x8(x16), i32x4_extend_high_u16x8(pred));
+                let z0 = v128_xor(i32x4_shl(d0, 1), i32x4_shr(d0, 31));
+                let z1 = v128_xor(i32x4_shl(d1, 1), i32x4_shr(d1, 31));
+                v128_store(dst.add(c).cast(), z0);
+                v128_store(dst.add(c + 4).cast(), z1);
+                c += 8;
+            }
+
+            while c < width {
+                let a = *c_ptr.add(c - 1) as i32;
+                let b = *p_ptr.add(c) as i32;
+                let cv = *p_ptr.add(c - 1) as i32;
+                let x = *c_ptr.add(c) as i32;
+                *dst.add(c) = zigzag_encode(x - med2d(a, b, cv));
+                c += 1;
+            }
+            out.set_len(base + width);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn emit_med2d_masked_row(
+        cur: &[u16],
+        prev: &[u16],
+        cur_m: &[u8],
+        prev_m: &[u8],
+        prev_row_first: &mut i32,
+        out: &mut Vec<u32>,
+    ) {
+        let width = cur.len();
+        let n_bytes = width >> 3;
+        out.reserve(width);
+        let mut last_valid = *prev_row_first;
+        let mut saw_first = false;
+        let sign16 = i16x8_splat(i16::MIN);
+        let bit_masks = u16x8(1, 2, 4, 8, 16, 32, 64, 128);
+        // SAFETY: `simd128` is enabled via `target_feature`; `(width & 7) == 0` and `reserve(width)` holds.
+        unsafe {
+            let c_ptr = cur.as_ptr();
+            let p_ptr = prev.as_ptr();
+
+            for cb in 0..n_bytes {
+                let mb = *cur_m.get_unchecked(cb);
+                if mb == 0 {
+                    continue;
+                }
+                let pmb = *prev_m.get_unchecked(cb);
+                let c_base = cb << 3;
+                let a_in = if cb > 0 { (*cur_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
+                let c_in = if cb > 0 { (*prev_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
+
+                if cb > 0 && mb == 0xFF && pmb == 0xFF && a_in != 0 && c_in != 0 {
+                    let x16 = v128_load(c_ptr.add(c_base).cast());
+                    let a_s = v128_xor(v128_load(c_ptr.add(c_base - 1).cast()), sign16);
+                    let b_s = v128_xor(v128_load(p_ptr.add(c_base).cast()), sign16);
+                    let c_s = v128_xor(v128_load(p_ptr.add(c_base - 1).cast()), sign16);
+                    let lo = i16x8_min(a_s, b_s);
+                    let hi = i16x8_max(a_s, b_s);
+                    let clamped = i16x8_min(i16x8_max(c_s, lo), hi);
+                    let pred = v128_xor(i16x8_sub(i16x8_add(a_s, b_s), clamped), sign16);
+                    let d0 = i32x4_sub(i32x4_extend_low_u16x8(x16), i32x4_extend_low_u16x8(pred));
+                    let d1 = i32x4_sub(i32x4_extend_high_u16x8(x16), i32x4_extend_high_u16x8(pred));
+                    let z0 = v128_xor(i32x4_shl(d0, 1), i32x4_shr(d0, 31));
+                    let z1 = v128_xor(i32x4_shl(d1, 1), i32x4_shr(d1, 31));
+                    let base = out.len();
+                    let dst = out.as_mut_ptr().add(base);
+                    v128_store(dst.cast(), z0);
+                    v128_store(dst.add(4).cast(), z1);
+                    out.set_len(base + 8);
+                    if !saw_first {
+                        *prev_row_first = *c_ptr.add(c_base) as i32;
+                        saw_first = true;
+                    }
+                    last_valid = *c_ptr.add(c_base + 7) as i32;
+                    continue;
+                }
+
+                let a_ok_8 = (mb << 1) | a_in;
+                let b_ok_8 = pmb;
+                let c_ok_8 = (pmb << 1) | c_in;
+                let needs_lv = mb & !(a_ok_8 | b_ok_8 | c_ok_8);
+                if cb > 0 && needs_lv == 0 {
+                    let x16 = v128_load(c_ptr.add(c_base).cast());
+                    let a_s = v128_xor(v128_load(c_ptr.add(c_base - 1).cast()), sign16);
+                    let b_s = v128_xor(v128_load(p_ptr.add(c_base).cast()), sign16);
+                    let c_s = v128_xor(v128_load(p_ptr.add(c_base - 1).cast()), sign16);
+
+                    let lo = i16x8_min(a_s, b_s);
+                    let hi = i16x8_max(a_s, b_s);
+                    let med = i16x8_sub(i16x8_add(a_s, b_s), i16x8_min(i16x8_max(c_s, lo), hi));
+                    let avg = i16x8_add(v128_and(a_s, b_s), i16x8_shr(v128_xor(a_s, b_s), 1));
+
+                    let m_a = expand_u8_mask_to_i16x8_wasm(a_ok_8, bit_masks);
+                    let m_b = expand_u8_mask_to_i16x8_wasm(b_ok_8, bit_masks);
+                    let m_c = expand_u8_mask_to_i16x8_wasm(c_ok_8, bit_masks);
+                    let m_ab = v128_and(m_a, m_b);
+                    let m_abc = v128_and(m_ab, m_c);
+
+                    let one_or_c = blend_wasm(blend_wasm(c_s, b_s, m_b), a_s, m_a);
+                    let fb = blend_wasm(one_or_c, avg, m_ab);
+                    let pred = v128_xor(blend_wasm(fb, med, m_abc), sign16);
+
+                    let d0 = i32x4_sub(i32x4_extend_low_u16x8(x16), i32x4_extend_low_u16x8(pred));
+                    let d1 = i32x4_sub(i32x4_extend_high_u16x8(x16), i32x4_extend_high_u16x8(pred));
+                    let z0 = v128_xor(i32x4_shl(d0, 1), i32x4_shr(d0, 31));
+                    let z1 = v128_xor(i32x4_shl(d1, 1), i32x4_shr(d1, 31));
+
+                    let mut base = out.len();
+                    let dst = out.as_mut_ptr();
+                    if mb == 0xFF {
+                        v128_store(dst.add(base).cast(), z0);
+                        v128_store(dst.add(base + 4).cast(), z1);
+                        out.set_len(base + 8);
+                    } else {
+                        let mut tmp = [0u32; 8];
+                        v128_store(tmp.as_mut_ptr().cast(), z0);
+                        v128_store(tmp.as_mut_ptr().add(4).cast(), z1);
+                        let mut bits = mb;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            *dst.add(base) = *tmp.get_unchecked(bit);
+                            base += 1;
+                            bits &= bits - 1;
+                        }
+                        out.set_len(base);
+                    }
+                    if !saw_first {
+                        *prev_row_first = *c_ptr.add(c_base + mb.trailing_zeros() as usize) as i32;
+                        saw_first = true;
+                    }
+                    let hi_bit = 7 - mb.leading_zeros() as usize;
+                    last_valid = *c_ptr.add(c_base + hi_bit) as i32;
+                    continue;
+                }
+
+                let mut a_ok = a_in != 0;
+                let mut c_ok = c_in != 0;
+                let mut left = if a_ok { *c_ptr.add(c_base - 1) as i32 } else { 0 };
+                let mut up_left = if c_ok { *p_ptr.add(c_base - 1) as i32 } else { 0 };
+                for bit in 0..8 {
+                    let cur_valid = ((mb >> bit) & 1) != 0;
+                    let b_ok = ((pmb >> bit) & 1) != 0;
+                    let up = *p_ptr.add(c_base + bit) as i32;
+                    if cur_valid {
+                        let x = *c_ptr.add(c_base + bit) as i32;
+                        let pred = if a_ok && b_ok && c_ok {
+                            med2d(left, up, up_left)
+                        } else if a_ok && b_ok {
+                            (left + up) >> 1
+                        } else if a_ok {
+                            left
+                        } else if b_ok {
+                            up
+                        } else if c_ok {
+                            up_left
+                        } else {
+                            last_valid
+                        };
+                        out.push(zigzag_encode(x - pred));
+                        if !saw_first {
+                            *prev_row_first = x;
+                            saw_first = true;
+                        }
+                        last_valid = x;
+                        left = x;
+                    }
+                    a_ok = cur_valid;
+                    c_ok = b_ok;
+                    up_left = up;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed i32 -> i16 pack & 8x8 i16 in-register transpose (WASM128)
+    // -------------------------------------------------------------------------
+
+    #[inline(never)]
+    unsafe fn pack_i32_to_i16_wasm(src: &[i32], dst: &mut [i16]) -> bool {
+        let n = src.len();
+        debug_assert_eq!(n, dst.len());
+        let bias32 = i32x4_splat(0x8000);
+        let mut or_v = i32x4_splat(0);
+        let mut i = 0usize;
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+
+        while i + 8 <= n {
+            let d0 = v128_load(s_ptr.add(i).cast());
+            let d1 = v128_load(s_ptr.add(i + 4).cast());
+            or_v = v128_or(or_v, v128_or(i32x4_add(d0, bias32), i32x4_add(d1, bias32)));
+            v128_store(d_ptr.add(i).cast(), i16x8_narrow_i32x4(d0, d1));
+            i += 8;
+        }
+
+        let mut or_s = i32x4_extract_lane::<0>(or_v)
+            | i32x4_extract_lane::<1>(or_v)
+            | i32x4_extract_lane::<2>(or_v)
+            | i32x4_extract_lane::<3>(or_v);
+        while i < n {
+            let d = *s_ptr.add(i);
+            or_s |= d.wrapping_add(0x8000);
+            *d_ptr.add(i) = d as i16;
+            i += 1;
+        }
+        (or_s & !0xFFFF) == 0
+    }
+
+    #[inline(always)]
+    fn transpose8x8_i16_wasm(r: &mut [v128; 8]) {
+        let t0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(r[0], r[1]);
+        let t1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(r[0], r[1]);
+        let t2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(r[2], r[3]);
+        let t3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(r[2], r[3]);
+        let t4 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(r[4], r[5]);
+        let t5 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(r[4], r[5]);
+        let t6 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(r[6], r[7]);
+        let t7 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(r[6], r[7]);
+
+        let u0 = i32x4_shuffle::<0, 4, 1, 5>(t0, t2);
+        let u1 = i32x4_shuffle::<2, 6, 3, 7>(t0, t2);
+        let u2 = i32x4_shuffle::<0, 4, 1, 5>(t1, t3);
+        let u3 = i32x4_shuffle::<2, 6, 3, 7>(t1, t3);
+        let u4 = i32x4_shuffle::<0, 4, 1, 5>(t4, t6);
+        let u5 = i32x4_shuffle::<2, 6, 3, 7>(t4, t6);
+        let u6 = i32x4_shuffle::<0, 4, 1, 5>(t5, t7);
+        let u7 = i32x4_shuffle::<2, 6, 3, 7>(t5, t7);
+
+        r[0] = i64x2_shuffle::<0, 2>(u0, u4);
+        r[1] = i64x2_shuffle::<1, 3>(u0, u4);
+        r[2] = i64x2_shuffle::<0, 2>(u1, u5);
+        r[3] = i64x2_shuffle::<1, 3>(u1, u5);
+        r[4] = i64x2_shuffle::<0, 2>(u2, u6);
+        r[5] = i64x2_shuffle::<1, 3>(u2, u6);
+        r[6] = i64x2_shuffle::<0, 2>(u3, u7);
+        r[7] = i64x2_shuffle::<1, 3>(u3, u7);
+    }
+
+    // -------------------------------------------------------------------------
+    // Unmasked 8-row WASM128 Diagonal Wavefront MED_2D Decode
+    // -------------------------------------------------------------------------
+
+    pub(super) fn reconstruct_med2d_unmasked_rows(
+        cursor: &mut ResidualCursor<'_>,
+        frame: &mut [u16],
+        width: usize,
+        height: usize,
+        oor: &mut i32,
+    ) -> Result<(), DepthError> {
+        let mut r = 1usize;
+
+        if width >= 16 && r + 8 <= height {
+            let mut strip_res = vec![0i16; 8 * width];
+            while r + 8 <= height {
+                let total = 8 * width;
+                let mut wide_opt: Option<Vec<i32>> = None;
+                let mut filled = 0usize;
+                while filled < total {
+                    let chunk = cursor.take_chunk(total - filled)?;
+                    if let Some(ref mut wbuf) = wide_opt {
+                        wbuf.extend_from_slice(chunk);
+                    } else if !unsafe {
+                        pack_i32_to_i16_wasm(chunk, &mut strip_res[filled..filled + chunk.len()])
+                    } {
+                        let mut wbuf = Vec::with_capacity(total);
+                        for &v in &strip_res[..filled] {
+                            wbuf.push(v as i32);
+                        }
+                        wbuf.extend_from_slice(chunk);
+                        wide_opt = Some(wbuf);
+                    }
+                    filled += chunk.len();
+                }
+                if let Some(wbuf) = wide_opt {
+                    reconstruct_unmasked_strip_from_i32(frame, r, 8, width, &wbuf, oor);
+                } else {
+                    unsafe {
+                        reconstruct_med2d_unmasked_strip_wasm_8(frame, r, width, &strip_res, oor);
+                    }
+                }
+                r += 8;
+            }
+        }
+
+        while r < height {
+            reconstruct_med2d_unmasked_row_scalar(cursor, frame, r, width, oor)?;
+            r += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    unsafe fn reconstruct_med2d_unmasked_strip_wasm_8(
+        frame: &mut [u16],
+        r0: usize,
+        width: usize,
+        strip_res: &[i16],
+        oor: &mut i32,
+    ) {
+        debug_assert!(r0 >= 1 && width >= 16);
+        let mut o = *oor;
+
+        // 1. Prologue: row r0 + k, cols 0..(8 - k)
+        for k in 0..8usize {
+            let r = r0 + k;
+            let row_res = &strip_res[k * width..(k + 1) * width];
+            let (top_half, cur_half) = frame.split_at_mut(r * width);
+            let prev = &top_half[(r - 1) * width..];
+            let cur = &mut cur_half[..width];
+            let mut up_left = *prev.get_unchecked(0) as i32;
+            let mut left = up_left + *row_res.get_unchecked(0) as i32;
+            o |= left;
+            *cur.get_unchecked_mut(0) = left as u16;
+            let end_c = 8 - k;
+            for col in 1..end_c {
+                let up = *prev.get_unchecked(col) as i32;
+                let val = med2d(left, up, up_left) + *row_res.get_unchecked(col) as i32;
+                o |= val;
+                *cur.get_unchecked_mut(col) = val as u16;
+                left = val;
+                up_left = up;
+            }
+        }
+
+        let mut a_init = [0i16; 8];
+        let mut c_init = [0i16; 8];
+        for k in 0..8usize {
+            let col = 7 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+        }
+        let mut a = v128_load(a_init.as_ptr().cast());
+        let mut c = v128_load(c_init.as_ptr().cast());
+        let sign16 = i16x8_splat(i16::MIN);
+        let mut oor_v = i16x8_splat(0);
+
+        let frame_ptr = frame.as_mut_ptr();
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
+        let res_ptr = strip_res.as_ptr();
+
+        let mut d0 = 8usize;
+        while d0 + 8 <= width {
+            let mut m = [i16x8_splat(0); 8];
+            for (k, slot) in m.iter_mut().enumerate() {
+                *slot = v128_load(res_ptr.add(k * width + (d0 - k)).cast());
+            }
+            transpose8x8_i16_wasm(&mut m);
+
+            let mut top_cur = v128_xor(v128_load(top_ptr.add(d0).cast()), sign16);
+            let mut out_v = [i16x8_splat(0); 8];
+            for t in 0..8usize {
+                let b = i16x8_shuffle::<0, 8, 9, 10, 11, 12, 13, 14>(top_cur, a);
+                top_cur = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 7>(top_cur, top_cur);
+
+                let res = m[t];
+                let lo = i16x8_min(a, b);
+                let hi = i16x8_max(a, b);
+                let ab = i16x8_add(a, b);
+                let mc = i16x8_max(c, lo);
+                let abr = i16x8_add(ab, res);
+                let clamped = i16x8_min(mc, hi);
+                let val = i16x8_sub(abr, clamped);
+
+                let pred = i16x8_sub(ab, clamped);
+                let sat = i16x8_add_sat(pred, res);
+                oor_v = v128_or(oor_v, v128_xor(val, sat));
+
+                out_v[t] = val;
+                c = b;
+                a = val;
+            }
+
+            transpose8x8_i16_wasm(&mut out_v);
+            for (k, &ov) in out_v.iter().enumerate() {
+                v128_store(f_ptr.add(k * width + (d0 - k)).cast(), v128_xor(ov, sign16));
+            }
+            d0 += 8;
+        }
+
+        if v128_any_true(oor_v) {
+            o |= -1;
+        }
+
+        // 3. Epilogue: row r0 + k, cols (d0 - k)..width
+        for k in 0..8usize {
+            let r = r0 + k;
+            let start_c = d0 - k;
+            if start_c < width {
+                let row_res = &strip_res[k * width..(k + 1) * width];
+                let (top_half, cur_half) = frame.split_at_mut(r * width);
+                let prev = &top_half[(r - 1) * width..];
+                let cur = &mut cur_half[..width];
+                let mut left = *cur.get_unchecked(start_c - 1) as i32;
+                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                for col in start_c..width {
+                    let up = *prev.get_unchecked(col) as i32;
+                    let val = med2d(left, up, up_left) + *row_res.get_unchecked(col) as i32;
+                    o |= val;
+                    *cur.get_unchecked_mut(col) = val as u16;
+                    left = val;
+                    up_left = up;
+                }
+            }
+        }
+        *oor = o;
+    }
+
+    // -------------------------------------------------------------------------
+    // Masked 8-row WASM128 Diagonal Wavefront MED_2D Decode
+    // -------------------------------------------------------------------------
+
+    unsafe fn expand_masked_row_residuals_wasm(
+        cursor: &mut ResidualCursor<'_>,
+        row_m: &[u8],
+        dst_i16: &mut [i16],
+    ) -> Result<Option<Vec<i32>>, DepthError> {
+        let width = dst_i16.len();
+        let n_bytes = row_m.len();
+        let mut wide_opt: Option<Vec<i32>> = None;
+        let zero16 = i16x8_splat(0);
+        let bias32 = i32x4_splat(0x8000);
+        let d_ptr = dst_i16.as_mut_ptr();
+        let mut cb = 0usize;
+
+        while cb < n_bytes {
+            let mb = *row_m.get_unchecked(cb);
+            if mb == 0 {
+                let run_start = cb;
+                while cb < n_bytes && *row_m.get_unchecked(cb) == 0 {
+                    cb += 1;
+                }
+                let c0 = run_start << 3;
+                let c1 = cb << 3;
+                if let Some(ref mut w) = wide_opt {
+                    w[c0..c1].fill(0);
+                } else {
+                    let mut z = c0;
+                    while z < c1 {
+                        v128_store(d_ptr.add(z).cast(), zero16);
+                        z += 8;
+                    }
+                }
+                continue;
+            }
+            if mb == 0xFF {
+                let run_start = cb;
+                while cb < n_bytes && *row_m.get_unchecked(cb) == 0xFF {
+                    cb += 1;
+                }
+                let mut off = run_start << 3;
+                let end = cb << 3;
+                while off < end {
+                    let chunk = cursor.take_chunk(end - off)?;
+                    let clen = chunk.len();
+                    if let Some(ref mut w) = wide_opt {
+                        w[off..off + clen].copy_from_slice(chunk);
+                    } else if !pack_i32_to_i16_wasm(chunk, &mut dst_i16[off..off + clen]) {
+                        let mut w = vec![0i32; width];
+                        for (dst_s, &src_s) in w[..off].iter_mut().zip(&dst_i16[..off]) {
+                            *dst_s = src_s as i32;
+                        }
+                        w[off..off + clen].copy_from_slice(chunk);
+                        wide_opt = Some(w);
+                    }
+                    off += clen;
+                }
+                continue;
+            }
+
+            // Mixed mask byte: 1-instruction `i8x16_swizzle` scatter when >= 8 buffered residuals remain
+            let c_base = cb << 3;
+            let cnt = mb.count_ones() as usize;
+            if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
+                let d0 = v128_load(cursor.buf.as_ptr().add(cursor.pos).cast());
+                let d1 = v128_load(cursor.buf.as_ptr().add(cursor.pos + 4).cast());
+                let or_v = v128_or(i32x4_add(d0, bias32), i32x4_add(d1, bias32));
+                let or_s = i32x4_extract_lane::<0>(or_v)
+                    | i32x4_extract_lane::<1>(or_v)
+                    | i32x4_extract_lane::<2>(or_v)
+                    | i32x4_extract_lane::<3>(or_v);
+                if (or_s & !0xFFFF) == 0 {
+                    let p16 = i16x8_narrow_i32x4(d0, d1);
+                    let shuf = v128_load(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr().cast());
+                    v128_store(d_ptr.add(c_base).cast(), i8x16_swizzle(p16, shuf));
+                    cursor.pos += cnt;
+                    cb += 1;
+                    continue;
+                }
+            }
+
+            if let Some(ref mut w) = wide_opt {
+                w[c_base..c_base + 8].fill(0);
+                let mut bits = mb;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    w[c_base + bit] = cursor.next_res()?;
+                    bits &= bits - 1;
+                }
+            } else {
+                v128_store(d_ptr.add(c_base).cast(), zero16);
+                let mut bits = mb;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let d = cursor.next_res()?;
+                    if !fits_i16(d) {
+                        let mut w = vec![0i32; width];
+                        for (dst_s, &src_s) in
+                            w[..(c_base + 8)].iter_mut().zip(&dst_i16[..(c_base + 8)])
+                        {
+                            *dst_s = src_s as i32;
+                        }
+                        w[c_base + bit] = d;
+                        bits &= bits - 1;
+                        while bits != 0 {
+                            let b2 = bits.trailing_zeros() as usize;
+                            w[c_base + b2] = cursor.next_res()?;
+                            bits &= bits - 1;
+                        }
+                        wide_opt = Some(w);
+                        break;
+                    }
+                    *d_ptr.add(c_base + bit) = d as i16;
+                    bits &= bits - 1;
+                }
+            }
+            cb += 1;
+        }
+
+        Ok(wide_opt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconstruct_med2d_masked_rows(
+        cursor: &mut ResidualCursor<'_>,
+        frame: &mut [u16],
+        mask: &[u8],
+        width: usize,
+        height: usize,
+        zero_value: u16,
+        prev_row_first: &mut i32,
+        oor: &mut i32,
+    ) -> Result<(), DepthError> {
+        debug_assert!((width & 7) == 0);
+        let row_bytes = width >> 3;
+        let mut r = 1usize;
+
+        if width >= 16 && r + 8 <= height {
+            let mut strip_res = vec![0i16; 8 * width];
+            while r + 8 <= height {
+                let (can_wave, fc, sources) =
+                    analyze_masked_strip::<8>(mask, r, width, *prev_row_first);
+                if fc.iter().all(Option::is_none) {
+                    r += 8;
+                    continue;
+                }
+                if !can_wave {
+                    reconstruct_med2d_masked_row_scalar(
+                        cursor,
+                        frame,
+                        mask,
+                        r,
+                        width,
+                        prev_row_first,
+                        oor,
+                    )?;
+                    r += 1;
+                    continue;
+                }
+
+                let mut wide_strip: Option<Vec<i32>> = None;
+                for k in 0..8usize {
+                    let row_m = &mask[(r + k) * row_bytes..(r + k + 1) * row_bytes];
+                    if fc[k].is_none() {
+                        strip_res[k * width..(k + 1) * width].fill(0);
+                        if let Some(ref mut ws) = wide_strip {
+                            ws[k * width..(k + 1) * width].fill(0);
+                        }
+                        continue;
+                    }
+                    let row_wide = unsafe {
+                        expand_masked_row_residuals_wasm(
+                            cursor,
+                            row_m,
+                            &mut strip_res[k * width..(k + 1) * width],
+                        )?
+                    };
+                    if let Some(rw) = row_wide {
+                        let ws = wide_strip.get_or_insert_with(|| {
+                            let mut v = vec![0i32; 8 * width];
+                            for j in 0..k {
+                                for c in 0..width {
+                                    v[j * width + c] = strip_res[j * width + c] as i32;
+                                }
+                            }
+                            v
+                        });
+                        ws[k * width..(k + 1) * width].copy_from_slice(&rw);
+                    } else if let Some(ref mut ws) = wide_strip {
+                        for c in 0..width {
+                            ws[k * width + c] = strip_res[k * width + c] as i32;
+                        }
+                    }
+                }
+
+                if let Some(ws) = wide_strip {
+                    reconstruct_masked_strip_from_i32(
+                        frame,
+                        mask,
+                        r,
+                        8,
+                        width,
+                        &ws,
+                        prev_row_first,
+                        oor,
+                    );
+                } else {
+                    unsafe {
+                        reconstruct_med2d_masked_strip_wasm_8(
+                            frame,
+                            mask,
+                            r,
+                            width,
+                            zero_value,
+                            &strip_res,
+                            &fc,
+                            &sources,
+                            prev_row_first,
+                            oor,
+                        );
+                    }
+                }
+                r += 8;
+            }
+        }
+
+        while r < height {
+            reconstruct_med2d_masked_row_scalar(cursor, frame, mask, r, width, prev_row_first, oor)?;
+            r += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn reconstruct_med2d_masked_strip_wasm_8(
+        frame: &mut [u16],
+        mask: &[u8],
+        r0: usize,
+        width: usize,
+        zero_value: u16,
+        strip_res: &[i16],
+        fc: &[Option<usize>; 8],
+        sources: &[PrevRowSource; 8],
+        prev_row_first: &mut i32,
+        oor: &mut i32,
+    ) {
+        debug_assert!(r0 >= 1 && width >= 16 && (width & 7) == 0);
+        let row_bytes = width >> 3;
+        let mut o = *oor;
+        let mut lv_init = [0i16; 8];
+
+        // 1. Prologue: row r0 + k, cols 0..(8 - k)
+        for k in 0..8usize {
+            let r = r0 + k;
+            let row_off = r * width;
+            let row_res = &strip_res[k * width..(k + 1) * width];
+            let mut last_valid = match sources[k] {
+                PrevRowSource::Known(v) => v,
+                PrevRowSource::InStrip { k: kp, fc: fcp } => {
+                    if fcp < 8 - kp {
+                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                    } else {
+                        0
+                    }
+                }
+            };
+            let end_c = 8 - k;
+            for col in 0..end_c {
+                if mask_is_valid(mask, row_off + col) {
+                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let val = pred + *row_res.get_unchecked(col) as i32;
+                    o |= val;
+                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    last_valid = val;
+                }
+            }
+            lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
+        }
+
+        let mut a_init = [0i16; 8];
+        let mut c_init = [0i16; 8];
+        let mut a_ok_bits = 0u8;
+        let mut c_ok_bits = 0u8;
+        for k in 0..8usize {
+            let col = 7 - k;
+            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            if mask_is_valid(mask, (r0 + k) * width + col) {
+                a_ok_bits |= 1u8 << k;
+            }
+            if mask_is_valid(mask, (r0 + k - 1) * width + col) {
+                c_ok_bits |= 1u8 << k;
+            }
+        }
+
+        let mut a = v128_load(a_init.as_ptr().cast());
+        let mut c = v128_load(c_init.as_ptr().cast());
+        let mut last_valid_v = v128_load(lv_init.as_ptr().cast());
+        let sign16 = i16x8_splat(i16::MIN);
+        let zero_val_v = i16x8_splat(zero_value as i16);
+        let bit_masks = u16x8(1, 2, 4, 8, 16, 32, 64, 128);
+        let mut oor_v = i16x8_splat(0);
+
+        let frame_ptr = frame.as_mut_ptr();
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
+        let res_ptr = strip_res.as_ptr();
+        let m_ptr = mask.as_ptr();
+
+        let mut d0 = 8usize;
+        while d0 + 8 <= width {
+            let q = d0 >> 3;
+            let top_m = *m_ptr.add((r0 - 1) * row_bytes + q);
+
+            let mut mb_u64 = *m_ptr.add(r0 * row_bytes + q) as u64;
+            for k in 1..8usize {
+                let p = m_ptr.add((r0 + k) * row_bytes + q - 1);
+                let w = u16::from_le_bytes([*p, *p.add(1)]);
+                mb_u64 |= ((w >> (8 - k)) as u8 as u64) << (k * 8);
+            }
+
+            if mb_u64 == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+                d0 += 8;
+                continue;
+            }
+
+            let mut m = [i16x8_splat(0); 8];
+            for (k, slot) in m.iter_mut().enumerate() {
+                *slot = v128_load(res_ptr.add(k * width + (d0 - k)).cast());
+            }
+            transpose8x8_i16_wasm(&mut m);
+
+            let mut top_cur = v128_xor(v128_load(top_ptr.add(d0).cast()), sign16);
+            let mut out_v = [i16x8_splat(0); 8];
+
+            if mb_u64 == u64::MAX && top_m == 0xFF && a_ok_bits == 0xFF && c_ok_bits == 0xFF {
+                for t in 0..8usize {
+                    let b = i16x8_shuffle::<0, 8, 9, 10, 11, 12, 13, 14>(top_cur, a);
+                    top_cur = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 7>(top_cur, top_cur);
+
+                    let res = m[t];
+                    let lo = i16x8_min(a, b);
+                    let hi = i16x8_max(a, b);
+                    let ab = i16x8_add(a, b);
+                    let mc = i16x8_max(c, lo);
+                    let abr = i16x8_add(ab, res);
+                    let clamped = i16x8_min(mc, hi);
+                    let val = i16x8_sub(abr, clamped);
+
+                    let pred = i16x8_sub(ab, clamped);
+                    let sat = i16x8_add_sat(pred, res);
+                    oor_v = v128_or(oor_v, v128_xor(val, sat));
+
+                    out_v[t] = v128_xor(val, sign16);
+                    c = b;
+                    a = val;
+                }
+                last_valid_v = a;
+            } else {
+                let mut step_bits = [0u8; 8];
+                let mut mv = u64x2_replace_lane::<0>(u64x2_splat(0), mb_u64);
+                for t in (0..8usize).rev() {
+                    step_bits[t] = i8x16_bitmask(mv) as u8;
+                    mv = i8x16_add(mv, mv);
+                }
+
+                let mut m_a = expand_u8_mask_to_i16x8_wasm(a_ok_bits, bit_masks);
+                let mut m_c = expand_u8_mask_to_i16x8_wasm(c_ok_bits, bit_masks);
+
+                for t in 0..8usize {
+                    let b = i16x8_shuffle::<0, 8, 9, 10, 11, 12, 13, 14>(top_cur, a);
+                    top_cur = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 7>(top_cur, top_cur);
+
+                    let top_ok = (top_m >> t) & 1;
+                    let b_ok_bits = (a_ok_bits << 1) | top_ok;
+                    let cur_ok_bits = step_bits[t];
+
+                    let m_b = expand_u8_mask_to_i16x8_wasm(b_ok_bits, bit_masks);
+                    let m_cur = expand_u8_mask_to_i16x8_wasm(cur_ok_bits, bit_masks);
+                    let m_ab = v128_and(m_a, m_b);
+                    let m_abc = v128_and(m_ab, m_c);
+
+                    let res = m[t];
+                    let lo = i16x8_min(a, b);
+                    let hi = i16x8_max(a, b);
+                    let ab = i16x8_add(a, b);
+                    let mc = i16x8_max(c, lo);
+                    let abr = i16x8_add(ab, res);
+                    let clamped = i16x8_min(mc, hi);
+                    let med_val = i16x8_sub(abr, clamped);
+
+                    let avg_val = i16x8_add(
+                        i16x8_add(v128_and(a, b), res),
+                        i16x8_shr(v128_xor(a, b), 1),
+                    );
+                    let no_ab = blend_wasm(last_valid_v, c, m_c);
+                    let one_or_none = blend_wasm(blend_wasm(no_ab, b, m_b), a, m_a);
+                    let oon_val = i16x8_add(one_or_none, res);
+                    let fb_val = blend_wasm(oon_val, avg_val, m_ab);
+
+                    let val = blend_wasm(fb_val, med_val, m_abc);
+
+                    let pred = i16x8_sub(val, res);
+                    let sat = i16x8_add_sat(pred, res);
+                    oor_v = v128_or(oor_v, v128_xor(val, sat));
+
+                    last_valid_v = blend_wasm(last_valid_v, val, m_cur);
+                    out_v[t] = blend_wasm(zero_val_v, v128_xor(val, sign16), m_cur);
+
+                    c = b;
+                    a = val;
+                    c_ok_bits = b_ok_bits;
+                    a_ok_bits = cur_ok_bits;
+                    m_c = m_b;
+                    m_a = m_cur;
+                }
+            }
+
+            transpose8x8_i16_wasm(&mut out_v);
+            for (k, &ov) in out_v.iter().enumerate() {
+                v128_store(f_ptr.add(k * width + (d0 - k)).cast(), ov);
+            }
+            d0 += 8;
+        }
+
+        if v128_any_true(oor_v) {
+            o |= -1;
+        }
+
+        let mut lv_end = [0i16; 8];
+        v128_store(lv_end.as_mut_ptr().cast(), last_valid_v);
+        for k in 0..8usize {
+            let r = r0 + k;
+            let start_c = d0 - k;
+            if start_c < width {
+                let row_off = r * width;
+                let row_res = &strip_res[k * width..(k + 1) * width];
+                let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
+                for col in start_c..width {
+                    if mask_is_valid(mask, row_off + col) {
+                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let val = pred + *row_res.get_unchecked(col) as i32;
+                        o |= val;
+                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        last_valid = val;
+                    }
+                }
+            }
+        }
+
+        for k in (0..8usize).rev() {
+            if let Some(c0) = fc[k] {
+                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                break;
+            }
+        }
+        *oor = o;
+    }
+}
+
+// =============================================================================
 // Scalar helpers shared across intra/P-frame paths
 // =============================================================================
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+#[cfg(any(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 #[inline(always)]
 fn horiz_prefix_sum_u16_scalar(res: &[i32], dst: &mut [u16], left: &mut i32, oor: &mut i32) {
     let mut l = *left;
@@ -3113,7 +5694,17 @@ fn horiz_prefix_sum_u16_scalar(res: &[i32], dst: &mut [u16], left: &mut i32, oor
     *oor = o;
 }
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+#[cfg(any(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 #[inline(always)]
 fn temporal_add_u16_scalar(prev: &[u16], res: &[i32], dst: &mut [u16], oor: &mut i32) {
     let mut o = *oor;
@@ -3137,9 +5728,23 @@ fn horiz_prefix_sum_row_stream(
     while off < n {
         let res = cursor.take_chunk(n - off)?;
         let len = res.len();
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        simd_x86::horiz_prefix_sum_u16(res, &mut dst[off..off + len], left, oor);
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(all(
+            feature = "simd",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        simd_arch::horiz_prefix_sum_u16(res, &mut dst[off..off + len], left, oor);
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        )))]
         horiz_prefix_sum_u16_scalar(res, &mut dst[off..off + len], left, oor);
         off += len;
     }
@@ -3158,9 +5763,23 @@ fn temporal_add_row_stream(
     while off < n {
         let res = cursor.take_chunk(n - off)?;
         let len = res.len();
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        simd_x86::temporal_add_u16(&prev[off..off + len], res, &mut dst[off..off + len], oor);
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(all(
+            feature = "simd",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        simd_arch::temporal_add_u16(&prev[off..off + len], res, &mut dst[off..off + len], oor);
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        )))]
         temporal_add_u16_scalar(&prev[off..off + len], res, &mut dst[off..off + len], oor);
         off += len;
     }
@@ -3303,7 +5922,17 @@ fn reconstruct_med2d_masked_row_scalar(
     Ok(())
 }
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+#[cfg(any(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 #[inline(always)]
 fn emit_horiz_row_scalar(cur: &[u16], prev_row_first: i32, out: &mut Vec<u32>) {
     if cur.is_empty() {
@@ -3318,7 +5947,17 @@ fn emit_horiz_row_scalar(cur: &[u16], prev_row_first: i32, out: &mut Vec<u32>) {
     }
 }
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+#[cfg(any(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 #[inline(always)]
 fn emit_temporal_row_scalar(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
     out.reserve(cur.len());
@@ -3327,7 +5966,17 @@ fn emit_temporal_row_scalar(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
     }
 }
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+#[cfg(any(
+    test,
+    not(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))
+))]
 #[inline(always)]
 fn pframe_row_sar_scalar(cur: &[u16], prev: &[u16], prev_row_first: i32) -> (u64, u64) {
     let mut sar_i = 0u64;
@@ -3452,9 +6101,23 @@ pub(crate) fn predict_intra_encode(
             zz_out.reserve(width * height);
             for r in 0..height {
                 let row = &frame[r * width..(r + 1) * width];
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                simd_x86::emit_horiz_row(row, prev_row_first, zz_out);
-                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                #[cfg(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                ))]
+                simd_arch::emit_horiz_row(row, prev_row_first, zz_out);
+                #[cfg(not(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                )))]
                 emit_horiz_row_scalar(row, prev_row_first, zz_out);
                 prev_row_first = row[0] as i32;
             }
@@ -3462,17 +6125,45 @@ pub(crate) fn predict_intra_encode(
         (None, true) => {
             zz_out.reserve(width * height);
             let row0 = &frame[0..width];
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            simd_x86::emit_horiz_row(row0, 0, zz_out);
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                )
+            ))]
+            simd_arch::emit_horiz_row(row0, 0, zz_out);
+            #[cfg(not(all(
+                feature = "simd",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                )
+            )))]
             emit_horiz_row_scalar(row0, 0, zz_out);
 
             for r in 1..height {
                 let prev = &frame[(r - 1) * width..r * width];
                 let cur = &frame[r * width..(r + 1) * width];
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                simd_x86::emit_med2d_unmasked_row(cur, prev, zz_out);
-                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                #[cfg(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                ))]
+                simd_arch::emit_med2d_unmasked_row(cur, prev, zz_out);
+                #[cfg(not(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                )))]
                 {
                     zz_out.push(zigzag_encode(cur[0] as i32 - prev[0] as i32));
                     let mut left = cur[0] as i32;
@@ -3500,9 +6191,23 @@ pub(crate) fn predict_intra_encode(
                     }
                     if state == 1 {
                         let row = &frame[row_off..row_off + width];
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        simd_x86::emit_horiz_row(row, prev_row_first, zz_out);
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                        #[cfg(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        ))]
+                        simd_arch::emit_horiz_row(row, prev_row_first, zz_out);
+                        #[cfg(not(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        )))]
                         emit_horiz_row_scalar(row, prev_row_first, zz_out);
                         prev_row_first = row[0] as i32;
                         continue;
@@ -3604,9 +6309,23 @@ pub(crate) fn predict_intra_encode(
                     let cur_row = &frame[r * width..(r + 1) * width];
                     let prev_row = &frame[(r - 1) * width..r * width];
                     if cur_state == 1 && mask_row_state(prev_m) == 1 {
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        simd_x86::emit_med2d_unmasked_row(cur_row, prev_row, zz_out);
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                        #[cfg(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        ))]
+                        simd_arch::emit_med2d_unmasked_row(cur_row, prev_row, zz_out);
+                        #[cfg(not(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        )))]
                         {
                             zz_out.push(zigzag_encode(cur_row[0] as i32 - prev_row[0] as i32));
                             let mut left = cur_row[0] as i32;
@@ -3623,8 +6342,15 @@ pub(crate) fn predict_intra_encode(
                         continue;
                     }
 
-                    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                    simd_x86::emit_med2d_masked_row(
+                    #[cfg(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    ))]
+                    simd_arch::emit_med2d_masked_row(
                         cur_row,
                         prev_row,
                         cur_m,
@@ -3633,7 +6359,14 @@ pub(crate) fn predict_intra_encode(
                         zz_out,
                     );
 
-                    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                    #[cfg(not(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    )))]
                     {
                         let mut last_valid = prev_row_first;
                         let mut saw_first = false;
@@ -3772,32 +6505,88 @@ pub(crate) fn predict_pframe_encode(
             if cur_state == 1 {
                 if prev_state == 0 {
                     // No valid reference pixels -> sar_temp == sar_intra -> intra wins strictly
-                    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                    simd_x86::emit_horiz_row(cur_row, prev_row_first, zz_out);
-                    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                    #[cfg(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    ))]
+                    simd_arch::emit_horiz_row(cur_row, prev_row_first, zz_out);
+                    #[cfg(not(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    )))]
                     emit_horiz_row_scalar(cur_row, prev_row_first, zz_out);
                     prev_row_first = cur_row[0] as i32;
                     continue;
                 }
                 if prev_state == 1 {
                     // Both current and previous rows are 100% valid (primary LiDAR hot path!)
-                    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                    #[cfg(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    ))]
                     let (sar_intra, sar_temp) =
-                        simd_x86::pframe_row_sar(cur_row, prev_row, prev_row_first);
-                    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                        simd_arch::pframe_row_sar(cur_row, prev_row, prev_row_first);
+                    #[cfg(not(all(
+                        feature = "simd",
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            all(target_arch = "wasm32", target_feature = "simd128")
+                        )
+                    )))]
                     let (sar_intra, sar_temp) =
                         pframe_row_sar_scalar(cur_row, prev_row, prev_row_first);
 
                     if sar_temp < sar_intra {
                         row_modes_out[r >> 3] |= 1u8 << (r & 7);
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        simd_x86::emit_temporal_row(cur_row, prev_row, zz_out);
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                        #[cfg(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        ))]
+                        simd_arch::emit_temporal_row(cur_row, prev_row, zz_out);
+                        #[cfg(not(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        )))]
                         emit_temporal_row_scalar(cur_row, prev_row, zz_out);
                     } else {
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        simd_x86::emit_horiz_row(cur_row, prev_row_first, zz_out);
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                        #[cfg(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        ))]
+                        simd_arch::emit_horiz_row(cur_row, prev_row_first, zz_out);
+                        #[cfg(not(all(
+                            feature = "simd",
+                            any(
+                                target_arch = "x86_64",
+                                target_arch = "aarch64",
+                                all(target_arch = "wasm32", target_feature = "simd128")
+                            )
+                        )))]
                         emit_horiz_row_scalar(cur_row, prev_row_first, zz_out);
                     }
                     prev_row_first = cur_row[0] as i32;
@@ -4064,10 +6853,24 @@ pub(crate) fn reconstruct_intra_stream(
             let mut left0 = 0i32;
             horiz_prefix_sum_row_stream(cursor, &mut frame[..width], &mut left0, &mut oor)?;
 
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            simd_x86::reconstruct_med2d_unmasked_rows(cursor, &mut frame, width, height, &mut oor)?;
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                )
+            ))]
+            simd_arch::reconstruct_med2d_unmasked_rows(cursor, &mut frame, width, height, &mut oor)?;
 
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+            #[cfg(not(all(
+                feature = "simd",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                )
+            )))]
             {
                 for r in 1..height {
                     reconstruct_med2d_unmasked_row_scalar(cursor, &mut frame, r, width, &mut oor)?;
@@ -4186,8 +6989,15 @@ pub(crate) fn reconstruct_intra_stream(
                 }
 
                 // Rows 1..height
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                simd_x86::reconstruct_med2d_masked_rows(
+                #[cfg(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                ))]
+                simd_arch::reconstruct_med2d_masked_rows(
                     cursor,
                     &mut frame,
                     m,
@@ -4198,7 +7008,14 @@ pub(crate) fn reconstruct_intra_stream(
                     &mut oor,
                 )?;
 
-                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                #[cfg(not(all(
+                    feature = "simd",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "aarch64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )
+                )))]
                 {
                     for r in 1..height {
                         reconstruct_med2d_masked_row_scalar(
@@ -4784,6 +7601,30 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn transpose_8x8_bits_matches_naive() {
+        let mut seed = 0xCAFE_BABE_1337_4242u64;
+        for case in 0..64 {
+            let x = match case {
+                0 => 0u64,
+                1 => u64::MAX,
+                2 => 0x0102_0408_1020_4080u64,
+                3 => 0x8040_2010_0804_0201u64,
+                _ => ((lcg(&mut seed) as u64) << 32) | (lcg(&mut seed) as u64),
+            };
+            let rows = x.to_le_bytes();
+            let mut expected = [0u8; 8];
+            for (k, &row) in rows.iter().enumerate() {
+                for (t, dst) in expected.iter_mut().enumerate() {
+                    if ((row >> t) & 1) != 0 {
+                        *dst |= 1u8 << k;
+                    }
+                }
+            }
+            assert_eq!(transpose_8x8_bits_u64(x), expected);
         }
     }
 
