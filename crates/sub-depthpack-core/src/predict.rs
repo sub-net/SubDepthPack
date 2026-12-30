@@ -261,6 +261,10 @@ fn med2d_masked(
 /// `0` = all zero, `1` = all ones (`0xFF`), `2` = mixed.
 #[inline(always)]
 fn mask_row_state(row_mask: &[u8]) -> u8 {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if row_mask.len() >= 32 && simd_x86::has_avx2() {
+        return unsafe { simd_x86::mask_row_state_avx2(row_mask) };
+    }
     let mut all_or = 0u64;
     let mut all_and = u64::MAX;
     let mut chunks = row_mask.chunks_exact(8);
@@ -367,6 +371,38 @@ const fn build_expand_shuf_i16() -> [[u8; 16]; 256] {
     )
 ))]
 static EXPAND_SHUF_I16: [[u8; 16]; 256] = build_expand_shuf_i16();
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+const fn build_popcnt_u8() -> [u8; 256] {
+    let mut tbl = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        tbl[i] = (i as u8).count_ones() as u8;
+        i += 1;
+    }
+    tbl
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+static POPCNT_U8: [u8; 256] = build_popcnt_u8();
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+const fn build_mask8_to_i16x8() -> [[i16; 8]; 256] {
+    let mut tbl = [[0i16; 8]; 256];
+    let mut mb = 0usize;
+    while mb < 256 {
+        let mut bit = 0usize;
+        while bit < 8 {
+            tbl[mb][bit] = if ((mb >> bit) & 1) != 0 { -1 } else { 0 };
+            bit += 1;
+        }
+        mb += 1;
+    }
+    tbl
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+static MASK8_TO_I16X8: [[i16; 8]; 256] = build_mask8_to_i16x8();
 
 #[cfg(all(
     feature = "simd",
@@ -547,10 +583,10 @@ mod simd_x86 {
     use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
-        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
-        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
-        reconstruct_unmasked_strip_from_i32, zigzag_encode, PrevRowSource, ResidualCursor,
-        EXPAND_SHUF_I16,
+        analyze_masked_strip, first_valid_col, fits_i16, med2d, med2d_masked,
+        reconstruct_masked_strip_from_i32, reconstruct_med2d_masked_row_scalar,
+        reconstruct_med2d_unmasked_row_scalar, reconstruct_unmasked_strip_from_i32, zigzag_encode,
+        PrevRowSource, ResidualCursor, EXPAND_SHUF_I16, MASK8_TO_I16X8, POPCNT_U8,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -604,6 +640,33 @@ mod simd_x86 {
         ok
     }
 
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn mask_row_state_avx2(row_mask: &[u8]) -> u8 {
+        let len = row_mask.len();
+        let ptr = row_mask.as_ptr();
+        let mut v_or = _mm256_setzero_si256();
+        let mut v_and = _mm256_set1_epi8(-1);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            v_or = _mm256_or_si256(v_or, v);
+            v_and = _mm256_and_si256(v_and, v);
+            i += 32;
+        }
+        if i < len {
+            let v = _mm256_loadu_si256(ptr.add(len - 32) as *const __m256i);
+            v_or = _mm256_or_si256(v_or, v);
+            v_and = _mm256_and_si256(v_and, v);
+        }
+        if _mm256_testz_si256(v_or, v_or) != 0 {
+            0
+        } else if _mm256_testc_si256(v_and, _mm256_set1_epi8(-1)) != 0 {
+            1
+        } else {
+            2
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Horizontal-delta prefix sum (decode) & temporal add (decode) on signed i32
     // -------------------------------------------------------------------------
@@ -647,17 +710,21 @@ mod simd_x86 {
             let s0_hi = _mm256_shuffle_epi32(_mm256_permute2x128_si256(zero, p0, 0x20), 0xFF);
             let pre0 = _mm256_add_epi32(p0, s0_hi);
 
-            // Block 1 (8 elements) — compute local prefix in parallel with carry chain!
+            // Block 1 (8 elements) — compute local prefix and block sums off carry critical path!
             let d1 = _mm256_loadu_si256(r_ptr.add(i + 8) as *const __m256i);
             let t1 = _mm256_add_epi32(d1, _mm256_slli_si256(d1, 4));
             let p1 = _mm256_add_epi32(t1, _mm256_slli_si256(t1, 8));
             let s1_hi = _mm256_shuffle_epi32(_mm256_permute2x128_si256(zero, p1, 0x20), 0xFF);
             let pre1 = _mm256_add_epi32(p1, s1_hi);
 
+            let sum0 = _mm256_permutevar8x32_epi32(pre0, sevens);
+            let sum1 = _mm256_permutevar8x32_epi32(pre1, sevens);
+            let sum01 = _mm256_add_epi32(sum0, sum1);
+
             let v0 = _mm256_add_epi32(pre0, carry);
-            let carry1 = _mm256_permutevar8x32_epi32(v0, sevens);
+            let carry1 = _mm256_add_epi32(carry, sum0);
             let v1 = _mm256_add_epi32(pre1, carry1);
-            carry = _mm256_permutevar8x32_epi32(v1, sevens);
+            carry = _mm256_add_epi32(carry, sum01);
 
             oor_v = _mm256_or_si256(oor_v, _mm256_or_si256(v0, v1));
             let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(v0, v1), 0xD8);
@@ -665,7 +732,7 @@ mod simd_x86 {
             i += 16;
         }
 
-        while i + 8 <= n {
+        if i + 8 <= n {
             let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
             let t0 = _mm256_add_epi32(d0, _mm256_slli_si256(d0, 4));
             let p0 = _mm256_add_epi32(t0, _mm256_slli_si256(t0, 8));
@@ -893,28 +960,84 @@ mod simd_x86 {
         let mut sar_i = (c0 - prev_row_first).unsigned_abs() as u64;
         let mut sar_t = (c0 - *prev.get_unchecked(0) as i32).unsigned_abs() as u64;
 
+        let ones16 = _mm256_set1_epi16(1);
+        let sign16 = _mm256_set1_epi16(i16::MIN);
         let mask_lo16 = _mm256_set1_epi32(0x0000_FFFF);
         let c_ptr = cur.as_ptr();
         let p_ptr = prev.as_ptr();
         let mut c = 1usize;
 
         while c + 16 <= width {
-            // Flush every 1024 iterations (16,384 px) to guarantee zero u32 overflow.
+            // Flush every 16,384 px to guarantee zero i32/u32 overflow.
+            // Fast path uses `vpmaddwd(diff, 1)` (valid whenever all |diff| <= 32767, verified via `hi_or`).
+            let chunk_start = c;
             let chunk_end = (c + 16384).min(width - ((width - c) & 15));
-            let mut acc_i = _mm256_setzero_si256();
-            let mut acc_t = _mm256_setzero_si256();
+            let mut acc_i0 = _mm256_setzero_si256();
+            let mut acc_i1 = _mm256_setzero_si256();
+            let mut acc_t0 = _mm256_setzero_si256();
+            let mut acc_t1 = _mm256_setzero_si256();
+            let mut hi_or = _mm256_setzero_si256();
+
+            while c + 32 <= chunk_end {
+                let x0 = _mm256_loadu_si256(c_ptr.add(c) as *const __m256i);
+                let l0 = _mm256_loadu_si256(c_ptr.add(c - 1) as *const __m256i);
+                let p0 = _mm256_loadu_si256(p_ptr.add(c) as *const __m256i);
+                let di0 = _mm256_or_si256(_mm256_subs_epu16(x0, l0), _mm256_subs_epu16(l0, x0));
+                let dt0 = _mm256_or_si256(_mm256_subs_epu16(x0, p0), _mm256_subs_epu16(p0, x0));
+
+                let x1 = _mm256_loadu_si256(c_ptr.add(c + 16) as *const __m256i);
+                let l1 = _mm256_loadu_si256(c_ptr.add(c + 15) as *const __m256i);
+                let p1 = _mm256_loadu_si256(p_ptr.add(c + 16) as *const __m256i);
+                let di1 = _mm256_or_si256(_mm256_subs_epu16(x1, l1), _mm256_subs_epu16(l1, x1));
+                let dt1 = _mm256_or_si256(_mm256_subs_epu16(x1, p1), _mm256_subs_epu16(p1, x1));
+
+                hi_or = _mm256_or_si256(
+                    hi_or,
+                    _mm256_or_si256(_mm256_or_si256(di0, dt0), _mm256_or_si256(di1, dt1)),
+                );
+                acc_i0 = _mm256_add_epi32(acc_i0, _mm256_madd_epi16(di0, ones16));
+                acc_i1 = _mm256_add_epi32(acc_i1, _mm256_madd_epi16(di1, ones16));
+                acc_t0 = _mm256_add_epi32(acc_t0, _mm256_madd_epi16(dt0, ones16));
+                acc_t1 = _mm256_add_epi32(acc_t1, _mm256_madd_epi16(dt1, ones16));
+                c += 32;
+            }
             while c < chunk_end {
                 let x = _mm256_loadu_si256(c_ptr.add(c) as *const __m256i);
                 let l = _mm256_loadu_si256(c_ptr.add(c - 1) as *const __m256i);
                 let p = _mm256_loadu_si256(p_ptr.add(c) as *const __m256i);
                 let di = _mm256_or_si256(_mm256_subs_epu16(x, l), _mm256_subs_epu16(l, x));
                 let dt = _mm256_or_si256(_mm256_subs_epu16(x, p), _mm256_subs_epu16(p, x));
-                acc_i = _mm256_add_epi32(acc_i, _mm256_and_si256(di, mask_lo16));
-                acc_i = _mm256_add_epi32(acc_i, _mm256_srli_epi32(di, 16));
-                acc_t = _mm256_add_epi32(acc_t, _mm256_and_si256(dt, mask_lo16));
-                acc_t = _mm256_add_epi32(acc_t, _mm256_srli_epi32(dt, 16));
+                hi_or = _mm256_or_si256(hi_or, _mm256_or_si256(di, dt));
+                acc_i0 = _mm256_add_epi32(acc_i0, _mm256_madd_epi16(di, ones16));
+                acc_t0 = _mm256_add_epi32(acc_t0, _mm256_madd_epi16(dt, ones16));
                 c += 16;
             }
+
+            let (acc_i, acc_t) = if _mm256_testz_si256(hi_or, sign16) != 0 {
+                (_mm256_add_epi32(acc_i0, acc_i1), _mm256_add_epi32(acc_t0, acc_t1))
+            } else {
+                // Rare: at least one |diff| >= 32768 -> exact unsigned u32 sum for this chunk
+                let mut ai = _mm256_setzero_si256();
+                let mut at = _mm256_setzero_si256();
+                let mut k = chunk_start;
+                while k < chunk_end {
+                    let x = _mm256_loadu_si256(c_ptr.add(k) as *const __m256i);
+                    let l = _mm256_loadu_si256(c_ptr.add(k - 1) as *const __m256i);
+                    let p = _mm256_loadu_si256(p_ptr.add(k) as *const __m256i);
+                    let di = _mm256_or_si256(_mm256_subs_epu16(x, l), _mm256_subs_epu16(l, x));
+                    let dt = _mm256_or_si256(_mm256_subs_epu16(x, p), _mm256_subs_epu16(p, x));
+                    ai = _mm256_add_epi32(
+                        ai,
+                        _mm256_add_epi32(_mm256_and_si256(di, mask_lo16), _mm256_srli_epi32(di, 16)),
+                    );
+                    at = _mm256_add_epi32(
+                        at,
+                        _mm256_add_epi32(_mm256_and_si256(dt, mask_lo16), _mm256_srli_epi32(dt, 16)),
+                    );
+                    k += 16;
+                }
+                (ai, at)
+            };
             let mut bi = [0u32; 8];
             let mut bt = [0u32; 8];
             _mm256_storeu_si256(bi.as_mut_ptr() as *mut __m256i, acc_i);
@@ -1350,166 +1473,172 @@ mod simd_x86 {
     ) {
         let width = cur.len();
         let n_bytes = width >> 3;
-        // +8 slack allows branchless 32-byte compress-stores on mixed bytes.
-        out.reserve(width + 8);
+        // +16 slack allows branchless pairs of 32-byte compress-stores on mixed/0xFF bytes.
+        out.reserve(width + 16);
+        let mut out_len = out.len();
+        let dst_ptr = out.as_mut_ptr();
         let mut last_valid = *prev_row_first;
+        let mut last_valid_known = true;
         let mut saw_first = false;
         let c_ptr = cur.as_ptr();
         let p_ptr = prev.as_ptr();
-        let sign16 = _mm_set1_epi16(i16::MIN);
         let sign16_256 = _mm256_set1_epi16(i16::MIN);
+        let mask8_tbl = MASK8_TO_I16X8.as_ptr();
+        let perm_tbl = COMPRESS_PERM_U32.as_ptr();
+        let pop_tbl = POPCNT_U8.as_ptr();
         let mut cb = 0usize;
 
         while cb < n_bytes {
+            // Branchless 16-pixel AVX2 path (handles all-valid, mixed, and zero pairs with zero branch mispredicts!)
+            if cb > 0 && cb + 1 < n_bytes {
+                let mb0 = *cur_m.get_unchecked(cb);
+                let mb1 = *cur_m.get_unchecked(cb + 1);
+                let mb16 = (mb0 as u16) | ((mb1 as u16) << 8);
+                if mb16 == 0 {
+                    cb += 2;
+                    continue;
+                }
+                let pmb0 = *prev_m.get_unchecked(cb);
+                let pmb1 = *prev_m.get_unchecked(cb + 1);
+                let a_in = ((*cur_m.get_unchecked(cb - 1) >> 7) & 1) as u16;
+                let c_in = ((*prev_m.get_unchecked(cb - 1) >> 7) & 1) as u16;
+                let a_ok_16 = (mb16 << 1) | a_in;
+                let b_ok_16 = (pmb0 as u16) | ((pmb1 as u16) << 8);
+                let c_ok_16 = (b_ok_16 << 1) | c_in;
+                let needs_lv = mb16 & !(a_ok_16 | b_ok_16 | c_ok_16);
+
+                if needs_lv == 0 {
+                    let c_base = cb << 3;
+                    let x16 = _mm256_loadu_si256(c_ptr.add(c_base) as *const __m256i);
+                    let a_s = _mm256_xor_si256(
+                        _mm256_loadu_si256(c_ptr.add(c_base - 1) as *const __m256i),
+                        sign16_256,
+                    );
+                    let b_s = _mm256_xor_si256(
+                        _mm256_loadu_si256(p_ptr.add(c_base) as *const __m256i),
+                        sign16_256,
+                    );
+                    let c_s = _mm256_xor_si256(
+                        _mm256_loadu_si256(p_ptr.add(c_base - 1) as *const __m256i),
+                        sign16_256,
+                    );
+
+                    let lo = _mm256_min_epi16(a_s, b_s);
+                    let hi = _mm256_max_epi16(a_s, b_s);
+                    let med = _mm256_sub_epi16(
+                        _mm256_add_epi16(a_s, b_s),
+                        _mm256_min_epi16(_mm256_max_epi16(c_s, lo), hi),
+                    );
+                    let avg = _mm256_add_epi16(
+                        _mm256_and_si256(a_s, b_s),
+                        _mm256_srai_epi16(_mm256_xor_si256(a_s, b_s), 1),
+                    );
+
+                    let m_a = _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            (*mask8_tbl.add((a_ok_16 & 0xFF) as usize)).as_ptr() as *const __m128i,
+                        )),
+                        _mm_loadu_si128(
+                            (*mask8_tbl.add((a_ok_16 >> 8) as usize)).as_ptr() as *const __m128i,
+                        ),
+                        1,
+                    );
+                    let m_b = _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            (*mask8_tbl.add(pmb0 as usize)).as_ptr() as *const __m128i,
+                        )),
+                        _mm_loadu_si128(
+                            (*mask8_tbl.add(pmb1 as usize)).as_ptr() as *const __m128i,
+                        ),
+                        1,
+                    );
+                    let m_c = _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_loadu_si128(
+                            (*mask8_tbl.add((c_ok_16 & 0xFF) as usize)).as_ptr() as *const __m128i,
+                        )),
+                        _mm_loadu_si128(
+                            (*mask8_tbl.add((c_ok_16 >> 8) as usize)).as_ptr() as *const __m128i,
+                        ),
+                        1,
+                    );
+                    let m_ab = _mm256_and_si256(m_a, m_b);
+                    let m_abc = _mm256_and_si256(m_ab, m_c);
+
+                    let one_or_c =
+                        _mm256_blendv_epi8(_mm256_blendv_epi8(c_s, b_s, m_b), a_s, m_a);
+                    let fb = _mm256_blendv_epi8(one_or_c, avg, m_ab);
+                    let pred = _mm256_xor_si256(_mm256_blendv_epi8(fb, med, m_abc), sign16_256);
+
+                    let d_lo = _mm256_sub_epi32(
+                        _mm256_cvtepu16_epi32(_mm256_castsi256_si128(x16)),
+                        _mm256_cvtepu16_epi32(_mm256_castsi256_si128(pred)),
+                    );
+                    let z_lo = _mm256_xor_si256(
+                        _mm256_slli_epi32(d_lo, 1),
+                        _mm256_srai_epi32(d_lo, 31),
+                    );
+                    let d_hi = _mm256_sub_epi32(
+                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(x16, 1)),
+                        _mm256_cvtepu16_epi32(_mm256_extracti128_si256(pred, 1)),
+                    );
+                    let z_hi = _mm256_xor_si256(
+                        _mm256_slli_epi32(d_hi, 1),
+                        _mm256_srai_epi32(d_hi, 31),
+                    );
+
+                    let perm0 = _mm256_loadu_si256(
+                        (*perm_tbl.add(mb0 as usize)).as_ptr() as *const __m256i,
+                    );
+                    let perm1 = _mm256_loadu_si256(
+                        (*perm_tbl.add(mb1 as usize)).as_ptr() as *const __m256i,
+                    );
+                    let cnt0 = *pop_tbl.add(mb0 as usize) as usize;
+                    let cnt1 = *pop_tbl.add(mb1 as usize) as usize;
+                    _mm256_storeu_si256(
+                        dst_ptr.add(out_len) as *mut __m256i,
+                        _mm256_permutevar8x32_epi32(z_lo, perm0),
+                    );
+                    out_len += cnt0;
+                    _mm256_storeu_si256(
+                        dst_ptr.add(out_len) as *mut __m256i,
+                        _mm256_permutevar8x32_epi32(z_hi, perm1),
+                    );
+                    out_len += cnt1;
+
+                    if !saw_first {
+                        *prev_row_first =
+                            *c_ptr.add(c_base + mb16.trailing_zeros() as usize) as i32;
+                        saw_first = true;
+                    }
+                    last_valid_known = false;
+                    cb += 2;
+                    continue;
+                }
+            }
+
+            // Scalar fallback for cb == 0, odd last byte, or rare isolated pixel needing `last_valid`
             let mb = *cur_m.get_unchecked(cb);
             if mb == 0 {
                 cb += 1;
                 continue;
             }
+            if !last_valid_known {
+                let mut j = cb;
+                while j > 0 {
+                    j -= 1;
+                    let prev_mb = *cur_m.get_unchecked(j);
+                    if prev_mb != 0 {
+                        let hi_bit = 7 - prev_mb.leading_zeros() as usize;
+                        last_valid = *c_ptr.add((j << 3) + hi_bit) as i32;
+                        break;
+                    }
+                }
+                last_valid_known = true;
+            }
             let pmb = *prev_m.get_unchecked(cb);
             let c_base = cb << 3;
-            let a_in = if cb > 0 { (*cur_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
-            let c_in = if cb > 0 { (*prev_m.get_unchecked(cb - 1) >> 7) & 1 } else { 0 };
-
-            // 16-pixel all-valid run (2 consecutive 0xFF mask bytes)
-            if cb > 0
-                && cb + 1 < n_bytes
-                && mb == 0xFF
-                && pmb == 0xFF
-                && a_in != 0
-                && c_in != 0
-                && *cur_m.get_unchecked(cb + 1) == 0xFF
-                && *prev_m.get_unchecked(cb + 1) == 0xFF
-            {
-                let x16 = _mm256_loadu_si256(c_ptr.add(c_base) as *const __m256i);
-                let a_s = _mm256_xor_si256(
-                    _mm256_loadu_si256(c_ptr.add(c_base - 1) as *const __m256i),
-                    sign16_256,
-                );
-                let b_s = _mm256_xor_si256(
-                    _mm256_loadu_si256(p_ptr.add(c_base) as *const __m256i),
-                    sign16_256,
-                );
-                let c_s = _mm256_xor_si256(
-                    _mm256_loadu_si256(p_ptr.add(c_base - 1) as *const __m256i),
-                    sign16_256,
-                );
-                let lo = _mm256_min_epi16(a_s, b_s);
-                let hi = _mm256_max_epi16(a_s, b_s);
-                let clamped = _mm256_min_epi16(_mm256_max_epi16(c_s, lo), hi);
-                let pred = _mm256_xor_si256(
-                    _mm256_sub_epi16(_mm256_add_epi16(a_s, b_s), clamped),
-                    sign16_256,
-                );
-                let base = out.len();
-                let dst = out.as_mut_ptr().add(base);
-                let x_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(x16));
-                let p_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(pred));
-                let d_lo = _mm256_sub_epi32(x_lo, p_lo);
-                let z_lo = _mm256_xor_si256(_mm256_slli_epi32(d_lo, 1), _mm256_srai_epi32(d_lo, 31));
-                _mm256_storeu_si256(dst as *mut __m256i, z_lo);
-
-                let x_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(x16, 1));
-                let p_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(pred, 1));
-                let d_hi = _mm256_sub_epi32(x_hi, p_hi);
-                let z_hi = _mm256_xor_si256(_mm256_slli_epi32(d_hi, 1), _mm256_srai_epi32(d_hi, 31));
-                _mm256_storeu_si256(dst.add(8) as *mut __m256i, z_hi);
-                out.set_len(base + 16);
-
-                if !saw_first {
-                    *prev_row_first = *c_ptr.add(c_base) as i32;
-                    saw_first = true;
-                }
-                last_valid = *c_ptr.add(c_base + 15) as i32;
-                cb += 2;
-                continue;
-            }
-
-            // 8-pixel all-valid fast path
-            if cb > 0 && mb == 0xFF && pmb == 0xFF && a_in != 0 && c_in != 0 {
-                let x = _mm256_cvtepu16_epi32(_mm_loadu_si128(c_ptr.add(c_base) as *const __m128i));
-                let a = _mm256_cvtepu16_epi32(_mm_loadu_si128(c_ptr.add(c_base - 1) as *const __m128i));
-                let b = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(c_base) as *const __m128i));
-                let cv = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(c_base - 1) as *const __m128i));
-                let lo = _mm256_min_epi32(a, b);
-                let hi = _mm256_max_epi32(a, b);
-                let clamped = _mm256_min_epi32(_mm256_max_epi32(cv, lo), hi);
-                let pred = _mm256_sub_epi32(_mm256_add_epi32(a, b), clamped);
-                let d = _mm256_sub_epi32(x, pred);
-                let z = _mm256_xor_si256(_mm256_slli_epi32(d, 1), _mm256_srai_epi32(d, 31));
-                let base = out.len();
-                _mm256_storeu_si256(out.as_mut_ptr().add(base) as *mut __m256i, z);
-                out.set_len(base + 8);
-                if !saw_first {
-                    *prev_row_first = *c_ptr.add(c_base) as i32;
-                    saw_first = true;
-                }
-                last_valid = *c_ptr.add(c_base + 7) as i32;
-                cb += 1;
-                continue;
-            }
-
-            // Branchless SIMD 8-px mixed path when no pixel needs `last_valid`
-            let a_ok_8 = (mb << 1) | a_in;
-            let b_ok_8 = pmb;
-            let c_ok_8 = (pmb << 1) | c_in;
-            let needs_lv = mb & !(a_ok_8 | b_ok_8 | c_ok_8);
-            if cb > 0 && needs_lv == 0 {
-                let x16 = _mm_loadu_si128(c_ptr.add(c_base) as *const __m128i);
-                let a_s = _mm_xor_si128(_mm_loadu_si128(c_ptr.add(c_base - 1) as *const __m128i), sign16);
-                let b_s = _mm_xor_si128(_mm_loadu_si128(p_ptr.add(c_base) as *const __m128i), sign16);
-                let c_s = _mm_xor_si128(_mm_loadu_si128(p_ptr.add(c_base - 1) as *const __m128i), sign16);
-
-                let lo = _mm_min_epi16(a_s, b_s);
-                let hi = _mm_max_epi16(a_s, b_s);
-                let med = _mm_sub_epi16(
-                    _mm_add_epi16(a_s, b_s),
-                    _mm_min_epi16(_mm_max_epi16(c_s, lo), hi),
-                );
-                let avg = _mm_add_epi16(
-                    _mm_and_si128(a_s, b_s),
-                    _mm_srai_epi16(_mm_xor_si128(a_s, b_s), 1),
-                );
-
-                let m_a = expand_u8_mask_to_i16x8_sse2(a_ok_8);
-                let m_b = expand_u8_mask_to_i16x8_sse2(b_ok_8);
-                let m_c = expand_u8_mask_to_i16x8_sse2(c_ok_8);
-                let m_ab = _mm_and_si128(m_a, m_b);
-                let m_abc = _mm_and_si128(m_ab, m_c);
-
-                let one_or_c = _mm_blendv_epi8(_mm_blendv_epi8(c_s, b_s, m_b), a_s, m_a);
-                let fb = _mm_blendv_epi8(one_or_c, avg, m_ab);
-                let pred = _mm_xor_si128(_mm_blendv_epi8(fb, med, m_abc), sign16);
-
-                let d = _mm256_sub_epi32(_mm256_cvtepu16_epi32(x16), _mm256_cvtepu16_epi32(pred));
-                let z = _mm256_xor_si256(_mm256_slli_epi32(d, 1), _mm256_srai_epi32(d, 31));
-
-                let base = out.len();
-                let dst = out.as_mut_ptr().add(base);
-                if mb == 0xFF {
-                    _mm256_storeu_si256(dst as *mut __m256i, z);
-                    out.set_len(base + 8);
-                } else {
-                    let perm = _mm256_loadu_si256(
-                        COMPRESS_PERM_U32.get_unchecked(mb as usize).as_ptr() as *const __m256i,
-                    );
-                    let packed = _mm256_permutevar8x32_epi32(z, perm);
-                    _mm256_storeu_si256(dst as *mut __m256i, packed);
-                    out.set_len(base + mb.count_ones() as usize);
-                }
-                if !saw_first {
-                    *prev_row_first = *c_ptr.add(c_base + mb.trailing_zeros() as usize) as i32;
-                    saw_first = true;
-                }
-                let hi_bit = 7 - mb.leading_zeros() as usize;
-                last_valid = *c_ptr.add(c_base + hi_bit) as i32;
-                cb += 1;
-                continue;
-            }
-
-            // Scalar fallback for cb == 0 or isolated pixels needing `last_valid`
-            let mut a_ok = a_in != 0;
-            let mut c_ok = c_in != 0;
+            let mut a_ok = cb > 0 && (*cur_m.get_unchecked(cb - 1) & 0x80) != 0;
+            let mut c_ok = cb > 0 && (*prev_m.get_unchecked(cb - 1) & 0x80) != 0;
             let mut left = if a_ok { *c_ptr.add(c_base - 1) as i32 } else { 0 };
             let mut up_left = if c_ok { *p_ptr.add(c_base - 1) as i32 } else { 0 };
             for bit in 0..8 {
@@ -1531,7 +1660,8 @@ mod simd_x86 {
                     } else {
                         last_valid
                     };
-                    out.push(zigzag_encode(x - pred));
+                    *dst_ptr.add(out_len) = zigzag_encode(x - pred);
+                    out_len += 1;
                     if !saw_first {
                         *prev_row_first = x;
                         saw_first = true;
@@ -1545,6 +1675,7 @@ mod simd_x86 {
             }
             cb += 1;
         }
+        out.set_len(out_len);
     }
 
     #[inline(never)]
@@ -1896,6 +2027,36 @@ mod simd_x86 {
                 }
                 r += 16;
             }
+            // Padded AVX2 16-row tail for remaining 5..=15 rows when caller padded `frame`
+            let rem = height - r;
+            if (5..16).contains(&rem) && frame.len() >= (r + 16) * width {
+                let total = rem * width;
+                let mut wide_opt: Option<Vec<i32>> = None;
+                let mut filled = 0usize;
+                while filled < total {
+                    let chunk = cursor.take_chunk(total - filled)?;
+                    if let Some(ref mut wbuf) = wide_opt {
+                        wbuf.extend_from_slice(chunk);
+                    } else if !unsafe {
+                        pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + chunk.len()])
+                    } {
+                        let mut wbuf = Vec::with_capacity(total);
+                        for &v in &strip_res[..filled] {
+                            wbuf.push(v as i32);
+                        }
+                        wbuf.extend_from_slice(chunk);
+                        wide_opt = Some(wbuf);
+                    }
+                    filled += chunk.len();
+                }
+                if let Some(wbuf) = wide_opt {
+                    reconstruct_unmasked_strip_from_i32(frame, r, rem, width, &wbuf, oor);
+                } else {
+                    strip_res[total..16 * width].fill(0);
+                    unsafe { reconstruct_med2d_unmasked_strip_avx2_16(frame, r, width, &strip_res, oor) };
+                }
+                r = height;
+            }
         }
 
         if width >= 16 && r + 8 <= height {
@@ -2012,16 +2173,21 @@ mod simd_x86 {
         let top_b_ptr = frame_ptr.add((r0 + 7) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
+        let diag_stride = width - 1;
 
         let mut d0 = 24usize;
         while d0 + 8 <= width {
             let d_b = d0 - 16;
-            // Load 16 rows x 8 cols of residuals into 8 YMM registers (low=rows 0..8, high=rows 8..16)
+            // Load 16 rows x 8 cols of residuals via constant diagonal stride `width - 1`
             let mut m = [_mm256_setzero_si256(); 8];
-            for (k, slot) in m.iter_mut().enumerate() {
-                let lo = _mm_loadu_si128(res_ptr.add(k * width + (d0 - k)) as *const __m128i);
-                let hi = _mm_loadu_si128(res_ptr.add((k + 8) * width + (d_b - k)) as *const __m128i);
+            let mut rp0 = res_ptr.add(d0);
+            let mut rp1 = res_ptr.add(8 * width + d_b);
+            for slot in &mut m {
+                let lo = _mm_loadu_si128(rp0 as *const __m128i);
+                let hi = _mm_loadu_si128(rp1 as *const __m128i);
                 *slot = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                rp0 = rp0.add(diag_stride);
+                rp1 = rp1.add(diag_stride);
             }
             transpose8x8_i16_avx2(&mut m);
 
@@ -2032,13 +2198,12 @@ mod simd_x86 {
                 sign16,
             );
 
-            let mut out_v = [_mm256_setzero_si256(); 8];
-            for t in 0..8usize {
+            for slot in &mut m {
                 let top_s = _mm256_slli_si256(top_pair, 14);
                 top_pair = _mm256_srli_si256(top_pair, 2);
                 let b = _mm256_alignr_epi8(a, top_s, 14);
 
-                let res = m[t];
+                let res = *slot;
                 let lo = _mm256_min_epi16(a, b);
                 let hi = _mm256_max_epi16(a, b);
                 let ab = _mm256_add_epi16(a, b);
@@ -2052,22 +2217,20 @@ mod simd_x86 {
                 let sat = _mm256_adds_epi16(pred, res);
                 oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
 
-                out_v[t] = val;
+                *slot = val;
                 c = b;
                 a = val;
             }
 
-            transpose8x8_i16_avx2(&mut out_v);
-            for (k, &ov) in out_v.iter().enumerate() {
+            transpose8x8_i16_avx2(&mut m);
+            let mut fp0 = f_ptr.add(d0);
+            let mut fp1 = f_ptr.add(8 * width + d_b);
+            for &ov in &m {
                 let u = _mm256_xor_si256(ov, sign16);
-                _mm_storeu_si128(
-                    f_ptr.add(k * width + (d0 - k)) as *mut __m128i,
-                    _mm256_castsi256_si128(u),
-                );
-                _mm_storeu_si128(
-                    f_ptr.add((k + 8) * width + (d_b - k)) as *mut __m128i,
-                    _mm256_extracti128_si256(u, 1),
-                );
+                _mm_storeu_si128(fp0 as *mut __m128i, _mm256_castsi256_si128(u));
+                _mm_storeu_si128(fp1 as *mut __m128i, _mm256_extracti128_si256(u, 1));
+                fp0 = fp0.add(diag_stride);
+                fp1 = fp1.add(diag_stride);
             }
             d0 += 8;
         }
@@ -2221,7 +2384,53 @@ mod simd_x86 {
     // Masked MED_2D Diagonal Wavefront Decode (16-row AVX2 + 8-row SSE2)
     // -------------------------------------------------------------------------
 
-    /// AVX2 branchless masked-row residual expander (inlined 0xFF bulk i32->i16 pack + PSHUFB mixed-byte scatter).
+    /// Analyze a 16-row masked strip for AVX2 staggered wavefront with adaptive `d0_start` prologue.
+    /// Returns `(d0_start, fc, sources)` where `d0_start == 0` means scalar fallback is required.
+    #[inline]
+    fn analyze_masked_strip_avx2(
+        mask: &[u8],
+        r0: usize,
+        width: usize,
+        prev_row_first: i32,
+    ) -> (usize, [Option<usize>; 16], [PrevRowSource; 16]) {
+        let row_bytes = width >> 3;
+        let mut fc = [None; 16];
+        let mut sources = [PrevRowSource::Known(prev_row_first); 16];
+        let mut cur_src = PrevRowSource::Known(prev_row_first);
+        let mut d0_start = 24usize;
+
+        for k in 0..16usize {
+            let r = r0 + k;
+            let row_m = &mask[r * row_bytes..(r + 1) * row_bytes];
+            let first = first_valid_col(row_m);
+            fc[k] = first;
+            sources[k] = cur_src;
+            if let Some(c0) = first {
+                let b_ok = mask_is_valid(mask, (r - 1) * width + c0);
+                let c_ok = c0 > 0 && mask_is_valid(mask, (r - 1) * width + c0 - 1);
+                if !b_ok && !c_ok {
+                    if let PrevRowSource::InStrip { k: kp, fc: fcp } = cur_src {
+                        let need_d0 = if kp < 8 { fcp + 1 + kp } else { fcp + 9 + kp };
+                        let aligned = (need_d0 + 7) & !7;
+                        if aligned > d0_start {
+                            d0_start = aligned;
+                            if d0_start + 32 > width {
+                                return (0, fc, sources);
+                            }
+                        }
+                    }
+                }
+                cur_src = PrevRowSource::InStrip { k, fc: c0 };
+            }
+        }
+        if d0_start + 8 > width {
+            return (0, fc, sources);
+        }
+        (d0_start, fc, sources)
+    }
+
+    /// AVX2 single-pass branchless masked-row residual expander (256-bit `vpackssdw` + `vpshufb`,
+    /// zero intermediate `i16` cache, zero per-byte `0xFF`/`0x00` branches).
     #[target_feature(enable = "avx2")]
     unsafe fn expand_masked_row_residuals_avx2(
         cursor: &mut ResidualCursor<'_>,
@@ -2231,121 +2440,145 @@ mod simd_x86 {
         let width = dst_i16.len();
         let n_bytes = row_m.len();
         let mut wide_opt: Option<Vec<i32>> = None;
-        let zero256 = _mm256_setzero_si256();
+        let d_ptr = dst_i16.as_mut_ptr();
+        let shuf_base = EXPAND_SHUF_I16.as_ptr();
+        let pop_ptr = POPCNT_U8.as_ptr();
         let bias32 = _mm256_set1_epi32(0x8000);
         let hi_mask32 = _mm256_set1_epi32(!0xFFFFu32 as i32);
-        let d_ptr = dst_i16.as_mut_ptr();
         let mut cb = 0usize;
 
         while cb < n_bytes {
-            let mb = *row_m.get_unchecked(cb);
-            if mb == 0 {
-                let run_start = cb;
-                while cb < n_bytes && *row_m.get_unchecked(cb) == 0 {
-                    cb += 1;
-                }
-                let c0 = run_start << 3;
-                let c1 = cb << 3;
-                if let Some(ref mut w) = wide_opt {
-                    w[c0..c1].fill(0);
-                } else {
-                    let mut z = c0;
-                    while z + 16 <= c1 {
-                        _mm256_storeu_si256(d_ptr.add(z) as *mut __m256i, zero256);
-                        z += 16;
-                    }
-                    if z < c1 {
-                        _mm_storeu_si128(
-                            d_ptr.add(z) as *mut __m128i,
-                            _mm256_castsi256_si128(zero256),
+            if wide_opt.is_none() && cursor.pos < cursor.len {
+                let rem = cursor.len - cursor.pos;
+                // Each pair of mask bytes consumes <= 16 residuals and reads [pos..pos+c0+8] <= pos+16.
+                let safe_pairs = ((n_bytes - cb) >> 1).min(rem >> 4);
+                if safe_pairs > 0 {
+                    let saved_cb = cb;
+                    let mut pos = cursor.pos;
+                    let end_cb = cb + (safe_pairs << 1);
+                    let buf_ptr = cursor.buf.as_ptr();
+                    let mut or_v = _mm256_setzero_si256();
+
+                    while cb + 4 <= end_cb {
+                        let mb0 = *row_m.get_unchecked(cb) as usize;
+                        let mb1 = *row_m.get_unchecked(cb + 1) as usize;
+                        let mb2 = *row_m.get_unchecked(cb + 2) as usize;
+                        let mb3 = *row_m.get_unchecked(cb + 3) as usize;
+                        let c0 = *pop_ptr.add(mb0) as usize;
+                        let c1 = *pop_ptr.add(mb1) as usize;
+                        let c2 = *pop_ptr.add(mb2) as usize;
+                        let c3 = *pop_ptr.add(mb3) as usize;
+                        let pos1 = pos + c0;
+                        let pos2 = pos1 + c1;
+                        let pos3 = pos2 + c2;
+
+                        let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
+                        let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
+                        let d2 = _mm256_loadu_si256(buf_ptr.add(pos2) as *const __m256i);
+                        let d3 = _mm256_loadu_si256(buf_ptr.add(pos3) as *const __m256i);
+                        let o01 = _mm256_or_si256(
+                            _mm256_add_epi32(d0, bias32),
+                            _mm256_add_epi32(d1, bias32),
                         );
+                        let o23 = _mm256_or_si256(
+                            _mm256_add_epi32(d2, bias32),
+                            _mm256_add_epi32(d3, bias32),
+                        );
+                        or_v = _mm256_or_si256(or_v, _mm256_or_si256(o01, o23));
+
+                        let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+                        let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                        let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
+                        let shuf01 = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+                        _mm256_storeu_si256(
+                            d_ptr.add(cb << 3) as *mut __m256i,
+                            _mm256_shuffle_epi8(p01, shuf01),
+                        );
+
+                        let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d2, d3), 0xD8);
+                        let s2 = _mm_loadu_si128((*shuf_base.add(mb2)).as_ptr() as *const __m128i);
+                        let s3 = _mm_loadu_si128((*shuf_base.add(mb3)).as_ptr() as *const __m128i);
+                        let shuf23 = _mm256_inserti128_si256(_mm256_castsi128_si256(s2), s3, 1);
+                        _mm256_storeu_si256(
+                            d_ptr.add((cb + 2) << 3) as *mut __m256i,
+                            _mm256_shuffle_epi8(p23, shuf23),
+                        );
+
+                        pos = pos3 + c3;
+                        cb += 4;
+                    }
+                    while cb < end_cb {
+                        let mb0 = *row_m.get_unchecked(cb) as usize;
+                        let mb1 = *row_m.get_unchecked(cb + 1) as usize;
+                        let c0 = *pop_ptr.add(mb0) as usize;
+                        let c1 = *pop_ptr.add(mb1) as usize;
+                        let pos1 = pos + c0;
+
+                        let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
+                        let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
+                        or_v = _mm256_or_si256(
+                            or_v,
+                            _mm256_or_si256(
+                                _mm256_add_epi32(d0, bias32),
+                                _mm256_add_epi32(d1, bias32),
+                            ),
+                        );
+                        let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+                        let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                        let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
+                        let shuf = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+                        _mm256_storeu_si256(
+                            d_ptr.add(cb << 3) as *mut __m256i,
+                            _mm256_shuffle_epi8(p16, shuf),
+                        );
+                        pos = pos1 + c1;
+                        cb += 2;
+                    }
+
+                    if _mm256_testz_si256(or_v, hi_mask32) != 0 {
+                        cursor.pos = pos;
+                        continue;
+                    }
+                    // Cold: at least one loaded residual exceeded i16; rewind to exact scalar path
+                    cb = saved_cb;
+                } else if rem >= 8 {
+                    let mb0 = *row_m.get_unchecked(cb) as usize;
+                    let d0 = _mm256_loadu_si256(cursor.buf.as_ptr().add(cursor.pos) as *const __m256i);
+                    if _mm256_testz_si256(_mm256_add_epi32(d0, bias32), hi_mask32) != 0 {
+                        let p16 = _mm256_castsi256_si128(
+                            _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
+                        );
+                        let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                        _mm_storeu_si128(
+                            d_ptr.add(cb << 3) as *mut __m128i,
+                            _mm_shuffle_epi8(p16, s0),
+                        );
+                        cursor.pos += *pop_ptr.add(mb0) as usize;
+                        cb += 1;
+                        continue;
                     }
                 }
-                continue;
-            }
-            if mb == 0xFF {
-                let run_start = cb;
-                while cb < n_bytes && *row_m.get_unchecked(cb) == 0xFF {
-                    cb += 1;
-                }
-                let mut off = run_start << 3;
-                let end = cb << 3;
-                while off < end {
-                    let chunk = cursor.take_chunk(end - off)?;
-                    let clen = chunk.len();
-                    if let Some(ref mut w) = wide_opt {
-                        w[off..off + clen].copy_from_slice(chunk);
-                    } else {
-                        let s_ptr = chunk.as_ptr();
-                        let mut or_v = zero256;
-                        let mut i = 0usize;
-                        while i + 16 <= clen {
-                            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
-                            let d1 = _mm256_loadu_si256(s_ptr.add(i + 8) as *const __m256i);
-                            or_v = _mm256_or_si256(
-                                or_v,
-                                _mm256_or_si256(
-                                    _mm256_add_epi32(d0, bias32),
-                                    _mm256_add_epi32(d1, bias32),
-                                ),
-                            );
-                            let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
-                            _mm256_storeu_si256(d_ptr.add(off + i) as *mut __m256i, p16);
-                            i += 16;
-                        }
-                        if i + 8 <= clen {
-                            let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
-                            or_v = _mm256_or_si256(or_v, _mm256_add_epi32(d0, bias32));
-                            let p16 = _mm256_castsi256_si128(
-                                _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
-                            );
-                            _mm_storeu_si128(d_ptr.add(off + i) as *mut __m128i, p16);
-                            i += 8;
-                        }
-                        let mut wide = _mm256_testz_si256(or_v, hi_mask32) == 0;
-                        while i < clen {
-                            let d = *s_ptr.add(i);
-                            if !fits_i16(d) {
-                                wide = true;
-                            }
-                            *d_ptr.add(off + i) = d as i16;
-                            i += 1;
-                        }
-                        if wide {
-                            let mut w = vec![0i32; width];
-                            for (dst_s, &src_s) in w[..off].iter_mut().zip(&dst_i16[..off]) {
-                                *dst_s = src_s as i32;
-                            }
-                            w[off..off + clen].copy_from_slice(chunk);
-                            wide_opt = Some(w);
-                        }
-                    }
-                    off += clen;
-                }
-                continue;
             }
 
-            // Mixed mask byte: PSHUFB 1-instruction scatter when >= 8 buffered residuals remain!
+            let mb = *row_m.get_unchecked(cb);
             let c_base = cb << 3;
-            let cnt = mb.count_ones() as usize;
-            if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
-                let d = _mm256_loadu_si256(cursor.buf.as_ptr().add(cursor.pos) as *const __m256i);
-                if _mm256_testz_si256(_mm256_add_epi32(d, bias32), hi_mask32) != 0 {
-                    let p16 = _mm256_castsi256_si128(
-                        _mm256_permute4x64_epi64(_mm256_packs_epi32(d, d), 0xD8),
-                    );
-                    let shuf = _mm_loadu_si128(
-                        EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr() as *const __m128i,
-                    );
-                    let scattered = _mm_shuffle_epi8(p16, shuf);
-                    _mm_storeu_si128(d_ptr.add(c_base) as *mut __m128i, scattered);
-                    cursor.pos += cnt;
-                    cb += 1;
-                    continue;
+            if mb == 0 {
+                if let Some(ref mut w) = wide_opt {
+                    w[c_base..c_base + 8].fill(0);
+                } else {
+                    _mm_storeu_si128(d_ptr.add(c_base) as *mut __m128i, _mm_setzero_si128());
                 }
+                cb += 1;
+                continue;
+            }
+            if wide_opt.is_none() && cursor.pos == cursor.len {
+                if cursor.refill()? == 0 {
+                    return Err(DepthError::CorruptStream("residual underflow"));
+                }
+                continue;
             }
 
-            // Tail / wide-residual scalar fallback
+            // Boundary-straddling byte (<= once per 1024 residuals) or wide chunk fallback
             if let Some(ref mut w) = wide_opt {
                 w[c_base..c_base + 8].fill(0);
                 let mut bits = mb;
@@ -2355,7 +2588,7 @@ mod simd_x86 {
                     bits &= bits - 1;
                 }
             } else {
-                dst_i16[c_base..c_base + 8].fill(0);
+                _mm_storeu_si128(d_ptr.add(c_base) as *mut __m128i, _mm_setzero_si128());
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
@@ -2389,15 +2622,11 @@ mod simd_x86 {
 
     /// Expand one masked row's residuals from `cursor` into `dst_i16[0..width]` (0 at invalid pixels).
     /// Returns `Ok(None)` if all fit in `i16`, or `Ok(Some(wide_row))` if any residual falls outside `i16`.
-    fn expand_masked_row_residuals(
+    fn expand_masked_row_residuals_sse2(
         cursor: &mut ResidualCursor<'_>,
         row_m: &[u8],
         dst_i16: &mut [i16],
-        avx2: bool,
     ) -> Result<Option<Vec<i32>>, DepthError> {
-        if avx2 {
-            return unsafe { expand_masked_row_residuals_avx2(cursor, row_m, dst_i16) };
-        }
         let width = dst_i16.len();
         let n_bytes = row_m.len();
         let mut wide_opt: Option<Vec<i32>> = None;
@@ -2545,13 +2774,13 @@ mod simd_x86 {
         if avx2 && width >= 32 && height >= 17 {
             let mut strip_res = vec![0i16; 16 * width];
             while r + 16 <= height {
-                let (can_wave, fc, sources) =
-                    analyze_masked_strip::<16>(mask, r, width, *prev_row_first);
+                let (d0_start, fc, sources) =
+                    analyze_masked_strip_avx2(mask, r, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
                     r += 16;
                     continue;
                 }
-                if !can_wave {
+                if d0_start == 0 {
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
                         frame,
@@ -2576,12 +2805,13 @@ mod simd_x86 {
                         }
                         continue;
                     }
-                    let row_wide = expand_masked_row_residuals(
-                        cursor,
-                        row_m,
-                        &mut strip_res[k * width..(k + 1) * width],
-                        true,
-                    )?;
+                    let row_wide = unsafe {
+                        expand_masked_row_residuals_avx2(
+                            cursor,
+                            row_m,
+                            &mut strip_res[k * width..(k + 1) * width],
+                        )?
+                    };
                     if let Some(rw) = row_wide {
                         let ws = wide_strip.get_or_insert_with(|| {
                             let mut v = vec![0i32; 16 * width];
@@ -2610,6 +2840,7 @@ mod simd_x86 {
                             r,
                             width,
                             zero_value,
+                            d0_start,
                             &strip_res,
                             &fc,
                             &sources,
@@ -2619,6 +2850,83 @@ mod simd_x86 {
                     }
                 }
                 r += 16;
+            }
+            // Padded AVX2 16-row tail for remaining 5..=15 rows when caller padded `frame`
+            let rem = height - r;
+            if (5..16).contains(&rem) && frame.len() >= (r + 16) * width {
+                let mut pad_mask = vec![0u8; 17 * row_bytes];
+                pad_mask[..(rem + 1) * row_bytes]
+                    .copy_from_slice(&mask[(r - 1) * row_bytes..height * row_bytes]);
+                let (d0_start, fc, sources) =
+                    analyze_masked_strip_avx2(&pad_mask, 1, width, *prev_row_first);
+                if fc.iter().all(Option::is_none) {
+                    r = height;
+                } else if d0_start != 0 {
+                    let mut wide_strip: Option<Vec<i32>> = None;
+                    for k in 0..rem {
+                        let row_m = &pad_mask[(1 + k) * row_bytes..(2 + k) * row_bytes];
+                        if fc[k].is_none() {
+                            strip_res[k * width..(k + 1) * width].fill(0);
+                            if let Some(ref mut ws) = wide_strip {
+                                ws[k * width..(k + 1) * width].fill(0);
+                            }
+                            continue;
+                        }
+                        let row_wide = unsafe {
+                            expand_masked_row_residuals_avx2(
+                                cursor,
+                                row_m,
+                                &mut strip_res[k * width..(k + 1) * width],
+                            )?
+                        };
+                        if let Some(rw) = row_wide {
+                            let ws = wide_strip.get_or_insert_with(|| {
+                                let mut v = vec![0i32; rem * width];
+                                for j in 0..k {
+                                    for c in 0..width {
+                                        v[j * width + c] = strip_res[j * width + c] as i32;
+                                    }
+                                }
+                                v
+                            });
+                            ws[k * width..(k + 1) * width].copy_from_slice(&rw);
+                        } else if let Some(ref mut ws) = wide_strip {
+                            for c in 0..width {
+                                ws[k * width + c] = strip_res[k * width + c] as i32;
+                            }
+                        }
+                    }
+                    if let Some(ws) = wide_strip {
+                        reconstruct_masked_strip_from_i32(
+                            frame,
+                            mask,
+                            r,
+                            rem,
+                            width,
+                            &ws,
+                            prev_row_first,
+                            oor,
+                        );
+                    } else {
+                        strip_res[rem * width..16 * width].fill(0);
+                        unsafe {
+                            reconstruct_med2d_masked_strip_avx2_16(
+                                &mut frame[(r - 1) * width..(r + 16) * width],
+                                &pad_mask,
+                                1,
+                                width,
+                                zero_value,
+                                d0_start,
+                                &strip_res,
+                                &fc,
+                                &sources,
+                                prev_row_first,
+                                oor,
+                            );
+                        }
+                    }
+                    r = height;
+                }
             }
         }
 
@@ -2655,12 +2963,21 @@ mod simd_x86 {
                         }
                         continue;
                     }
-                    let row_wide = expand_masked_row_residuals(
-                        cursor,
-                        row_m,
-                        &mut strip_res[k * width..(k + 1) * width],
-                        avx2,
-                    )?;
+                    let row_wide = if avx2 {
+                        unsafe {
+                            expand_masked_row_residuals_avx2(
+                                cursor,
+                                row_m,
+                                &mut strip_res[k * width..(k + 1) * width],
+                            )?
+                        }
+                    } else {
+                        expand_masked_row_residuals_sse2(
+                            cursor,
+                            row_m,
+                            &mut strip_res[k * width..(k + 1) * width],
+                        )?
+                    };
                     if let Some(rw) = row_wide {
                         let ws = wide_strip.get_or_insert_with(|| {
                             let mut v = vec![0i32; 8 * width];
@@ -2717,8 +3034,9 @@ mod simd_x86 {
 
     /// 16-row AVX2 staggered dual-lane (8+8) masked diagonal wavefront MED_2D kernel in biased `i16`.
     /// Decouples low 128-bit lane (rows `r0..r0+8` at `d0`) and high 128-bit lane (rows `r0+8..r0+16`
-    /// at `d0 - 16`) for 1-cycle in-lane `vpalignr` `b` formation, pre-fuses `res` before the final
-    /// `vpblendvb` (6-cycle mixed critical path), and packs tile mask bytes in GPRs with zero stack stall.
+    /// at `d0 - 16`) for 1-cycle in-lane `vpalignr` `b` and `m_b` formation, folds `last_valid` into `a`
+    /// on invalid lanes (eliminating the separate `last_valid_v` register and blend chain), and generates
+    /// `m_cur` purely in YMM via `vpmovzxbw` + `vpsllw`/`vpsraw` (zero GPR-to-XMM transfers).
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn reconstruct_med2d_masked_strip_avx2_16(
@@ -2727,20 +3045,21 @@ mod simd_x86 {
         r0: usize,
         width: usize,
         zero_value: u16,
+        d0_start: usize,
         strip_res: &[i16],
         fc: &[Option<usize>; 16],
         sources: &[PrevRowSource; 16],
         prev_row_first: &mut i32,
         oor: &mut i32,
     ) {
-        debug_assert!(r0 >= 1 && width >= 32 && (width & 7) == 0);
+        debug_assert!(r0 >= 1 && width >= 32 && (width & 7) == 0 && d0_start >= 24 && (d0_start & 7) == 0);
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 16];
 
         // 1. Staggered triangular prologue:
-        //    Half A (k = 0..8):  row r0 + k, cols 0..(24 - k)
-        //    Half B (k = 8..16): row r0 + k, cols 0..(16 - k)
+        //    Half A (k = 0..8):  row r0 + k, cols 0..(d0_start - k)
+        //    Half B (k = 8..16): row r0 + k, cols 0..(d0_start - 8 - k)
         for k in 0..16usize {
             let r = r0 + k;
             let row_off = r * width;
@@ -2748,7 +3067,7 @@ mod simd_x86 {
             let mut last_valid = match sources[k] {
                 PrevRowSource::Known(v) => v,
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
-                    let kp_end = if kp < 8 { 24 - kp } else { 16 - kp };
+                    let kp_end = if kp < 8 { d0_start - kp } else { d0_start - 8 - kp };
                     if fcp < kp_end {
                         *frame.get_unchecked((r0 + kp) * width + fcp) as i32
                     } else {
@@ -2756,8 +3075,9 @@ mod simd_x86 {
                     }
                 }
             };
-            let end_c = if k < 8 { 24 - k } else { 16 - k };
-            for col in 0..end_c {
+            let end_c = if k < 8 { d0_start - k } else { d0_start - 8 - k };
+            let start_c = fc[k].unwrap_or(end_c).min(end_c);
+            for col in start_c..end_c {
                 if mask_is_valid(mask, row_off + col) {
                     let pred = med2d_masked(frame, mask, width, r, col, last_valid);
                     let val = pred + *row_res.get_unchecked(col) as i32;
@@ -2769,14 +3089,14 @@ mod simd_x86 {
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
         }
 
-        // 2. Initialize staggered diagonal state vectors and bitmasks at d0 = 24 / d_b = 8
-        let mut a_init = [0i16; 16];
+        // 2. Initialize staggered diagonal state vectors and SIMD masks at d0 = d0_start / d_b = d0_start - 16.
+        //    Invariant: `a[k]` equals `last_valid` of row `k` (which equals pixel `(r0+k, col)` when `m_a[k] != 0`).
         let mut c_init = [0i16; 16];
         let mut a_ok_bits = 0u16;
         let mut c_ok_bits = 0u16;
+        let d_b_start = d0_start - 16;
         for k in 0..8usize {
-            let col_a = 23 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col_a) ^ 0x8000) as i16;
+            let col_a = d0_start - 1 - k;
             c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + k) * width + col_a) {
                 a_ok_bits |= 1u16 << k;
@@ -2784,8 +3104,7 @@ mod simd_x86 {
             if mask_is_valid(mask, (r0 + k - 1) * width + col_a) {
                 c_ok_bits |= 1u16 << k;
             }
-            let col_b = 7 - k;
-            a_init[8 + k] = (*frame.get_unchecked((r0 + 8 + k) * width + col_b) ^ 0x8000) as i16;
+            let col_b = d_b_start - 1 - k;
             c_init[8 + k] =
                 (*frame.get_unchecked((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + 8 + k) * width + col_b) {
@@ -2796,15 +3115,17 @@ mod simd_x86 {
             }
         }
 
-        let mut a = _mm256_loadu_si256(a_init.as_ptr() as *const __m256i);
-        let mut c = _mm256_loadu_si256(c_init.as_ptr() as *const __m256i);
-        let mut last_valid_v = _mm256_loadu_si256(lv_init.as_ptr() as *const __m256i);
-        let sign16 = _mm256_set1_epi16(i16::MIN);
-        let zero_val_v = _mm256_set1_epi16(zero_value as i16);
         let bit_masks = _mm256_setr_epi16(
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, i16::MIN,
         );
+        let mut a = _mm256_loadu_si256(lv_init.as_ptr() as *const __m256i);
+        let mut c = _mm256_loadu_si256(c_init.as_ptr() as *const __m256i);
+        let mut m_a = expand_u16_mask_to_i16x16_avx2(a_ok_bits, bit_masks);
+        let mut m_c = expand_u16_mask_to_i16x16_avx2(c_ok_bits, bit_masks);
+        let sign16 = _mm256_set1_epi16(i16::MIN);
+        let zero_val_biased = _mm256_set1_epi16((zero_value ^ 0x8000) as i16);
         let mut oor_v = _mm256_setzero_si256();
+        let mask8_tbl = MASK8_TO_I16X8.as_ptr();
 
         let frame_ptr = frame.as_mut_ptr();
         let top_a_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
@@ -2812,8 +3133,9 @@ mod simd_x86 {
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
         let m_ptr = mask.as_ptr();
+        let diag_stride = width - 1;
 
-        let mut d0 = 24usize;
+        let mut d0 = d0_start;
         while d0 + 8 <= width {
             let d_b = d0 - 16;
             let q = d0 >> 3;
@@ -2821,17 +3143,19 @@ mod simd_x86 {
             let top_m_a = *m_ptr.add((r0 - 1) * row_bytes + q);
             let top_m_b = *m_ptr.add((r0 + 7) * row_bytes + q_b);
 
-            // Pack 16 staggered mask bytes directly into GPRs (avoids stack store-forwarding stall)
-            let mut mb_w0 = *m_ptr.add(r0 * row_bytes + q) as u64;
+            // Pack 16 staggered mask bytes using a single advancing pointer per half (no 16x offset spills!)
+            let mut mp0 = m_ptr.add(r0 * row_bytes + q - 1);
+            let mut mb_w0 = *mp0.add(1) as u64;
             for k in 1..8usize {
-                let p = m_ptr.add((r0 + k) * row_bytes + q - 1);
-                let w = u16::from_le_bytes([*p, *p.add(1)]);
+                mp0 = mp0.add(row_bytes);
+                let w = u16::from_le_bytes([*mp0, *mp0.add(1)]);
                 mb_w0 |= ((w >> (8 - k)) as u8 as u64) << (k * 8);
             }
-            let mut mb_w1 = *m_ptr.add((r0 + 8) * row_bytes + q_b) as u64;
+            let mut mp1 = m_ptr.add((r0 + 8) * row_bytes + q_b - 1);
+            let mut mb_w1 = *mp1.add(1) as u64;
             for j in 1..8usize {
-                let p = m_ptr.add((r0 + 8 + j) * row_bytes + q_b - 1);
-                let w = u16::from_le_bytes([*p, *p.add(1)]);
+                mp1 = mp1.add(row_bytes);
+                let w = u16::from_le_bytes([*mp1, *mp1.add(1)]);
                 mb_w1 |= ((w >> (8 - j)) as u8 as u64) << (j * 8);
             }
 
@@ -2839,19 +3163,22 @@ mod simd_x86 {
             if (mb_w0 | mb_w1) == 0
                 && top_m_a == 0
                 && top_m_b == 0
-                && a_ok_bits == 0
-                && c_ok_bits == 0
+                && _mm256_movemask_epi8(_mm256_or_si256(m_a, m_c)) == 0
             {
                 d0 += 8;
                 continue;
             }
 
-            // Load and transpose 16x8 residuals
+            // Load and transpose 16x8 residuals via constant diagonal stride `width - 1`
             let mut m = [_mm256_setzero_si256(); 8];
-            for (k, slot) in m.iter_mut().enumerate() {
-                let lo = _mm_loadu_si128(res_ptr.add(k * width + (d0 - k)) as *const __m128i);
-                let hi = _mm_loadu_si128(res_ptr.add((k + 8) * width + (d_b - k)) as *const __m128i);
+            let mut rp0 = res_ptr.add(d0);
+            let mut rp1 = res_ptr.add(8 * width + d_b);
+            for slot in &mut m {
+                let lo = _mm_loadu_si128(rp0 as *const __m128i);
+                let hi = _mm_loadu_si128(rp1 as *const __m128i);
                 *slot = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                rp0 = rp0.add(diag_stride);
+                rp1 = rp1.add(diag_stride);
             }
             transpose8x8_i16_avx2(&mut m);
 
@@ -2862,21 +3189,18 @@ mod simd_x86 {
                 sign16,
             );
 
-            let mut out_v = [_mm256_setzero_si256(); 8];
-
             // Fast path: 100% valid tile (all 16 rows + both top rows + incoming edges valid)
             if (mb_w0 & mb_w1) == u64::MAX
                 && top_m_a == 0xFF
                 && top_m_b == 0xFF
-                && a_ok_bits == 0xFFFF
-                && c_ok_bits == 0xFFFF
+                && _mm256_movemask_epi8(_mm256_and_si256(m_a, m_c)) == -1i32
             {
-                for t in 0..8usize {
+                for slot in &mut m {
                     let top_s = _mm256_slli_si256(top_pair, 14);
                     top_pair = _mm256_srli_si256(top_pair, 2);
                     let b = _mm256_alignr_epi8(a, top_s, 14);
 
-                    let res = m[t];
+                    let res = *slot;
                     let lo = _mm256_min_epi16(a, b);
                     let hi = _mm256_max_epi16(a, b);
                     let ab = _mm256_add_epi16(a, b);
@@ -2889,87 +3213,93 @@ mod simd_x86 {
                     let sat = _mm256_adds_epi16(pred, res);
                     oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
 
-                    out_v[t] = _mm256_xor_si256(val, sign16);
+                    *slot = val;
                     c = b;
                     a = val;
                 }
-                last_valid_v = a;
             } else {
-                // Transpose 16x8 mask bits into 8 x u16 step_bits[0..8] via pmovmskb
-                let mut step_bits = [0u16; 8];
-                let mut mv = _mm_set_epi64x(mb_w1 as i64, mb_w0 as i64);
-                for t in (0..8usize).rev() {
-                    step_bits[t] = _mm_movemask_epi8(mv) as u16;
-                    mv = _mm_add_epi8(mv, mv);
-                }
+                // Bit-reverse all 16 mask bytes into both bytes of each i16 lane so bit `t` sits
+                // directly at bit 7 (`vpblendvb` sign bit) and advances via a single `vpaddb` per step.
+                let mv = _mm_set_epi64x(mb_w1 as i64, mb_w0 as i64);
+                let nib_mask = _mm_set1_epi8(0x0F);
+                let rev_lo_tbl = _mm_setr_epi8(
+                    0x00, -128, 0x40, -64, 0x20, -96, 0x60, -32, 0x10, -112, 0x50, -48, 0x30,
+                    -80, 0x70, -16,
+                );
+                let rev_hi_tbl = _mm_setr_epi8(
+                    0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D, 0x03,
+                    0x0B, 0x07, 0x0F,
+                );
+                let lo_nib = _mm_and_si128(mv, nib_mask);
+                let hi_nib = _mm_and_si128(_mm_srli_epi16(mv, 4), nib_mask);
+                let mv_rev = _mm_or_si128(
+                    _mm_shuffle_epi8(rev_lo_tbl, lo_nib),
+                    _mm_shuffle_epi8(rev_hi_tbl, hi_nib),
+                );
+                let mut m_cur_bits = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_unpacklo_epi8(mv_rev, mv_rev)),
+                    _mm_unpackhi_epi8(mv_rev, mv_rev),
+                    1,
+                );
+                let m_top_a = _mm_loadu_si128((*mask8_tbl.add(top_m_a as usize)).as_ptr() as *const __m128i);
+                let m_top_b = _mm_loadu_si128((*mask8_tbl.add(top_m_b as usize)).as_ptr() as *const __m128i);
+                let mut m_top_pair = _mm256_inserti128_si256(_mm256_castsi128_si256(m_top_a), m_top_b, 1);
 
-                let mut m_a = expand_u16_mask_to_i16x16_avx2(a_ok_bits, bit_masks);
-                let mut m_c = expand_u16_mask_to_i16x16_avx2(c_ok_bits, bit_masks);
-
-                for t in 0..8usize {
+                for slot in &mut m {
                     let top_s = _mm256_slli_si256(top_pair, 14);
                     top_pair = _mm256_srli_si256(top_pair, 2);
                     let b = _mm256_alignr_epi8(a, top_s, 14);
 
-                    let top_ok_a = ((top_m_a >> t) & 1) as u16;
-                    let top_ok_b = ((top_m_b >> t) & 1) as u16;
-                    let b_ok_bits = ((a_ok_bits << 1) & 0xFEFE) | top_ok_a | (top_ok_b << 8);
-                    let cur_ok_bits = step_bits[t];
+                    let m_top_s = _mm256_slli_si256(m_top_pair, 14);
+                    m_top_pair = _mm256_srli_si256(m_top_pair, 2);
+                    let m_b = _mm256_alignr_epi8(m_a, m_top_s, 14);
 
-                    let m_b = expand_u16_mask_to_i16x16_avx2(b_ok_bits, bit_masks);
-                    let m_cur = expand_u16_mask_to_i16x16_avx2(cur_ok_bits, bit_masks);
-                    let m_ab = _mm256_and_si256(m_a, m_b);
-                    let m_abc = _mm256_and_si256(m_ab, m_c);
+                    let m_cur = m_cur_bits;
+                    m_cur_bits = _mm256_add_epi8(m_cur_bits, m_cur_bits);
+                    let m_ab_cur = _mm256_and_si256(_mm256_and_si256(m_a, m_b), m_cur);
+                    let m_abc_cur = _mm256_and_si256(m_ab_cur, m_c);
+                    let not_a_cur = _mm256_andnot_si256(m_a, m_cur);
+                    let m_use_b = _mm256_and_si256(not_a_cur, m_b);
+                    let m_use_c = _mm256_and_si256(not_a_cur, m_c);
 
-                    let res = m[t];
-                    // MED_2D + residual fused before final blend
                     let lo = _mm256_min_epi16(a, b);
                     let hi = _mm256_max_epi16(a, b);
                     let ab = _mm256_add_epi16(a, b);
-                    let mc = _mm256_max_epi16(c, lo);
-                    let abr = _mm256_add_epi16(ab, res);
-                    let clamped = _mm256_min_epi16(mc, hi);
-                    let med_val = _mm256_sub_epi16(abr, clamped);
+                    let clamped = _mm256_min_epi16(_mm256_max_epi16(c, lo), hi);
+                    let med = _mm256_sub_epi16(ab, clamped);
 
-                    // Fallback 5-case prediction + residual fused in parallel with MED_2D!
-                    let avg_val = _mm256_add_epi16(
-                        _mm256_add_epi16(_mm256_and_si256(a, b), res),
+                    let ac = _mm256_blendv_epi8(a, c, m_use_c);
+                    let one_or_none = _mm256_blendv_epi8(ac, b, m_use_b);
+                    let avg = _mm256_add_epi16(
+                        _mm256_and_si256(a, b),
                         _mm256_srai_epi16(_mm256_xor_si256(a, b), 1),
                     );
-                    let no_ab = _mm256_blendv_epi8(last_valid_v, c, m_c);
-                    let one_or_none = _mm256_blendv_epi8(_mm256_blendv_epi8(no_ab, b, m_b), a, m_a);
-                    let oon_val = _mm256_add_epi16(one_or_none, res);
-                    let fb_val = _mm256_blendv_epi8(oon_val, avg_val, m_ab);
+                    let fb = _mm256_blendv_epi8(one_or_none, avg, m_ab_cur);
+                    let pred = _mm256_blendv_epi8(fb, med, m_abc_cur);
 
-                    let val = _mm256_blendv_epi8(fb_val, med_val, m_abc);
-
-                    // Exact OOR check off critical path (val - res == pred mod 2^16; invalid lanes have res==0)
-                    let pred = _mm256_sub_epi16(val, res);
+                    let res = *slot;
+                    let val = _mm256_add_epi16(pred, res);
                     let sat = _mm256_adds_epi16(pred, res);
                     oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
 
-                    last_valid_v = _mm256_blendv_epi8(last_valid_v, val, m_cur);
-                    out_v[t] = _mm256_blendv_epi8(zero_val_v, _mm256_xor_si256(val, sign16), m_cur);
+                    *slot = _mm256_blendv_epi8(zero_val_biased, val, m_cur);
 
                     c = b;
                     a = val;
-                    c_ok_bits = b_ok_bits;
-                    a_ok_bits = cur_ok_bits;
                     m_c = m_b;
                     m_a = m_cur;
                 }
             }
 
-            transpose8x8_i16_avx2(&mut out_v);
-            for (k, &ov) in out_v.iter().enumerate() {
-                _mm_storeu_si128(
-                    f_ptr.add(k * width + (d0 - k)) as *mut __m128i,
-                    _mm256_castsi256_si128(ov),
-                );
-                _mm_storeu_si128(
-                    f_ptr.add((k + 8) * width + (d_b - k)) as *mut __m128i,
-                    _mm256_extracti128_si256(ov, 1),
-                );
+            transpose8x8_i16_avx2(&mut m);
+            let mut fp0 = f_ptr.add(d0);
+            let mut fp1 = f_ptr.add(8 * width + d_b);
+            for &ov in &m {
+                let u = _mm256_xor_si256(ov, sign16);
+                _mm_storeu_si128(fp0 as *mut __m128i, _mm256_castsi256_si128(u));
+                _mm_storeu_si128(fp1 as *mut __m128i, _mm256_extracti128_si256(u, 1));
+                fp0 = fp0.add(diag_stride);
+                fp1 = fp1.add(diag_stride);
             }
             d0 += 8;
         }
@@ -2980,7 +3310,7 @@ mod simd_x86 {
 
         // 3. Staggered triangular epilogue (row r0+7 finishes before r0+8 starts)
         let mut lv_end = [0i16; 16];
-        _mm256_storeu_si256(lv_end.as_mut_ptr() as *mut __m256i, last_valid_v);
+        _mm256_storeu_si256(lv_end.as_mut_ptr() as *mut __m256i, a);
         for k in 0..16usize {
             let r = r0 + k;
             let start_c = if k < 8 { d0 - k } else { d0 - 16 - (k - 8) };
@@ -6835,7 +7165,16 @@ pub(crate) fn reconstruct_intra_stream(
     use_med2d: bool,
 ) -> Result<Vec<u16>, DepthError> {
     let pixel_count = width * height;
-    let mut frame = vec![zero_value; pixel_count];
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let pad_rows = if use_med2d && width >= 32 && height >= 17 {
+        let rem = (height - 1) & 15;
+        if rem >= 5 { 16 - rem } else { 0 }
+    } else {
+        0
+    };
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    let pad_rows = 0usize;
+    let mut frame = vec![zero_value; pixel_count + pad_rows * width];
     let mut prev_row_first = 0i32;
     let mut oor = 0i32;
 
@@ -7058,6 +7397,7 @@ pub(crate) fn reconstruct_intra_stream(
             "reconstructed pixel out of u16 range",
         ));
     }
+    frame.truncate(pixel_count);
     Ok(frame)
 }
 
@@ -7108,10 +7448,14 @@ pub(crate) fn reconstruct_pframe_stream(
         if cur_state == 0 {
             continue;
         }
-        let prev_state = match prev_mask {
-            None => 1u8,
-            Some(pm) if byte_aligned => mask_row_state(&pm[r * row_bytes..(r + 1) * row_bytes]),
-            Some(_) => 2u8,
+        let prev_state = if !is_temporal {
+            0u8
+        } else {
+            match prev_mask {
+                None => 1u8,
+                Some(pm) if byte_aligned => mask_row_state(&pm[r * row_bytes..(r + 1) * row_bytes]),
+                Some(_) => 2u8,
+            }
         };
 
         // 1. Whole-row all-valid temporal row (both current & prev valid)
@@ -7716,5 +8060,96 @@ mod tests {
             unsafe { simd_x86::emit_med2d_unmasked_row_avx2(&cur[w..2 * w], &cur[..w], &mut m2_a2) };
             assert_eq!(m2_a2, ref_m2[w..]);
         }
+    }
+
+    #[test]
+    fn adaptive_prologue_padded_tail_and_wide_sar_exact() {
+        let mut seed = 0x51A7_E026_9988_7766u64;
+        // Left-sloping sky edge (triggers d0_start > 24) + 2% dropouts + heights with 5..=15 tail rows
+        for &(w, h, zero_val) in &[(128usize, 32usize, 0u16), (96, 24, 65535), (64, 32, 0)] {
+            let mut f = vec![zero_val; w * h];
+            for r in 0..h {
+                // First valid col moves left across rows (c0 < prev_fc) to force adaptive prologue
+                let edge = if r < 2 { w } else { (60usize).saturating_sub(r * 2) };
+                for c in edge..w {
+                    #[allow(clippy::manual_is_multiple_of)]
+                    if lcg(&mut seed) % 30 == 0 {
+                        continue;
+                    }
+                    let v = (1000 + r * 37 + c * 5 + (lcg(&mut seed) % 11) as usize) as u16;
+                    f[r * w + c] = if v == zero_val { v.wrapping_add(1) } else { v };
+                }
+            }
+            let (m_vec, vc) = extract_zero_mask(&f, zero_val);
+            let m = if vc as usize == w * h { None } else { Some(m_vec.as_slice()) };
+
+            let ref_zz = ref_intra_encode_scalar(&f, m, w, h, true);
+            let mut got_zz = Vec::new();
+            predict_intra_encode(&f, m, w, h, true, &mut got_zz);
+            assert_eq!(got_zz, ref_zz, "masked encode mismatch {w}x{h} z={zero_val}");
+
+            let mut pfor_bytes = Vec::new();
+            crate::pfor::encode_pfor_residuals(&got_zz, &mut pfor_bytes);
+            let mut lut = [0u32; RANS_LUT_LEN];
+            let mut chunk = [0i32; STREAM_CHUNK];
+            let mut cursor = ResidualCursor::new(&pfor_bytes, got_zz.len(), false, &mut lut, &mut chunk).unwrap();
+            let dec = reconstruct_intra_stream(&mut cursor, m, w, h, zero_val, true).unwrap();
+            cursor.finish().unwrap();
+            assert_eq!(dec, f, "masked decode mismatch {w}x{h} z={zero_val}");
+
+            // Corrupt the very last residual (in the padded tail row) -> must reject OOR
+            if !got_zz.is_empty() {
+                let mut bad_zz = got_zz.clone();
+                let last = bad_zz.len() - 1;
+                bad_zz[last] = zigzag_encode(65500);
+                pfor_bytes.clear();
+                crate::pfor::encode_pfor_residuals(&bad_zz, &mut pfor_bytes);
+                let mut cursor = ResidualCursor::new(&pfor_bytes, bad_zz.len(), false, &mut lut, &mut chunk).unwrap();
+                let res = reconstruct_intra_stream(&mut cursor, m, w, h, zero_val, true);
+                assert!(matches!(res, Err(DepthError::CorruptStream(_))));
+            }
+        }
+
+        // Unmasked padded tail (height=32 -> rem=15, height=22 -> rem=5)
+        for &(w, h) in &[(64usize, 32usize), (48, 22)] {
+            let mut f = vec![0u16; w * h];
+            for (i, slot) in f.iter_mut().enumerate() {
+                *slot = ((i * 29 + 100) % 60000 + 1) as u16;
+            }
+            let mut zz = Vec::new();
+            predict_intra_encode(&f, None, w, h, true, &mut zz);
+            let mut pfor_bytes = Vec::new();
+            crate::pfor::encode_pfor_residuals(&zz, &mut pfor_bytes);
+            let mut lut = [0u32; RANS_LUT_LEN];
+            let mut chunk = [0i32; STREAM_CHUNK];
+            let mut cursor = ResidualCursor::new(&pfor_bytes, zz.len(), false, &mut lut, &mut chunk).unwrap();
+            let dec = reconstruct_intra_stream(&mut cursor, None, w, h, 0, true).unwrap();
+            cursor.finish().unwrap();
+            assert_eq!(dec, f);
+        }
+
+        // mask_row_state boundaries across AVX2 (len >= 32) and unaligned tails
+        for &len in &[1usize, 7, 16, 31, 32, 33, 63, 64, 80, 128] {
+            let mut buf = vec![0u8; len];
+            assert_eq!(mask_row_state(&buf), 0);
+            buf[0] = 1;
+            assert_eq!(mask_row_state(&buf), 2);
+            buf[0] = 0;
+            buf[len - 1] = 0x80;
+            assert_eq!(mask_row_state(&buf), 2);
+            buf.fill(0xFF);
+            assert_eq!(mask_row_state(&buf), 1);
+            buf[len / 2] = 0xFE;
+            assert_eq!(mask_row_state(&buf), 2);
+        }
+
+        // Wide |diff| >= 32768 in pframe_row_sar (exercises unsigned u32 fallback)
+        let cur: Vec<u16> = (0..128).map(|i| if i & 1 == 0 { 65535 } else { 1 }).collect();
+        let prev: Vec<u16> = (0..128).map(|i| if i & 1 == 0 { 1 } else { 65535 }).collect();
+        let mut rm = Vec::new();
+        let mut zz = Vec::new();
+        let (ref_rm, ref_zz) = ref_pframe_encode_scalar(&cur, None, &prev, None, 128, 1, false);
+        predict_pframe_encode(&cur, None, &prev, None, 128, 1, false, &mut rm, &mut zz);
+        assert_eq!((rm, zz), (ref_rm, ref_zz));
     }
 }
