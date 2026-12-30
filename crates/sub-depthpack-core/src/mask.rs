@@ -169,7 +169,8 @@ pub(crate) fn compress_zero_mask(
         let mut rans_buf = Vec::new();
         rans_buf.push(MASK_RANS_BYTES);
         encode_rans_bytes(mask, &mut rans_buf);
-        if rans_buf.len() < best_len {
+        // Only choose byte-rANS over fast RLE when it gives a meaningful size reduction (>= 15%).
+        if rans_buf.len() * 20 < best_len * 17 {
             out.extend_from_slice(&rans_buf);
             return;
         }
@@ -310,7 +311,14 @@ fn verify_mask_tail_and_count(
             ));
         }
     }
-    let valid: u32 = mask.iter().map(|b| b.count_ones()).sum();
+    let mut valid = 0u32;
+    let mut chunks = mask.chunks_exact(8);
+    for c in &mut chunks {
+        valid += u64::from_le_bytes(c.try_into().unwrap()).count_ones();
+    }
+    for &b in chunks.remainder() {
+        valid += b.count_ones();
+    }
     if valid != expected_valid {
         return Err(DepthError::CorruptStream("zero-bitmask valid_count mismatch"));
     }

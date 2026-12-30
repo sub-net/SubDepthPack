@@ -8,8 +8,9 @@ use crate::pfor::encode_pfor_residuals;
 use crate::predict::{
     dequantize_frame_in_place, intra_sar, predict_intra_encode, predict_pframe_encode,
     quantize_frame, reconstruct_intra_stream, reconstruct_pframe_stream, ResidualCursor,
+    STREAM_CHUNK,
 };
-use crate::rans::encode_rans_residuals;
+use crate::rans::{encode_rans_residuals, RANS_LUT_LEN};
 use crate::types::{
     ChannelKind, DecodedFrame, DepthError, DepthSpec, EncodeOptions, EntropyBackend,
     FrameIndexEntry, Predictor, SdpHeader, FLAG_ALL_VALID, FLAG_IS_P_FRAME, FLAG_USES_MED_2D,
@@ -165,13 +166,14 @@ pub fn encode_sequence(
 
     let mut prev_quant: Vec<u16> = Vec::new();
     let mut prev_mask: Option<Vec<u8>> = None;
-    let mut cur_quant: Vec<u16> = Vec::with_capacity(pixel_count);
+    let mut cur_quant: Vec<u16> = Vec::new();
     let mut mask_enc: Vec<u8> = Vec::new();
     let mut row_modes: Vec<u8> = Vec::new();
     let mut zz: Vec<u32> = Vec::with_capacity(pixel_count);
     let mut res_pfor: Vec<u8> = Vec::new();
     let mut res_rans: Vec<u8> = Vec::new();
     let mut active_med2d = matches!(opts.predictor, Predictor::Med2D);
+    let lossless = opts.quant_step <= 1;
 
     for (f_idx, &raw_pixels) in frames.iter().enumerate() {
         #[allow(clippy::manual_is_multiple_of)]
@@ -184,7 +186,12 @@ pub fn encode_sequence(
             Some(mask_raw.as_slice())
         };
 
-        quantize_frame(raw_pixels, spec.zero_value, opts.quant_step, &mut cur_quant);
+        let cur_frame: &[u16] = if lossless {
+            raw_pixels
+        } else {
+            quantize_frame(raw_pixels, spec.zero_value, opts.quant_step, &mut cur_quant);
+            &cur_quant
+        };
 
         // Select spatial predictor on keyframes when Auto is requested.
         if !is_p_frame {
@@ -192,8 +199,8 @@ pub fn encode_sequence(
                 Predictor::HorizDelta => false,
                 Predictor::Med2D => true,
                 Predictor::Auto => {
-                    let sar_h = intra_sar(&cur_quant, cur_mask_opt, width, height, false);
-                    let sar_m = intra_sar(&cur_quant, cur_mask_opt, width, height, true);
+                    let sar_h = intra_sar(cur_frame, cur_mask_opt, width, height, false);
+                    let sar_m = intra_sar(cur_frame, cur_mask_opt, width, height, true);
                     sar_m < sar_h
                 }
             };
@@ -201,10 +208,15 @@ pub fn encode_sequence(
 
         row_modes.clear();
         if is_p_frame {
+            let prev_frame: &[u16] = if lossless {
+                frames[f_idx - 1]
+            } else {
+                &prev_quant
+            };
             predict_pframe_encode(
-                &cur_quant,
+                cur_frame,
                 cur_mask_opt,
-                &prev_quant,
+                prev_frame,
                 prev_mask.as_deref(),
                 width,
                 height,
@@ -214,7 +226,7 @@ pub fn encode_sequence(
             );
         } else {
             predict_intra_encode(
-                &cur_quant,
+                cur_frame,
                 cur_mask_opt,
                 width,
                 height,
@@ -295,7 +307,9 @@ pub fn encode_sequence(
 
         // Keep quantized frame + mask as reference for the next P-frame.
         if f_idx + 1 < frames.len() {
-            core::mem::swap(&mut prev_quant, &mut cur_quant);
+            if !lossless {
+                core::mem::swap(&mut prev_quant, &mut cur_quant);
+            }
             prev_mask = if all_valid { None } else { Some(mask_raw) };
         }
     }
@@ -434,7 +448,15 @@ fn decode_single_raw(
         Some(decompress_zero_mask(mask_slice, pixel_count, valid_count)?)
     };
 
-    let mut cursor = ResidualCursor::new(residual_slice, valid_count as usize, uses_recoil_rans)?;
+    let mut lut_storage = [0u32; RANS_LUT_LEN];
+    let mut chunk_storage = [0u32; STREAM_CHUNK];
+    let mut cursor = ResidualCursor::new(
+        residual_slice,
+        valid_count as usize,
+        uses_recoil_rans,
+        &mut lut_storage,
+        &mut chunk_storage,
+    )?;
 
     let quant_pixels = if is_p_frame {
         let (prev_px, prev_m) = prev.unwrap();

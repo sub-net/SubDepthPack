@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use crate::types::DepthError;
 
 const RANS_L: u32 = 1 << 16;
-const PROB_BITS: u32 = 12;
-const PROB_SCALE: u32 = 1 << PROB_BITS; // 4096
+const PROB_BITS: u32 = 11;
+const PROB_SCALE: u32 = 1 << PROB_BITS; // 2048
 const PROB_MASK: u32 = PROB_SCALE - 1;
 const RESIDUAL_ALPHABET: usize = 80;
 const BYTE_ALPHABET: usize = 256;
@@ -166,7 +166,7 @@ fn read_freq_varint(input: &[u8], pos: &mut usize) -> Result<u16, DepthError> {
 
 #[inline(always)]
 fn rans_encode_step(state: &mut u32, freq: u32, cum: u32, rcp: u64, words_rev: &mut Vec<u16>) {
-    let x_max = freq << 20;
+    let x_max = freq << (32 - PROB_BITS);
     let mut x = *state;
     if x >= x_max {
         words_rev.push((x & 0xFFFF) as u16);
@@ -289,7 +289,7 @@ fn parse_rans4_header<const ALPHA: usize>(
     }
     if sum != PROB_SCALE {
         return Err(DepthError::CorruptStream(
-            "rANS frequency table does not sum to 4096",
+            "rANS frequency table does not sum to PROB_SCALE",
         ));
     }
 
@@ -442,7 +442,7 @@ enum RansDecKind<'a> {
         br: BitReader<'a>,
     },
     Rans4 {
-        lut: alloc::boxed::Box<[u32; PROB_SCALE as usize]>,
+        lut: &'a [u32; PROB_SCALE as usize],
         words: &'a [u8],
         wpos: usize,
         st: [u32; 4],
@@ -450,14 +450,18 @@ enum RansDecKind<'a> {
     },
 }
 
-/// Streaming L1-resident Recoil rANS residual decoder.
+/// Streaming L1-resident Recoil rANS residual decoder (borrows caller's LUT; zero heap alloc).
 pub(crate) struct RansResidualDecoder<'a> {
     kind: RansDecKind<'a>,
     remaining: usize,
 }
 
 impl<'a> RansResidualDecoder<'a> {
-    pub(crate) fn new(input: &'a [u8], count: usize) -> Result<Self, DepthError> {
+    pub(crate) fn new(
+        input: &'a [u8],
+        count: usize,
+        lut_storage: &'a mut [u32; PROB_SCALE as usize],
+    ) -> Result<Self, DepthError> {
         if count == 0 {
             if !input.is_empty() {
                 return Err(DepthError::CorruptStream(
@@ -505,9 +509,8 @@ impl<'a> RansResidualDecoder<'a> {
             return Err(DepthError::CorruptStream("unknown rANS mode byte"));
         }
 
-        let mut lut = alloc::boxed::Box::new([0u32; PROB_SCALE as usize]);
         let (word_count, extra_len, st) =
-            parse_rans4_header::<RESIDUAL_ALPHABET>(input, &mut pos, &mut lut)?;
+            parse_rans4_header::<RESIDUAL_ALPHABET>(input, &mut pos, lut_storage)?;
         let word_bytes = word_count
             .checked_mul(2)
             .ok_or(DepthError::CorruptStream("rANS word count overflow"))?;
@@ -523,7 +526,7 @@ impl<'a> RansResidualDecoder<'a> {
 
         Ok(Self {
             kind: RansDecKind::Rans4 {
-                lut,
+                lut: &*lut_storage,
                 words: &input[pos..words_end],
                 wpos: 0,
                 st,
@@ -711,6 +714,9 @@ impl<'a> RansResidualDecoder<'a> {
     }
 }
 
+/// LUT table length for caller-owned stack storage.
+pub(crate) const RANS_LUT_LEN: usize = PROB_SCALE as usize;
+
 /// Decode `count` ZigZag residuals from a 4-way Recoil rANS stream into `out`.
 #[cfg(test)]
 pub(crate) fn decode_rans_residuals(
@@ -720,7 +726,8 @@ pub(crate) fn decode_rans_residuals(
 ) -> Result<(), DepthError> {
     out.clear();
     out.resize(count, 0);
-    let mut dec = RansResidualDecoder::new(input, count)?;
+    let mut lut = [0u32; RANS_LUT_LEN];
+    let mut dec = RansResidualDecoder::new(input, count, &mut lut)?;
     let n = dec.decode_chunk(out)?;
     debug_assert_eq!(n, count);
     dec.finish()
@@ -911,9 +918,9 @@ mod tests {
 
     #[test]
     fn reciprocal_division_exact_across_boundaries() {
-        for f in 1..=4095u32 {
+        for f in 1..PROB_SCALE {
             let rcp = (1u64 << 44).div_ceil(f as u64);
-            let x_max = f << 20;
+            let x_max = f << (32 - PROB_BITS);
             for &x in &[
                 0u32,
                 1,
@@ -952,7 +959,8 @@ mod tests {
         assert_eq!(dec, data);
 
         // Also test chunked streaming decode in 128-element slices.
-        let mut streamer = RansResidualDecoder::new(&enc, data.len()).unwrap();
+        let mut lut = [0u32; RANS_LUT_LEN];
+        let mut streamer = RansResidualDecoder::new(&enc, data.len(), &mut lut).unwrap();
         let mut streamed = Vec::new();
         let mut buf = [0u32; 128];
         loop {

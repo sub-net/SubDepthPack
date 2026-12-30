@@ -6,16 +6,16 @@ use alloc::vec::Vec;
 
 use crate::mask::mask_is_valid;
 use crate::pfor::PforResidualDecoder;
-use crate::rans::RansResidualDecoder;
+use crate::rans::{RansResidualDecoder, RANS_LUT_LEN};
 use crate::types::DepthError;
 
 /// Stack chunk size for streaming residual decoding (multiple of both 128 and 4; 4 KiB L1-resident).
-const STREAM_CHUNK: usize = 1024;
+pub(crate) const STREAM_CHUNK: usize = 1024;
 
-/// Unified streaming ZigZag residual cursor (zero large heap allocations).
+/// Unified streaming signed-residual cursor (borrows caller stack storage; zero heap allocs).
 pub(crate) struct ResidualCursor<'a> {
     inner: ResidualInner<'a>,
-    buf: [u32; STREAM_CHUNK],
+    buf: &'a mut [u32; STREAM_CHUNK],
     pos: usize,
     len: usize,
 }
@@ -30,15 +30,17 @@ impl<'a> ResidualCursor<'a> {
         bytes: &'a [u8],
         valid_count: usize,
         uses_recoil_rans: bool,
+        lut_storage: &'a mut [u32; RANS_LUT_LEN],
+        chunk_storage: &'a mut [u32; STREAM_CHUNK],
     ) -> Result<Self, DepthError> {
         let inner = if uses_recoil_rans {
-            ResidualInner::Rans(RansResidualDecoder::new(bytes, valid_count)?)
+            ResidualInner::Rans(RansResidualDecoder::new(bytes, valid_count, lut_storage)?)
         } else {
             ResidualInner::Pfor(PforResidualDecoder::new(bytes, valid_count)?)
         };
         Ok(Self {
             inner,
-            buf: [0u32; STREAM_CHUNK],
+            buf: chunk_storage,
             pos: 0,
             len: 0,
         })
@@ -48,8 +50,8 @@ impl<'a> ResidualCursor<'a> {
     fn refill(&mut self) -> Result<usize, DepthError> {
         self.pos = 0;
         let n = match &mut self.inner {
-            ResidualInner::Pfor(d) => d.decode_chunk(&mut self.buf)?,
-            ResidualInner::Rans(d) => d.decode_chunk(&mut self.buf)?,
+            ResidualInner::Pfor(d) => d.decode_chunk(self.buf)?,
+            ResidualInner::Rans(d) => d.decode_chunk(self.buf)?,
         };
         self.len = n;
         Ok(n)
@@ -500,6 +502,80 @@ pub(crate) fn predict_pframe_encode(
     let mut intra_row = Vec::with_capacity(width);
     let mut temp_row = Vec::with_capacity(width);
     let mut prev_row_first = 0i32;
+    let byte_aligned = (width & 7) == 0;
+
+    // Fast path for byte-aligned horizontal-delta masked LiDAR/depth P-frames.
+    if !use_med2d && byte_aligned {
+        if let (Some(m), Some(pm)) = (mask, prev_mask) {
+            for r in 0..height {
+                let row_off = r * width;
+                let row_byte_off = row_off >> 3;
+                intra_row.clear();
+                temp_row.clear();
+                let mut sar_intra = 0u64;
+                let mut sar_temp = 0u64;
+                let mut left = prev_row_first;
+                let mut saw_first = false;
+
+                for cb in 0..(width >> 3) {
+                    let mb = m[row_byte_off + cb];
+                    if mb == 0 {
+                        continue;
+                    }
+                    let pmb = pm[row_byte_off + cb];
+                    let c_base = cb * 8;
+                    if mb == 0xFF && pmb == 0xFF {
+                        let cur_s = &frame[row_off + c_base..row_off + c_base + 8];
+                        let prev_s = &prev_frame[row_off + c_base..row_off + c_base + 8];
+                        if !saw_first {
+                            prev_row_first = cur_s[0] as i32;
+                            saw_first = true;
+                        }
+                        for k in 0..8 {
+                            let x = cur_s[k] as i32;
+                            let d_i = x - left;
+                            let d_t = x - prev_s[k] as i32;
+                            sar_intra += d_i.unsigned_abs() as u64;
+                            sar_temp += d_t.unsigned_abs() as u64;
+                            intra_row.push(zigzag_encode(d_i));
+                            temp_row.push(zigzag_encode(d_t));
+                            left = x;
+                        }
+                    } else {
+                        for bit in 0..8 {
+                            if ((mb >> bit) & 1) != 0 {
+                                let idx = row_off + c_base + bit;
+                                let x = frame[idx] as i32;
+                                let d_i = x - left;
+                                sar_intra += d_i.unsigned_abs() as u64;
+                                intra_row.push(zigzag_encode(d_i));
+                                let d_t = if ((pmb >> bit) & 1) != 0 {
+                                    x - prev_frame[idx] as i32
+                                } else {
+                                    d_i
+                                };
+                                sar_temp += d_t.unsigned_abs() as u64;
+                                temp_row.push(zigzag_encode(d_t));
+                                if !saw_first {
+                                    prev_row_first = x;
+                                    saw_first = true;
+                                }
+                                left = x;
+                            }
+                        }
+                    }
+                }
+
+                if sar_temp < sar_intra {
+                    row_modes_out[r >> 3] |= 1u8 << (r & 7);
+                    zz_out.extend_from_slice(&temp_row);
+                } else {
+                    zz_out.extend_from_slice(&intra_row);
+                }
+            }
+            return;
+        }
+    }
 
     for r in 0..height {
         let row_off = r * width;
@@ -790,6 +866,52 @@ pub(crate) fn reconstruct_intra_stream(
                             }
                             last_valid = left;
                             saw_first = true;
+                        } else if r > 0 {
+                            let pmb = m[prev_byte_off + cb];
+                            let mut a_ok = cb > 0 && (m[row_byte_off + cb - 1] & 0x80) != 0;
+                            let mut c_ok = cb > 0 && (m[prev_byte_off + cb - 1] & 0x80) != 0;
+                            let mut left = if a_ok {
+                                frame[row_off + c_base - 1] as i32
+                            } else {
+                                0
+                            };
+                            let mut up_left = if c_ok {
+                                frame[row_off - width + c_base - 1] as i32
+                            } else {
+                                0
+                            };
+                            for bit in 0..8 {
+                                let cur_valid = ((mb >> bit) & 1) != 0;
+                                let b_ok = ((pmb >> bit) & 1) != 0;
+                                let up = frame[row_off - width + c_base + bit] as i32;
+                                if cur_valid {
+                                    let pred = if a_ok && b_ok && c_ok {
+                                        med2d(left, up, up_left)
+                                    } else if a_ok && b_ok {
+                                        (left + up) >> 1
+                                    } else if a_ok {
+                                        left
+                                    } else if b_ok {
+                                        up
+                                    } else if c_ok {
+                                        up_left
+                                    } else {
+                                        last_valid
+                                    };
+                                    let val = pred + zigzag_decode(cursor.next_zz()?);
+                                    oor |= val;
+                                    frame[row_off + c_base + bit] = val as u16;
+                                    if !saw_first {
+                                        prev_row_first = val;
+                                        saw_first = true;
+                                    }
+                                    last_valid = val;
+                                    left = val;
+                                }
+                                a_ok = cur_valid;
+                                c_ok = b_ok;
+                                up_left = up;
+                            }
                         } else {
                             for bit in 0..8 {
                                 if ((mb >> bit) & 1) != 0 {
