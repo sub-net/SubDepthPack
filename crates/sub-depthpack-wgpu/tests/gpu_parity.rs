@@ -1286,3 +1286,171 @@ fn gpu_warmed_30_frame_128x1024_lidar_throughput_and_parity() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::manual_is_multiple_of)]
+fn gpu_wave_batch_subwave_chunking_masked_subset_and_pframe_oor() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = shared_headless_gpu() else {
+        eprintln!("No headless GPU adapter available; skipping wave-batch edge-case test.");
+        return;
+    };
+    let (device, queue, pipeline) = (&gpu.device, &gpu.queue, &gpu.pipeline);
+
+    // 1. >32 I-frames in wave 0 (35 frames, keyframe_interval=1) exercising sub-wave chunking
+    //    across MAX_WAVE_FRAMES=32 on even-width `reconstruct_intra_even` + batched `bp128_unpack`.
+    let spec_35 = DepthSpec::new(34, 12); // even width NOT divisible by 4 (34 % 4 == 2)
+    let n_35 = (spec_35.width * spec_35.height) as usize;
+    let frames_35: Vec<Vec<u16>> = (0..35u32)
+        .map(|t| {
+            (0..n_35)
+                .map(|i| {
+                    let r = i as u32 / spec_35.width;
+                    let c = i as u32 % spec_35.width;
+                    if (r + c + t) % 11 == 0 {
+                        0
+                    } else {
+                        (1000 + t * 50 + r * 17 + c * 3) as u16
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let refs_35: Vec<&[u16]> = frames_35.iter().map(|v| v.as_slice()).collect();
+    let sdp_35 = encode_sequence(
+        &spec_35,
+        &refs_35,
+        &EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        },
+    )
+    .unwrap();
+    let cpu_35 = decode_all(&sdp_35).unwrap();
+    let prep_35 = prepare_pfor_sequence(&sdp_35).unwrap();
+    let gpu_35 = pipeline
+        .decode_sequence_to_u16_checked(device, queue, &prep_35)
+        .unwrap();
+    for i in 0..35 {
+        assert_eq!(gpu_35[i], cpu_35[i].pixels, "35-I-frame sub-wave mismatch on frame {i}");
+    }
+
+    // 2. Masked static-hole P-frame sequence (`cur_mask` subset of `prev_mask`, exercising
+    //    masked `all_temporal` zero-scan + skipped `compute_row_seeds`) and quant_step=3.
+    let spec_sub = DepthSpec::new(40, 16);
+    let n_sub = (spec_sub.width * spec_sub.height) as usize;
+    let mut sub_frames = Vec::with_capacity(5);
+    for t in 0..5u32 {
+        let mut f = vec![0u16; n_sub];
+        for r in 0..spec_sub.height {
+            for c in 0..spec_sub.width {
+                // Static sky + monotonically shrinking valid mask (`cur` is always subset of `prev`).
+                if r < 2 + t || (c % 9 == 0) {
+                    continue;
+                }
+                f[(r * spec_sub.width + c) as usize] = (3000 + r * 40 + c * 5 + t * 2) as u16;
+            }
+        }
+        sub_frames.push(f);
+    }
+    let refs_sub: Vec<&[u16]> = sub_frames.iter().map(|v| v.as_slice()).collect();
+    for &qs in &[1u16, 3u16] {
+        let sdp_sub = encode_sequence(
+            &spec_sub,
+            &refs_sub,
+            &EncodeOptions {
+                predictor: Predictor::HorizDelta,
+                backend: EntropyBackend::SimdPfor,
+                quant_step: qs,
+                keyframe_interval: 10,
+            },
+        )
+        .unwrap();
+        let cpu_sub = decode_all(&sdp_sub).unwrap();
+        let prep_sub = prepare_pfor_sequence(&sdp_sub).unwrap();
+        let got_u16 = pipeline
+            .decode_sequence_to_u16_checked(device, queue, &prep_sub)
+            .unwrap();
+        let got_f32_bufs = pipeline
+            .decode_sequence_to_buffers(device, queue, &prep_sub, GpuOutputFormat::MetricF32)
+            .unwrap();
+        for i in 0..5 {
+            assert_eq!(
+                got_u16[i], cpu_sub[i].pixels,
+                "masked subset q={qs} u16 mismatch frame {i}"
+            );
+            let got_f32 = readback_f32_buffer(device, queue, &got_f32_bufs[i], n_sub).unwrap();
+            assert_metric_f32_matches(
+                &got_f32,
+                &cpu_sub[i].pixels,
+                &spec_sub,
+                &format!("masked subset q={qs} frame {i}"),
+            );
+        }
+    }
+
+    // 3. OOR detection inside `reconstruct_all_temporal_even`: 2x2 all-valid I-frame `[65535; 4]`
+    //    followed by an all-temporal P-frame with residual `+1` -> `65536 > 65535`.
+    let mut f0 = Vec::new();
+    // I-frame: ALL_VALID, valid=4, b=17, pixels=[65535, 65535, 65535, 65535] -> residuals=[65535, 0, 0, 0]
+    // ZigZag(65535) = 131070 (17 bits), remaining 3 = 0 -> 4*17 = 68 bits = 9 bytes LSB-first.
+    let mut res0 = vec![17u8];
+    res0.extend_from_slice(&131_070u64.to_le_bytes());
+    res0.push(0u8);
+    f0.push(FLAG_ALL_VALID);
+    f0.extend_from_slice(&4u32.to_le_bytes());
+    f0.extend_from_slice(&0u32.to_le_bytes());
+    f0.extend_from_slice(&0u32.to_le_bytes());
+    f0.extend_from_slice(&(res0.len() as u32).to_le_bytes());
+    f0.extend_from_slice(&res0);
+
+    // P-frame: FLAG_IS_P_FRAME | FLAG_ALL_VALID, row_modes=[0b11] (both rows temporal),
+    // residuals=[+1, 0, 0, 0] -> ZigZag(+1)=2, b=2, 4*2=8 bits -> 1 byte = 0x02.
+    let mut f1 = Vec::new();
+    let res1 = [2u8, 0x02u8];
+    f1.push(sub_depthpack_core::FLAG_IS_P_FRAME | FLAG_ALL_VALID);
+    f1.extend_from_slice(&4u32.to_le_bytes());
+    f1.extend_from_slice(&0u32.to_le_bytes());
+    f1.extend_from_slice(&1u32.to_le_bytes()); // row_mode_len = ceil(2/8) = 1
+    f1.extend_from_slice(&(res1.len() as u32).to_le_bytes());
+    f1.push(0b11u8); // both rows temporal -> triggers `reconstruct_all_temporal_even`
+    f1.extend_from_slice(&res1);
+
+    let mut sdp_p_oor = Vec::new();
+    sdp_p_oor.extend_from_slice(MAGIC);
+    sdp_p_oor.push(VERSION);
+    sdp_p_oor.push(ChannelKind::DepthMm as u8);
+    sdp_p_oor.push(Predictor::HorizDelta as u8);
+    sdp_p_oor.push(EntropyBackend::SimdPfor as u8);
+    sdp_p_oor.extend_from_slice(&2u32.to_le_bytes()); // width = 2 (even!)
+    sdp_p_oor.extend_from_slice(&2u32.to_le_bytes()); // height = 2
+    sdp_p_oor.extend_from_slice(&2u32.to_le_bytes()); // frame_count = 2
+    sdp_p_oor.extend_from_slice(&1u16.to_le_bytes()); // quant_step = 1
+    sdp_p_oor.extend_from_slice(&0u16.to_le_bytes()); // zero_value = 0
+    sdp_p_oor.extend_from_slice(&1u32.to_le_bytes());
+    sdp_p_oor.extend_from_slice(&1000u32.to_le_bytes());
+    sdp_p_oor.extend_from_slice(&0i32.to_le_bytes());
+    sdp_p_oor.extend_from_slice(&((f0.len() + f1.len()) as u64).to_le_bytes());
+    let crc = crc32c(&sdp_p_oor[0..44]);
+    sdp_p_oor.extend_from_slice(&crc.to_le_bytes());
+    sdp_p_oor.extend_from_slice(&0u64.to_le_bytes());
+    sdp_p_oor.extend_from_slice(&(f0.len() as u32).to_le_bytes());
+    sdp_p_oor.extend_from_slice(&(f0.len() as u64).to_le_bytes());
+    sdp_p_oor.extend_from_slice(&(f1.len() as u32).to_le_bytes());
+    sdp_p_oor.extend_from_slice(&f0);
+    sdp_p_oor.extend_from_slice(&f1);
+
+    assert!(matches!(
+        decode_all(&sdp_p_oor),
+        Err(DepthError::CorruptStream(_))
+    ));
+    let prep_p_oor = prepare_pfor_sequence(&sdp_p_oor).unwrap();
+    assert_eq!(
+        pipeline.decode_sequence_to_u16_checked(device, queue, &prep_p_oor),
+        Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+            "reconstructed sample out of u16 range"
+        )))
+    );
+}

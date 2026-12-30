@@ -26,6 +26,7 @@ struct DepthToPointsParams {
     zero_value: u32,
     // Bitfields:
     //   bit 0 (1u): input_is_f32 (0 = packed u16 in `in_u16_packed`, 1 = metric f32 bits in `in_f32_bits`)
+    //   bit 1 (2u): dispatch_2d_rows (1 = `gid.x = col`, `gid.y = row`, avoiding integer division)
     flags: u32,
     fx: f32,
     fy: f32,
@@ -57,14 +58,27 @@ fn depth_to_points(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let pixel_count = params.width * params.height;
-    let idx = gid.y * (num_wg.x * 256u) + gid.x;
-    if (idx >= pixel_count) {
-        return;
+    let dispatch_2d_rows = (params.flags & 2u) != 0u;
+    var row: u32 = 0u;
+    var col: u32 = 0u;
+    var idx: u32 = 0u;
+    if (dispatch_2d_rows) {
+        col = gid.x;
+        row = gid.y;
+        if (col >= params.width || row >= params.height) {
+            return;
+        }
+        idx = row * params.width + col;
+    } else {
+        let pixel_count = params.width * params.height;
+        idx = gid.y * (num_wg.x * 256u) + gid.x;
+        if (idx >= pixel_count) {
+            return;
+        }
+        row = idx / params.width;
+        col = idx - row * params.width;
     }
 
-    let row = idx / params.width;
-    let col = idx - row * params.width;
     let input_is_f32 = (params.flags & 1u) != 0u;
 
     var z: f32 = 0.0;

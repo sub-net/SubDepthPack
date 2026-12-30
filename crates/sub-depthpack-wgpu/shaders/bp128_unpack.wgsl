@@ -3,7 +3,8 @@
 // Each workgroup of 128 threads decodes one 128-element 4-lane vertical BP128 block
 // (or a trailing partial LSB-first bit-packed block of 1..=127 elements), applies
 // patched high-bit exceptions (1-, 2-, or 3-byte formats), and ZigZag-decodes into
-// signed `i32` residuals directly in GPU storage memory.
+// signed `i32` residuals directly in GPU storage memory. Supports single-frame and
+// multi-frame batched block descriptor tables in one dispatch.
 //
 // Uses 100% baseline WebGPU 1.0 integer arithmetic (`naga::Capabilities::empty()`).
 
@@ -26,7 +27,7 @@ struct PforBlockDesc {
     //   bits 24..26: `exc_fmt` (0 = 1B, 1 = 2B, 2 = 3B)
     //   bit  26    : `is_tail` (0 = full 4-lane BP128, 1 = trailing LSB-first partial block)
     flags_and_counts: u32,
-    // Starting output element index in `residuals` (`block_idx * 128`).
+    // Starting output element index in `residuals`.
     out_offset: u32,
 };
 
@@ -85,11 +86,21 @@ fn bp128_unpack(
             let bit_total = group * b;
             let word_idx = bit_total >> 5u;
             let bit_pos = bit_total & 31u;
-            let off0 = desc.packed_byte_off + word_idx * 16u + lane * 4u;
-            v = read_u32_unaligned(off0) >> bit_pos;
+            let base_w = (desc.packed_byte_off >> 2u) + (word_idx << 2u) + lane;
+            let rem = desc.packed_byte_off & 3u;
+            var w0 = payload[base_w];
+            if (rem != 0u) {
+                let sh = rem * 8u;
+                w0 = (w0 >> sh) | (payload[base_w + 1u] << (32u - sh));
+            }
+            v = w0 >> bit_pos;
             if (bit_pos + b > 32u) {
-                let off1 = off0 + 16u;
-                v = v | (read_u32_unaligned(off1) << (32u - bit_pos));
+                var w1 = payload[base_w + 4u];
+                if (rem != 0u) {
+                    let sh = rem * 8u;
+                    w1 = (w1 >> sh) | (payload[base_w + 5u] << (32u - sh));
+                }
+                v = v | (w1 << (32u - bit_pos));
             }
             v = v & mask;
         } else {
