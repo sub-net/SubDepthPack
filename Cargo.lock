@@ -719,25 +719,25 @@ dependencies = [
 
 [[package]]
 name = "sub-depthpack-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-depthpack-core",
 ]
 
 [[package]]
 name = "sub-depthpack-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "sub-depthpack-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-depthpack-core",
 ]
 
 [[package]]
 name = "sub-depthpack-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-depthpack-core",
  "wasm-bindgen",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "sub-depthpack-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "naga",
