@@ -14,42 +14,296 @@ const MASK_RAW: u8 = 1;
 const MASK_BIT_RLE: u8 = 2;
 const MASK_RANS_BYTES: u8 = 3;
 
-/// Extract the LSB-first validity bitmask from `pixels`, returning `(mask_bytes, valid_count)`.
-pub(crate) fn extract_zero_mask(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
-    let n = pixels.len();
-    let byte_len = n.div_ceil(8);
-    let mut mask = vec![0u8; byte_len];
-    let mut valid_count = 0u32;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_caps {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    use core::sync::atomic::{AtomicU8, Ordering};
 
-    let full_bytes = n / 8;
-    for (byte_idx, slot) in mask.iter_mut().enumerate().take(full_bytes) {
-        let base = byte_idx * 8;
-        let b = (u8::from(pixels[base] != zero_value))
-            | (u8::from(pixels[base + 1] != zero_value) << 1)
-            | (u8::from(pixels[base + 2] != zero_value) << 2)
-            | (u8::from(pixels[base + 3] != zero_value) << 3)
-            | (u8::from(pixels[base + 4] != zero_value) << 4)
-            | (u8::from(pixels[base + 5] != zero_value) << 5)
-            | (u8::from(pixels[base + 6] != zero_value) << 6)
-            | (u8::from(pixels[base + 7] != zero_value) << 7);
-        *slot = b;
-        valid_count += b.count_ones();
+    const INIT_BIT: u8 = 1 << 0;
+    const POPCNT_BIT: u8 = 1 << 1;
+    const AVX2_BIT: u8 = 1 << 2;
+
+    static CAPS: AtomicU8 = AtomicU8::new(0);
+
+    #[target_feature(enable = "xsave")]
+    unsafe fn read_xcr0() -> u64 {
+        _xgetbv(0)
     }
 
-    let rem = n & 7;
+    #[cold]
+    fn detect() -> u8 {
+        let mut caps = INIT_BIT;
+        let max_leaf = __cpuid(0).eax;
+        if max_leaf >= 1 {
+            let leaf1 = __cpuid(1);
+            // ECX bit 23 = POPCNT
+            if (leaf1.ecx & (1 << 23)) != 0 {
+                caps |= POPCNT_BIT;
+            }
+            // OSXSAVE (ECX bit 27) + AVX (ECX bit 28) required before XGETBV & AVX2.
+            let has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
+            let has_avx = (leaf1.ecx & (1 << 28)) != 0;
+            if has_osxsave && has_avx && max_leaf >= 7 {
+                // SAFETY: OSXSAVE is set, so XGETBV is valid and will not #UD.
+                let xcr0 = unsafe { read_xcr0() };
+                // XCR0[2:1] == 0b11 verifies OS saves both XMM and YMM state.
+                if (xcr0 & 0x6) == 0x6 {
+                    let leaf7 = __cpuid_count(7, 0);
+                    // EBX bit 5 = AVX2
+                    if (leaf7.ebx & (1 << 5)) != 0 {
+                        caps |= AVX2_BIT;
+                    }
+                }
+            }
+        }
+        CAPS.store(caps, Ordering::Relaxed);
+        caps
+    }
+
+    #[inline(always)]
+    fn get() -> u8 {
+        let c = CAPS.load(Ordering::Relaxed);
+        if c != 0 {
+            c
+        } else {
+            detect()
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_popcnt() -> bool {
+        (get() & POPCNT_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn has_avx2() -> bool {
+        (get() & AVX2_BIT) != 0
+    }
+}
+
+/// Raw-pointer scalar tail helper for SIMD paths writing directly into uninitialized `Vec` capacity.
+///
+/// # Safety
+/// - `start_px` must be a multiple of 8 with `start_px <= pixels.len()`.
+/// - `out_ptr` must be valid for writes of `pixels.len().div_ceil(8)` bytes.
+///
+/// On return, every byte in `(start_px >> 3)..pixels.len().div_ceil(8)` has been initialized.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[inline]
+unsafe fn extract_zero_mask_tail_ptr(
+    pixels: &[u16],
+    zero_value: u16,
+    out_ptr: *mut u8,
+    start_px: usize,
+) -> u32 {
+    let n = pixels.len();
+    let mut valid_count = 0u32;
+    let mut i = start_px;
+    let mut out_i = start_px >> 3;
+
+    while i + 8 <= n {
+        let b = u8::from(pixels[i] != zero_value)
+            | (u8::from(pixels[i + 1] != zero_value) << 1)
+            | (u8::from(pixels[i + 2] != zero_value) << 2)
+            | (u8::from(pixels[i + 3] != zero_value) << 3)
+            | (u8::from(pixels[i + 4] != zero_value) << 4)
+            | (u8::from(pixels[i + 5] != zero_value) << 5)
+            | (u8::from(pixels[i + 6] != zero_value) << 6)
+            | (u8::from(pixels[i + 7] != zero_value) << 7);
+        out_ptr.add(out_i).write(b);
+        valid_count += b.count_ones();
+        i += 8;
+        out_i += 1;
+    }
+
+    let rem = n - i;
     if rem > 0 {
-        let base = full_bytes * 8;
         let mut b = 0u8;
         for bit in 0..rem {
-            if pixels[base + bit] != zero_value {
+            if pixels[i + bit] != zero_value {
                 b |= 1u8 << bit;
                 valid_count += 1;
             }
         }
-        mask[full_bytes] = b;
+        out_ptr.add(out_i).write(b);
+    }
+
+    valid_count
+}
+
+#[cfg(any(test, not(all(feature = "simd", target_arch = "x86_64"))))]
+fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+    let n = pixels.len();
+    let byte_len = n.div_ceil(8);
+    let mut mask = vec![0u8; byte_len];
+    let mut valid_count = 0u32;
+    let mut i = 0usize;
+    let mut out_i = 0usize;
+
+    while i + 8 <= n {
+        let b = u8::from(pixels[i] != zero_value)
+            | (u8::from(pixels[i + 1] != zero_value) << 1)
+            | (u8::from(pixels[i + 2] != zero_value) << 2)
+            | (u8::from(pixels[i + 3] != zero_value) << 3)
+            | (u8::from(pixels[i + 4] != zero_value) << 4)
+            | (u8::from(pixels[i + 5] != zero_value) << 5)
+            | (u8::from(pixels[i + 6] != zero_value) << 6)
+            | (u8::from(pixels[i + 7] != zero_value) << 7);
+        mask[out_i] = b;
+        valid_count += b.count_ones();
+        i += 8;
+        out_i += 1;
+    }
+
+    let rem = n - i;
+    if rem > 0 {
+        let mut b = 0u8;
+        for bit in 0..rem {
+            if pixels[i + bit] != zero_value {
+                b |= 1u8 << bit;
+                valid_count += 1;
+            }
+        }
+        mask[out_i] = b;
     }
 
     (mask, valid_count)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn extract_zero_mask_sse2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_packs_epi16,
+        _mm_set1_epi16,
+    };
+
+    let n = pixels.len();
+    let zv = _mm_set1_epi16(zero_value as i16);
+    let px_ptr = pixels.as_ptr();
+    let mut i = 0usize;
+    let mut out_i = 0usize;
+    let mut valid_count = 0u32;
+
+    while i + 64 <= n {
+        let p0 = _mm_packs_epi16(
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv),
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv),
+        );
+        let p1 = _mm_packs_epi16(
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 16) as *const __m128i), zv),
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 24) as *const __m128i), zv),
+        );
+        let p2 = _mm_packs_epi16(
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 32) as *const __m128i), zv),
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 40) as *const __m128i), zv),
+        );
+        let p3 = _mm_packs_epi16(
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 48) as *const __m128i), zv),
+            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 56) as *const __m128i), zv),
+        );
+
+        let m0 = _mm_movemask_epi8(p0) as u32 as u64;
+        let m1 = _mm_movemask_epi8(p1) as u32 as u64;
+        let m2 = _mm_movemask_epi8(p2) as u32 as u64;
+        let m3 = _mm_movemask_epi8(p3) as u32 as u64;
+        let valid_word = !(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
+        valid_count += valid_word.count_ones();
+
+        i += 64;
+        out_i += 8;
+    }
+
+    while i + 16 <= n {
+        let eq0 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv);
+        let eq1 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv);
+        let packed = _mm_packs_epi16(eq0, eq1);
+        let valid_u16 = !(_mm_movemask_epi8(packed) as u16);
+        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u16, valid_u16.to_le());
+        valid_count += valid_u16.count_ones();
+
+        i += 16;
+        out_i += 2;
+    }
+
+    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn extract_zero_mask_avx2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_packs_epi16,
+        _mm256_permute4x64_epi64, _mm256_set1_epi16,
+    };
+
+    let n = pixels.len();
+    let zv = _mm256_set1_epi16(zero_value as i16);
+    let px_ptr = pixels.as_ptr();
+    let mut i = 0usize;
+    let mut out_i = 0usize;
+    let mut valid_count = 0u32;
+
+    while i + 64 <= n {
+        let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
+        let eq1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
+        let eq2 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 32) as *const __m256i), zv);
+        let eq3 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 48) as *const __m256i), zv);
+
+        // `_mm256_packs_epi16` packs in-lane ([p0..7, p16..23 | p8..15, p24..31]);
+        // `0xD8` restores linear [p0..7, p8..15, p16..23, p24..31] order.
+        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq2, eq3));
+
+        let m0 = _mm256_movemask_epi8(p01) as u32 as u64;
+        let m1 = _mm256_movemask_epi8(p23) as u32 as u64;
+        let valid_word = !(m0 | (m1 << 32));
+        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
+        valid_count += valid_word.count_ones();
+
+        i += 64;
+        out_i += 8;
+    }
+
+    if i + 32 <= n {
+        let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
+        let eq1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
+        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+        let valid_u32 = !(_mm256_movemask_epi8(p01) as u32);
+        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u32, valid_u32.to_le());
+        valid_count += valid_u32.count_ones();
+
+        i += 32;
+    }
+
+    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
+}
+
+/// Extract the LSB-first validity bitmask from `pixels`, returning `(mask_bytes, valid_count)`.
+pub(crate) fn extract_zero_mask(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let byte_len = pixels.len().div_ceil(8);
+        let mut mask = Vec::with_capacity(byte_len);
+        let out_ptr = mask.as_mut_ptr();
+        let valid_count = if x86_caps::has_avx2() && x86_caps::has_popcnt() {
+            // SAFETY: AVX2 + OSXSAVE(XMM+YMM) + POPCNT verified via CPUID/XGETBV;
+            // `out_ptr` has capacity `byte_len` and every byte `0..byte_len` is initialized.
+            unsafe { extract_zero_mask_avx2(pixels, zero_value, out_ptr) }
+        } else {
+            // SAFETY: SSE2 is guaranteed on all x86_64 targets;
+            // `out_ptr` has capacity `byte_len` and every byte `0..byte_len` is initialized.
+            unsafe { extract_zero_mask_sse2(pixels, zero_value, out_ptr) }
+        };
+        // SAFETY: Every byte in `0..byte_len` was written by the SIMD loop + tail helper.
+        unsafe { mask.set_len(byte_len) };
+        (mask, valid_count)
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        extract_zero_mask_scalar(pixels, zero_value)
+    }
 }
 
 #[inline]
@@ -202,7 +456,30 @@ fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
     let full_bytes = run >> 3;
     if full_bytes > 0 {
         let byte_start = bit_pos >> 3;
-        mask[byte_start..byte_start + full_bytes].fill(0xFF);
+        let dst = &mut mask[byte_start..byte_start + full_bytes];
+        if full_bytes < 64 {
+            // Overlapping power-of-two endpoint stores avoid `memset@plt` overhead on short runs.
+            if full_bytes >= 32 {
+                dst[..32].copy_from_slice(&[0xFF; 32]);
+                dst[full_bytes - 32..].copy_from_slice(&[0xFF; 32]);
+            } else if full_bytes >= 16 {
+                dst[..16].copy_from_slice(&[0xFF; 16]);
+                dst[full_bytes - 16..].copy_from_slice(&[0xFF; 16]);
+            } else if full_bytes >= 8 {
+                dst[..8].copy_from_slice(&[0xFF; 8]);
+                dst[full_bytes - 8..].copy_from_slice(&[0xFF; 8]);
+            } else if full_bytes >= 4 {
+                dst[..4].copy_from_slice(&[0xFF; 4]);
+                dst[full_bytes - 4..].copy_from_slice(&[0xFF; 4]);
+            } else if full_bytes >= 2 {
+                dst[..2].copy_from_slice(&[0xFF; 2]);
+                dst[full_bytes - 2..].copy_from_slice(&[0xFF; 2]);
+            } else {
+                dst[0] = 0xFF;
+            }
+        } else {
+            dst.fill(0xFF);
+        }
         bit_pos += full_bytes * 8;
         run &= 7;
     }
@@ -210,6 +487,15 @@ fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
         let bits = ((1u16 << run) - 1) as u8;
         mask[bit_pos >> 3] |= bits;
     }
+}
+
+/// Out-of-line wrapper so `MASK_BIT_RLE`/`MASK_RAW`/`MASK_ALL_ZERO` frames never incur
+/// `decode_rans_bytes`'s ~9 KiB stack frame and stack probe.
+#[inline(never)]
+fn decode_rans_mask_bytes(src: &[u8], byte_len: usize) -> Result<Vec<u8>, DepthError> {
+    let mut mask = Vec::with_capacity(byte_len);
+    decode_rans_bytes(src, byte_len, &mut mask)?;
+    Ok(mask)
 }
 
 /// Decompress a zero-bitmask and verify its `valid_count` matches the frame header.
@@ -288,13 +574,58 @@ pub(crate) fn decompress_zero_mask(
             Ok(mask)
         }
         MASK_RANS_BYTES => {
-            let mut mask = Vec::with_capacity(byte_len);
-            decode_rans_bytes(&encoded[1..], byte_len, &mut mask)?;
+            let mask = decode_rans_mask_bytes(&encoded[1..], byte_len)?;
             verify_mask_tail_and_count(&mask, pixel_count, expected_valid)?;
             Ok(mask)
         }
         _ => Err(DepthError::CorruptStream("unknown zero-bitmask mode")),
     }
+}
+
+fn count_mask_ones_scalar(mask: &[u8]) -> u32 {
+    let mut valid = 0u32;
+    let mut chunks = mask.chunks_exact(8);
+    for c in &mut chunks {
+        valid += u64::from_le_bytes(c.try_into().unwrap()).count_ones();
+    }
+    for &b in chunks.remainder() {
+        valid += b.count_ones();
+    }
+    valid
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn count_mask_ones_popcnt(mask: &[u8]) -> u32 {
+    let mut chunks32 = mask.chunks_exact(32);
+    let (mut a0, mut a1, mut a2, mut a3) = (0u64, 0u64, 0u64, 0u64);
+    for c in &mut chunks32 {
+        a0 += u64::from_le_bytes(c[0..8].try_into().unwrap()).count_ones() as u64;
+        a1 += u64::from_le_bytes(c[8..16].try_into().unwrap()).count_ones() as u64;
+        a2 += u64::from_le_bytes(c[16..24].try_into().unwrap()).count_ones() as u64;
+        a3 += u64::from_le_bytes(c[24..32].try_into().unwrap()).count_ones() as u64;
+    }
+    let mut total = (a0 + a1 + a2 + a3) as u32;
+    let mut chunks8 = chunks32.remainder().chunks_exact(8);
+    for c in &mut chunks8 {
+        total += u64::from_le_bytes(c.try_into().unwrap()).count_ones();
+    }
+    for &b in chunks8.remainder() {
+        total += b.count_ones();
+    }
+    total
+}
+
+#[inline]
+fn count_mask_ones(mask: &[u8]) -> u32 {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_caps::has_popcnt() {
+            // SAFETY: POPCNT verified via CPUID.1:ECX[23].
+            return unsafe { count_mask_ones_popcnt(mask) };
+        }
+    }
+    count_mask_ones_scalar(mask)
 }
 
 fn verify_mask_tail_and_count(
@@ -311,14 +642,7 @@ fn verify_mask_tail_and_count(
             ));
         }
     }
-    let mut valid = 0u32;
-    let mut chunks = mask.chunks_exact(8);
-    for c in &mut chunks {
-        valid += u64::from_le_bytes(c.try_into().unwrap()).count_ones();
-    }
-    for &b in chunks.remainder() {
-        valid += b.count_ones();
-    }
+    let valid = count_mask_ones(mask);
     if valid != expected_valid {
         return Err(DepthError::CorruptStream("zero-bitmask valid_count mismatch"));
     }
@@ -357,5 +681,97 @@ mod tests {
         compress_zero_mask(&smask, small.len(), svalid, true, &mut enc);
         let sdec = decompress_zero_mask(&enc, small.len(), svalid).unwrap();
         assert_eq!(sdec, smask);
+    }
+
+    #[test]
+    fn extract_zero_mask_matches_scalar_all_lengths() {
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        for &zero_value in &[0u16, 1, 0x7FFF, 0xFFFF] {
+            for len in 0..=145usize {
+                let pixels: Vec<u16> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 3 == 0 {
+                            zero_value
+                        } else {
+                            let v = (r & 0xFFFF) as u16;
+                            if v == zero_value {
+                                v.wrapping_add(1)
+                            } else {
+                                v
+                            }
+                        }
+                    })
+                    .collect();
+
+                let expected = extract_zero_mask_scalar(&pixels, zero_value);
+                let actual = extract_zero_mask(&pixels, zero_value);
+                assert_eq!(actual, expected, "dispatch mismatch len={len} zv={zero_value}");
+                assert_eq!(
+                    count_mask_ones(&actual.0),
+                    expected.1,
+                    "popcnt mismatch len={len} zv={zero_value}"
+                );
+
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                {
+                    let byte_len = len.div_ceil(8);
+                    let mut sse_mask = Vec::with_capacity(byte_len);
+                    let sse_valid = unsafe {
+                        let v = extract_zero_mask_sse2(&pixels, zero_value, sse_mask.as_mut_ptr());
+                        sse_mask.set_len(byte_len);
+                        v
+                    };
+                    assert_eq!(
+                        (sse_mask, sse_valid),
+                        expected,
+                        "sse2 mismatch len={len} zv={zero_value}"
+                    );
+                    if x86_caps::has_avx2() && x86_caps::has_popcnt() {
+                        let mut avx_mask = Vec::with_capacity(byte_len);
+                        let avx_valid = unsafe {
+                            let v =
+                                extract_zero_mask_avx2(&pixels, zero_value, avx_mask.as_mut_ptr());
+                            avx_mask.set_len(byte_len);
+                            v
+                        };
+                        assert_eq!(
+                            (avx_mask, avx_valid),
+                            expected,
+                            "avx2 mismatch len={len} zv={zero_value}"
+                        );
+                    }
+                    if x86_caps::has_popcnt() {
+                        let hw = unsafe { count_mask_ones_popcnt(&expected.0) };
+                        assert_eq!(hw, expected.1, "hw popcnt mismatch len={len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_one_run_all_short_and_long_lengths() {
+        let total_bits = 700usize;
+        let byte_len = total_bits.div_ceil(8);
+        for bit_pos in 0..16usize {
+            for run in 0..=600usize {
+                let mut fast = vec![0u8; byte_len];
+                set_one_run(&mut fast, bit_pos, run);
+
+                let mut ref_mask = vec![0u8; byte_len];
+                for b in bit_pos..bit_pos + run {
+                    ref_mask[b >> 3] |= 1u8 << (b & 7);
+                }
+                assert_eq!(fast, ref_mask, "set_one_run mismatch pos={bit_pos} run={run}");
+            }
+        }
     }
 }

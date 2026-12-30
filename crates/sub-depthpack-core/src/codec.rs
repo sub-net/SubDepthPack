@@ -373,6 +373,7 @@ fn decode_single_raw(
     hdr: &SdpHeader,
     frame_bytes: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
+    chunk_storage: &mut [u32; STREAM_CHUNK],
 ) -> Result<RawDecodedFrame, DepthError> {
     if frame_bytes.len() < FRAME_HEADER_LEN {
         return Err(DepthError::Truncated("per-frame header"));
@@ -448,40 +449,31 @@ fn decode_single_raw(
         Some(decompress_zero_mask(mask_slice, pixel_count, valid_count)?)
     };
 
-    let mut lut_storage = [0u32; RANS_LUT_LEN];
-    let mut chunk_storage = [0u32; STREAM_CHUNK];
-    let mut cursor = ResidualCursor::new(
-        residual_slice,
-        valid_count as usize,
-        uses_recoil_rans,
-        &mut lut_storage,
-        &mut chunk_storage,
-    )?;
-
-    let quant_pixels = if is_p_frame {
-        let (prev_px, prev_m) = prev.unwrap();
-        reconstruct_pframe_stream(
-            &mut cursor,
+    let quant_pixels = if uses_recoil_rans {
+        decode_residuals_rans(
+            hdr,
+            is_p_frame,
+            uses_med_2d,
+            valid_count,
             mask.as_deref(),
             row_mode_slice,
-            prev_px,
-            prev_m,
-            width,
-            height,
-            hdr.zero_value,
-            uses_med_2d,
+            residual_slice,
+            prev,
+            chunk_storage,
         )?
     } else {
-        reconstruct_intra_stream(
-            &mut cursor,
-            mask.as_deref(),
-            width,
-            height,
-            hdr.zero_value,
+        decode_residuals_pfor(
+            hdr,
+            is_p_frame,
             uses_med_2d,
+            valid_count,
+            mask.as_deref(),
+            row_mode_slice,
+            residual_slice,
+            prev,
+            chunk_storage,
         )?
     };
-    cursor.finish()?;
 
     Ok(RawDecodedFrame {
         is_p_frame,
@@ -493,8 +485,119 @@ fn decode_single_raw(
     })
 }
 
-/// Decode a single frame at `frame_idx` (walking back to the nearest keyframe if P-frame).
-pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthError> {
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_residuals_pfor(
+    hdr: &SdpHeader,
+    is_p_frame: bool,
+    uses_med_2d: bool,
+    valid_count: u32,
+    mask: Option<&[u8]>,
+    row_mode_slice: &[u8],
+    residual_slice: &[u8],
+    prev: Option<(&[u16], Option<&[u8]>)>,
+    chunk_storage: &mut [u32; STREAM_CHUNK],
+) -> Result<Vec<u16>, DepthError> {
+    // Passing `uses_recoil_rans = false` lets the compiler dead-store-eliminate `unused_lut`
+    // after inlining `ResidualCursor::new`, avoiding an 8 KiB stack memset on PFOR frames.
+    let mut unused_lut = [0u32; RANS_LUT_LEN];
+    let mut cursor = ResidualCursor::new(
+        residual_slice,
+        valid_count as usize,
+        false,
+        &mut unused_lut,
+        chunk_storage,
+    )?;
+    let quant_pixels = reconstruct_from_cursor(
+        hdr,
+        &mut cursor,
+        is_p_frame,
+        uses_med_2d,
+        mask,
+        row_mode_slice,
+        prev,
+    )?;
+    cursor.finish()?;
+    Ok(quant_pixels)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_residuals_rans(
+    hdr: &SdpHeader,
+    is_p_frame: bool,
+    uses_med_2d: bool,
+    valid_count: u32,
+    mask: Option<&[u8]>,
+    row_mode_slice: &[u8],
+    residual_slice: &[u8],
+    prev: Option<(&[u16], Option<&[u8]>)>,
+    chunk_storage: &mut [u32; STREAM_CHUNK],
+) -> Result<Vec<u16>, DepthError> {
+    let mut lut_storage = [0u32; RANS_LUT_LEN];
+    let mut cursor = ResidualCursor::new(
+        residual_slice,
+        valid_count as usize,
+        true,
+        &mut lut_storage,
+        chunk_storage,
+    )?;
+    let quant_pixels = reconstruct_from_cursor(
+        hdr,
+        &mut cursor,
+        is_p_frame,
+        uses_med_2d,
+        mask,
+        row_mode_slice,
+        prev,
+    )?;
+    cursor.finish()?;
+    Ok(quant_pixels)
+}
+
+#[inline(always)]
+fn reconstruct_from_cursor(
+    hdr: &SdpHeader,
+    cursor: &mut ResidualCursor<'_>,
+    is_p_frame: bool,
+    uses_med_2d: bool,
+    mask: Option<&[u8]>,
+    row_mode_slice: &[u8],
+    prev: Option<(&[u16], Option<&[u8]>)>,
+) -> Result<Vec<u16>, DepthError> {
+    let width = hdr.width as usize;
+    let height = hdr.height as usize;
+    if is_p_frame {
+        let (prev_px, prev_m) = prev.unwrap();
+        reconstruct_pframe_stream(
+            cursor,
+            mask,
+            row_mode_slice,
+            prev_px,
+            prev_m,
+            width,
+            height,
+            hdr.zero_value,
+            uses_med_2d,
+        )
+    } else {
+        reconstruct_intra_stream(cursor, mask, width, height, hdr.zero_value, uses_med_2d)
+    }
+}
+
+/// Metadata for a decoded 16-bit frame (returned alongside a caller-owned pixel buffer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedFrameMeta {
+    pub spec: DepthSpec,
+    pub frame_idx: u32,
+    pub is_p_frame: bool,
+    pub uses_med_2d: bool,
+    pub uses_recoil_rans: bool,
+    pub valid_count: u32,
+    pub quant_step: u16,
+}
+
+fn decode_frame_parts(sdp: &[u8], frame_idx: u32) -> Result<(DecodedFrameMeta, Vec<u16>), DepthError> {
     let (hdr, entries) = read_frame_index(sdp)?;
     if frame_idx >= hdr.frame_count {
         return Err(DepthError::FrameOutOfRange);
@@ -518,13 +621,14 @@ pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthErr
     }
 
     let mut cur: Option<RawDecodedFrame> = None;
+    let mut chunk_storage = [0u32; STREAM_CHUNK];
 
     for &entry in &entries[start_idx..=(frame_idx as usize)] {
         let slice = frame_slice(sdp, payload_start, entry)?;
         let prev_ref = cur
             .as_ref()
             .map(|p| (p.quant_pixels.as_slice(), p.mask.as_deref()));
-        let decoded = decode_single_raw(&hdr, slice, prev_ref)?;
+        let decoded = decode_single_raw(&hdr, slice, prev_ref, &mut chunk_storage)?;
         cur = Some(decoded);
     }
 
@@ -536,7 +640,7 @@ pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthErr
         hdr.quant_step,
     );
 
-    Ok(DecodedFrame {
+    let meta = DecodedFrameMeta {
         spec: hdr.spec(),
         frame_idx,
         is_p_frame: final_raw.is_p_frame,
@@ -544,48 +648,97 @@ pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthErr
         uses_recoil_rans: final_raw.uses_recoil_rans,
         valid_count: final_raw.valid_count,
         quant_step: hdr.quant_step,
-        pixels: final_raw.quant_pixels,
+    };
+    Ok((meta, final_raw.quant_pixels))
+}
+
+/// Decode a single frame at `frame_idx` (walking back to the nearest keyframe if P-frame).
+pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthError> {
+    let (meta, pixels) = decode_frame_parts(sdp, frame_idx)?;
+    Ok(DecodedFrame {
+        spec: meta.spec,
+        frame_idx: meta.frame_idx,
+        is_p_frame: meta.is_p_frame,
+        uses_med_2d: meta.uses_med_2d,
+        uses_recoil_rans: meta.uses_recoil_rans,
+        valid_count: meta.valid_count,
+        quant_step: meta.quant_step,
+        pixels,
     })
+}
+
+/// Decode a single frame at `frame_idx` into a caller-supplied pixel buffer `dst`,
+/// reusing its allocation when it already has sufficient capacity.
+///
+/// On error, `dst` is left unmodified.
+pub fn decode_frame_into(
+    sdp: &[u8],
+    frame_idx: u32,
+    dst: &mut Vec<u16>,
+) -> Result<DecodedFrameMeta, DepthError> {
+    let (meta, pixels) = decode_frame_parts(sdp, frame_idx)?;
+    if dst.capacity() >= pixels.len() {
+        dst.clear();
+        dst.extend_from_slice(&pixels);
+    } else {
+        *dst = pixels;
+    }
+    Ok(meta)
 }
 
 /// Decode all frames in an `SDP1` container sequentially.
 pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     let (hdr, entries) = read_frame_index(sdp)?;
     let payload_start = HEADER_LEN + entries.len() * FRAME_INDEX_ENTRY_LEN;
+    let lossless = hdr.quant_step <= 1;
 
-    let mut out = Vec::with_capacity(entries.len());
+    let mut out: Vec<DecodedFrame> = Vec::with_capacity(entries.len());
     let mut prev_quant: Vec<u16> = Vec::new();
     let mut prev_mask: Option<Vec<u8>> = None;
+    let mut chunk_storage = [0u32; STREAM_CHUNK];
 
     for (idx, &entry) in entries.iter().enumerate() {
         let slice = frame_slice(sdp, payload_start, entry)?;
         let prev_ref = if idx == 0 {
             None
+        } else if lossless {
+            Some((out[idx - 1].pixels.as_slice(), prev_mask.as_deref()))
         } else {
             Some((prev_quant.as_slice(), prev_mask.as_deref()))
         };
-        let raw = decode_single_raw(&hdr, slice, prev_ref)?;
+        let raw = decode_single_raw(&hdr, slice, prev_ref, &mut chunk_storage)?;
 
-        let output_pixels = if idx + 1 == entries.len() {
-            let mut last_pixels = raw.quant_pixels;
-            dequantize_frame_in_place(
-                &mut last_pixels,
-                raw.mask.as_deref(),
-                hdr.zero_value,
-                hdr.quant_step,
-            );
-            last_pixels
+        let output_pixels = if lossless {
+            if idx + 1 < entries.len() {
+                prev_mask = raw.mask;
+            }
+            raw.quant_pixels
         } else {
-            let mut frame_pixels = raw.quant_pixels.clone();
-            dequantize_frame_in_place(
-                &mut frame_pixels,
-                raw.mask.as_deref(),
-                hdr.zero_value,
-                hdr.quant_step,
-            );
-            prev_quant = raw.quant_pixels;
-            prev_mask = raw.mask;
-            frame_pixels
+            let next_is_p_frame = idx + 1 < entries.len()
+                && frame_slice(sdp, payload_start, entries[idx + 1])
+                    .is_ok_and(|s| !s.is_empty() && (s[0] & FLAG_IS_P_FRAME) != 0);
+            if !next_is_p_frame {
+                let mut frame_pixels = raw.quant_pixels;
+                dequantize_frame_in_place(
+                    &mut frame_pixels,
+                    raw.mask.as_deref(),
+                    hdr.zero_value,
+                    hdr.quant_step,
+                );
+                prev_mask = None;
+                frame_pixels
+            } else {
+                let mut frame_pixels = raw.quant_pixels.clone();
+                dequantize_frame_in_place(
+                    &mut frame_pixels,
+                    raw.mask.as_deref(),
+                    hdr.zero_value,
+                    hdr.quant_step,
+                );
+                prev_quant = raw.quant_pixels;
+                prev_mask = raw.mask;
+                frame_pixels
+            }
         };
 
         out.push(DecodedFrame {

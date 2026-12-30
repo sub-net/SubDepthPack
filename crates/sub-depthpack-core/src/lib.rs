@@ -20,7 +20,10 @@ mod predict;
 mod rans;
 mod types;
 
-pub use codec::{decode_all, decode_frame, encode_frame, encode_sequence, read_frame_index, read_header};
+pub use codec::{
+    decode_all, decode_frame, decode_frame_into, encode_frame, encode_sequence, read_frame_index,
+    read_header, DecodedFrameMeta,
+};
 pub use crc32c::crc32c;
 pub use types::{
     ChannelKind, DecodedFrame, DepthError, DepthSpec, EncodeOptions, EntropyBackend,
@@ -340,5 +343,77 @@ mod tests {
             decode_frame(&bad_p0, 0),
             Err(DepthError::CorruptStream(_))
         ));
+    }
+
+    #[test]
+    fn decode_frame_into_matches_decode_frame_and_reuses_buffer() {
+        let w = 64u32;
+        let h = 24u32;
+        let n = (w * h) as usize;
+        let mut f0 = vec![0u16; n];
+        let mut f1 = vec![0u16; n];
+        let mut f2 = vec![0u16; n];
+        let mut seed = 0x5151_A2A2u64;
+        for i in 0..n {
+            if i % 11 == 0 {
+                f0[i] = 0;
+                f1[i] = 0;
+                f2[i] = 0;
+            } else {
+                let base = 2000 + ((i * 13) % 4000) as u16;
+                f0[i] = base;
+                f1[i] = base.saturating_add((lcg(&mut seed) % 7) as u16);
+                f2[i] = base.saturating_sub((lcg(&mut seed) % 5) as u16).max(1);
+            }
+        }
+        let spec = DepthSpec::new(w, h);
+
+        for &quant_step in &[1u16, 4] {
+            for &backend in &[EntropyBackend::SimdPfor, EntropyBackend::RecoilRans] {
+                let opts = EncodeOptions {
+                    predictor: Predictor::Med2D,
+                    backend,
+                    quant_step,
+                    keyframe_interval: 2,
+                };
+                let sdp = encode_sequence(&spec, &[&f0, &f1, &f2], &opts).unwrap();
+
+                // Reuse a pre-allocated buffer across all frames and verify exact equivalence.
+                let mut buf = Vec::with_capacity(n + 32);
+                buf.extend_from_slice(&[999u16; 16]);
+                let orig_ptr = buf.as_ptr();
+                let orig_cap = buf.capacity();
+
+                for idx in 0..3u32 {
+                    let expected = decode_frame(&sdp, idx).unwrap();
+                    let meta = decode_frame_into(&sdp, idx, &mut buf).unwrap();
+                    assert_eq!(meta.spec, expected.spec);
+                    assert_eq!(meta.frame_idx, expected.frame_idx);
+                    assert_eq!(meta.is_p_frame, expected.is_p_frame);
+                    assert_eq!(meta.uses_med_2d, expected.uses_med_2d);
+                    assert_eq!(meta.uses_recoil_rans, expected.uses_recoil_rans);
+                    assert_eq!(meta.valid_count, expected.valid_count);
+                    assert_eq!(meta.quant_step, expected.quant_step);
+                    assert_eq!(buf, expected.pixels);
+                    assert_eq!(buf.as_ptr(), orig_ptr, "expected buffer reuse without realloc");
+                    assert_eq!(buf.capacity(), orig_cap);
+                }
+
+                // Empty destination also works and moves directly without extra copy.
+                let mut empty_buf = Vec::new();
+                let meta0 = decode_frame_into(&sdp, 1, &mut empty_buf).unwrap();
+                let expected1 = decode_frame(&sdp, 1).unwrap();
+                assert_eq!(meta0.valid_count, expected1.valid_count);
+                assert_eq!(empty_buf, expected1.pixels);
+
+                // Error path leaves caller buffer untouched.
+                let snap = buf.clone();
+                assert_eq!(
+                    decode_frame_into(&sdp, 99, &mut buf),
+                    Err(DepthError::FrameOutOfRange)
+                );
+                assert_eq!(buf, snap);
+            }
+        }
     }
 }
