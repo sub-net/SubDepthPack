@@ -1,0 +1,21 @@
+[package]
+name = "sub-depthpack-wgpu"
+description = "Portable wgpu WGSL GPU compute decoder for SubDepthPack (SDP1) SIMD-PFOR streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["depth", "lidar", "codec", "wgpu", "wgsl"]
+categories = ["compression", "graphics", "multimedia"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-depthpack-core = { version = "0.1.0", path = "../sub-depthpack-core" }
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+pollster = "0.4"
