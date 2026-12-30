@@ -5,6 +5,7 @@
 //! - 256-symbol byte coding (used for complex zero-bitmasks in archival mode)
 //! - Streaming L1-resident chunk decoding (zero large temporary allocations)
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::types::DepthError;
@@ -18,6 +19,13 @@ const BYTE_ALPHABET: usize = 256;
 
 const MODE_CONST: u8 = 0;
 const MODE_RANS4: u8 = 1;
+
+/// Flag bit (unused bit 19 of LUT entry) marking `sym >= 64` in the pre-unzigzagged `i32` LUT.
+/// Bits `0..8`: signed `i8` (if `sym < 64`) or raw `sym` `64..79` (if `sym >= 64`).
+/// Bits `8..19`: 11-bit frequency (`(e >> 8) & PROB_MASK` ignores bit 19).
+/// Bit `19`: `1` iff `sym >= 64`.
+/// Bits `20..31`: 11-bit bias (`e >> 20` ignores bit 19; bit 31 is always 0).
+const LUT_SLOW_BIT: u32 = 1 << 19;
 
 /// Base value for each of the 80 residual symbol classes (`0..=79`).
 pub(crate) const CLASS_BASE: [u32; RESIDUAL_ALPHABET] = [
@@ -35,10 +43,19 @@ pub(crate) const CLASS_EXTRA_BITS: [u8; RESIDUAL_ALPHABET] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     // Half-octave 64..=73
-    5, 5, 6, 6, 7, 7, 8, 8, 9, 9,
-    // Full-octave 74..=79
+    5, 5, 6, 6, 7, 7, 8, 8, 9, 9, // Full-octave 74..=79
     11, 12, 13, 14, 15, 16,
 ];
+
+#[inline(always)]
+fn zigzag_decode_u32(u: u32) -> i32 {
+    ((u >> 1) as i32) ^ (-((u & 1) as i32))
+}
+
+#[inline(always)]
+fn zigzag_encode_i32(d: i32) -> u32 {
+    ((d << 1) ^ (d >> 31)) as u32
+}
 
 /// Map a ZigZag residual (`0..=131070`) to `(class_sym, extra_bits_len, extra_bits_val)`.
 #[inline(always)]
@@ -61,7 +78,7 @@ pub(crate) fn zigzag_to_class(v: u32) -> (u8, u8, u32) {
     (sym as u8, extra_len, v - base)
 }
 
-/// Normalize symbol counts into frequencies summing to `PROB_SCALE` (4096).
+/// Normalize symbol counts into frequencies summing to `PROB_SCALE` (2048).
 fn normalize_freqs<const ALPHA: usize>(
     counts: &[u32; ALPHA],
     total: u64,
@@ -164,27 +181,123 @@ fn read_freq_varint(input: &[u8], pos: &mut usize) -> Result<u16, DepthError> {
     }
 }
 
-#[inline(always)]
-fn rans_encode_step(state: &mut u32, freq: u32, cum: u32, rcp: u64, words_rev: &mut Vec<u16>) {
-    let x_max = freq << (32 - PROB_BITS);
-    let mut x = *state;
-    if x >= x_max {
-        words_rev.push((x & 0xFFFF) as u16);
-        x >>= 16;
-    }
-    let q = ((x as u128 * rcp as u128) >> 44) as u32;
-    let r = x - q * freq;
-    *state = (q << PROB_BITS) + r + cum;
+/// 16-byte per-symbol rANS encode descriptor (Granlund-Montgomery 32-bit reciprocal).
+///
+/// For any `1 <= f < PROB_SCALE` and `0 <= x < (f << (32 - PROB_BITS))`:
+/// `k = ceil(log2(f))` (`0..=11`), `rcp_full = ceil(2^(32+k) / f)`, `rcp32 = (rcp_full - 2^32) as u32`.
+/// Then `q = ((x as u64 + ((x as u64 * rcp32 as u64) >> 32)) >> k) as u32 == x / f`,
+/// and `next_state = (q << PROB_BITS) + (x - q * f) + cum = x + cum + q * (PROB_SCALE - f)`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct EncSym {
+    x_max: u32,
+    rcp32: u32,
+    inv_freq: u16,
+    cum: u16,
+    shift: u8,
+    _pad: [u8; 3],
 }
 
-/// Core 4-way rANS encoder for an arbitrary symbol slice with alphabet `<= ALPHA`.
-fn encode_syms_rans4<const ALPHA: usize>(syms: &[u8], extra_bytes: &[u8], out: &mut Vec<u8>) {
-    let mut counts = [0u32; ALPHA];
-    for &s in syms {
-        counts[s as usize] += 1;
+impl EncSym {
+    const ZERO: Self = Self {
+        x_max: 0,
+        rcp32: 0,
+        inv_freq: 0,
+        cum: 0,
+        shift: 0,
+        _pad: [0; 3],
+    };
+
+    #[inline]
+    fn new(freq: u16, cum: u16) -> Self {
+        let f = freq as u32;
+        let k = 32 - (f - 1).leading_zeros();
+        let rcp_full = (1u64 << (32 + k)).div_ceil(f as u64);
+        let rcp32 = (rcp_full - (1u64 << 32)) as u32;
+        Self {
+            x_max: f << (32 - PROB_BITS),
+            rcp32,
+            inv_freq: (PROB_SCALE - f) as u16,
+            cum,
+            shift: k as u8,
+            _pad: [0; 3],
+        }
     }
+}
+
+#[inline(always)]
+fn rans_encode_update(x: u32, e: &EncSym) -> u32 {
+    let x64 = x as u64;
+    let t = (x64 * e.rcp32 as u64) >> 32;
+    let q = ((x64 + t) >> e.shift) as u32;
+    x + e.cum as u32 + q * e.inv_freq as u32
+}
+
+#[inline(always)]
+fn rans_encode_scalar(state: &mut u32, e: &EncSym, words_rev: &mut Vec<u16>) {
+    let mut x = *state;
+    if x >= e.x_max {
+        words_rev.push(x as u16);
+        x >>= 16;
+    }
+    *state = rans_encode_update(x, e);
+}
+
+#[inline(never)]
+fn encode_rans4_block(
+    table: &[EncSym; 256],
+    block: &[u8],
+    st: &mut [u32; 4],
+    block_words: &mut [u16; 256],
+) -> usize {
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut bw = 0usize;
+
+    for quad in block.chunks_exact(4).rev() {
+        // `block.len() <= 256` => at most 64 quads => before each lane write `bw <= 255`;
+        // `& 255` proves in-bounds to LLVM with zero bounds checks.
+        let e3 = &table[quad[3] as usize];
+        let r3 = usize::from(s3 >= e3.x_max);
+        block_words[bw & 255] = s3 as u16;
+        bw += r3;
+        s3 = rans_encode_update(if r3 != 0 { s3 >> 16 } else { s3 }, e3);
+
+        let e2 = &table[quad[2] as usize];
+        let r2 = usize::from(s2 >= e2.x_max);
+        block_words[bw & 255] = s2 as u16;
+        bw += r2;
+        s2 = rans_encode_update(if r2 != 0 { s2 >> 16 } else { s2 }, e2);
+
+        let e1 = &table[quad[1] as usize];
+        let r1 = usize::from(s1 >= e1.x_max);
+        block_words[bw & 255] = s1 as u16;
+        bw += r1;
+        s1 = rans_encode_update(if r1 != 0 { s1 >> 16 } else { s1 }, e1);
+
+        let e0 = &table[quad[0] as usize];
+        let r0 = usize::from(s0 >= e0.x_max);
+        block_words[bw & 255] = s0 as u16;
+        bw += r0;
+        s0 = rans_encode_update(if r0 != 0 { s0 >> 16 } else { s0 }, e0);
+    }
+
+    *st = [s0, s1, s2, s3];
+    bw
+}
+
+/// Core 4-way rANS encoder using precomputed symbol counts.
+#[inline(never)]
+fn encode_syms_rans4_with_counts<const ALPHA: usize>(
+    syms: &[u8],
+    counts: &[u32; ALPHA],
+    extra_bytes: &[u8],
+    out: &mut Vec<u8>,
+) {
     let mut freqs = [0u16; ALPHA];
-    let (present, const_sym) = normalize_freqs(&counts, syms.len() as u64, &mut freqs);
+    let (present, const_sym) = normalize_freqs(counts, syms.len() as u64, &mut freqs);
 
     if let Some(s0) = const_sym {
         out.push(MODE_CONST);
@@ -194,33 +307,37 @@ fn encode_syms_rans4<const ALPHA: usize>(syms: &[u8], extra_bytes: &[u8], out: &
         return;
     }
 
-    let mut cum = [0u16; ALPHA];
-    let mut rcp = [0u64; ALPHA];
+    // 256-entry table guarantees zero bounds checks when indexing by `u8 as usize`.
+    let mut table = [EncSym::ZERO; 256];
     let mut acc = 0u16;
     for s in 0..ALPHA {
-        cum[s] = acc;
         let f = freqs[s];
-        acc += f;
         if f > 0 {
-            rcp[s] = (1u64 << 44).div_ceil(f as u64);
+            table[s] = EncSym::new(f, acc);
+            acc += f;
         }
     }
 
     let mut st = [RANS_L; 4];
-    let mut words_rev: Vec<u16> = Vec::with_capacity(syms.len() / 2 + 16);
+    // Estimate ~0.25 words/sym to avoid both reallocation and >128 KiB mmap overhead on typical frames.
+    let mut words_rev: Vec<u16> = Vec::with_capacity(syms.len() / 4 + 64);
 
-    let mut i = syms.len();
-    while i > 0 {
-        i -= 1;
-        let s = syms[i] as usize;
-        let lane = i & 3;
-        rans_encode_step(
-            &mut st[lane],
-            freqs[s] as u32,
-            cum[s] as u32,
-            rcp[s],
-            &mut words_rev,
-        );
+    // Encode trailing `syms.len() % 4` symbols first (highest index down to `full_len`).
+    let full_len = syms.len() & !3;
+    let mut tail_i = syms.len();
+    while tail_i > full_len {
+        tail_i -= 1;
+        let e = &table[syms[tail_i] as usize];
+        rans_encode_scalar(&mut st[tail_i & 3], e, &mut words_rev);
+    }
+
+    // 4-way register-resident reverse encoding in blocks of 64 quads (256 symbols -> <= 256 words).
+    // Branchless speculative emission into stack `block_words` eliminates per-word push checks
+    // and unpredictable renorm branch mispredictions.
+    let mut block_words = [0u16; 256];
+    for block in syms[..full_len].rchunks(256) {
+        let bw = encode_rans4_block(&table, block, &mut st, &mut block_words);
+        words_rev.extend_from_slice(&block_words[..bw]);
     }
 
     out.push(MODE_RANS4);
@@ -234,19 +351,35 @@ fn encode_syms_rans4<const ALPHA: usize>(syms: &[u8], extra_bytes: &[u8], out: &
         }
     }
 
+    let word_bytes = words_rev.len() * 2;
+    out.reserve(24 + word_bytes + extra_bytes.len());
     out.extend_from_slice(&(words_rev.len() as u32).to_le_bytes());
     out.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
     for lane_state in st {
         out.extend_from_slice(&lane_state.to_le_bytes());
     }
-    out.reserve(words_rev.len() * 2 + extra_bytes.len());
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
+
+    // Write reversed `u16` words 4 at a time without per-word capacity checks.
+    let start = out.len();
+    out.resize(start + word_bytes, 0);
+    let rem = words_rev.len() & 3;
+    let (head_words, quad_words) = words_rev.split_at(rem);
+    let (dst_quads, dst_tail) = out[start..].split_at_mut(quad_words.len() * 2);
+    for (dst, w) in dst_quads
+        .chunks_exact_mut(8)
+        .zip(quad_words.chunks_exact(4).rev())
+    {
+        let packed =
+            (w[3] as u64) | ((w[2] as u64) << 16) | ((w[1] as u64) << 32) | ((w[0] as u64) << 48);
+        dst.copy_from_slice(&packed.to_le_bytes());
+    }
+    for (dst, &w) in dst_tail.chunks_exact_mut(2).zip(head_words.iter().rev()) {
+        dst.copy_from_slice(&w.to_le_bytes());
     }
     out.extend_from_slice(extra_bytes);
 }
 
-/// Parse the frequency table and build the 4096-entry L1-resident decode LUT.
+/// Parse the frequency table and build the 2048-entry L1-resident decode LUT.
 fn parse_rans4_header<const ALPHA: usize>(
     input: &[u8],
     pos: &mut usize,
@@ -333,6 +466,35 @@ fn parse_rans4_header<const ALPHA: usize>(
     Ok((word_count, extra_len, st))
 }
 
+#[cold]
+#[inline(never)]
+fn convert_lut_to_signed(lut: &mut [u32; PROB_SCALE as usize]) {
+    for entry in lut.iter_mut() {
+        let e = *entry;
+        let sym = e & 0xFF;
+        if sym < 64 {
+            let signed_byte = (zigzag_decode_u32(sym) as i8 as u8) as u32;
+            *entry = (e & !0xFF) | signed_byte;
+        } else {
+            *entry = e | LUT_SLOW_BIT;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn convert_lut_to_zigzag(lut: &mut [u32; PROB_SCALE as usize]) {
+    for entry in lut.iter_mut() {
+        let e = *entry;
+        if (e & LUT_SLOW_BIT) == 0 {
+            let zz = zigzag_encode_i32((e as i8) as i32);
+            *entry = (e & !0xFF) | zz;
+        } else {
+            *entry = e & !LUT_SLOW_BIT;
+        }
+    }
+}
+
 #[inline(always)]
 fn read_word(words: &[u8], idx: &mut usize) -> Result<u32, DepthError> {
     if *idx + 2 > words.len() {
@@ -362,7 +524,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn refill(&mut self) {
         while self.bits <= 56 && self.pos < self.bytes.len() {
             self.buf |= (self.bytes[self.pos] as u64) << self.bits;
@@ -371,7 +533,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn read_bits(&mut self, n: u8) -> Result<u32, DepthError> {
         if n == 0 {
             return Ok(0);
@@ -404,34 +566,457 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn classify_slow_quad(
+    zq: &[u32],
+    sq: &mut [u8],
+    counts: &mut [u32; RESIDUAL_ALPHABET],
+    bit_buf: &mut u64,
+    bit_cnt: &mut u32,
+    extra_bytes: &mut Vec<u8>,
+) {
+    for (&v, slot) in zq.iter().zip(sq.iter_mut()) {
+        let (sym, nbits, extra) = zigzag_to_class(v);
+        *slot = sym;
+        counts[sym as usize] += 1;
+        if nbits > 0 {
+            *bit_buf |= (extra as u64) << *bit_cnt;
+            *bit_cnt += nbits as u32;
+            while *bit_cnt >= 8 {
+                extra_bytes.push((*bit_buf & 0xFF) as u8);
+                *bit_buf >>= 8;
+                *bit_cnt -= 8;
+            }
+        }
+    }
+}
+
 /// Encode ZigZag residuals (`0..=131070`) using 4-way Recoil rANS + bit-packed extra bits.
 pub(crate) fn encode_rans_residuals(zz: &[u32], out: &mut Vec<u8>) {
     if zz.is_empty() {
         return;
     }
-    let mut syms = Vec::with_capacity(zz.len());
-    let mut extra_bytes = Vec::with_capacity(zz.len() / 2);
+    let mut syms = vec![0u8; zz.len()];
+    let mut extra_bytes = Vec::new();
     let mut bit_buf = 0u64;
     let mut bit_cnt = 0u32;
 
-    for &v in zz {
-        let (sym, nbits, extra) = zigzag_to_class(v);
-        syms.push(sym);
-        if nbits > 0 {
-            bit_buf |= (extra as u64) << bit_cnt;
-            bit_cnt += nbits as u32;
-            while bit_cnt >= 8 {
-                extra_bytes.push((bit_buf & 0xFF) as u8);
-                bit_buf >>= 8;
-                bit_cnt -= 8;
-            }
+    // 4-way unrolled histograms avoid store-to-load forwarding stalls on repeated small symbols.
+    let mut c0 = [0u32; RESIDUAL_ALPHABET];
+    let mut c1 = [0u32; RESIDUAL_ALPHABET];
+    let mut c2 = [0u32; RESIDUAL_ALPHABET];
+    let mut c3 = [0u32; RESIDUAL_ALPHABET];
+
+    let full_len = zz.len() & !3;
+    for (zq, sq) in zz[..full_len]
+        .chunks_exact(4)
+        .zip(syms[..full_len].chunks_exact_mut(4))
+    {
+        let (v0, v1, v2, v3) = (zq[0], zq[1], zq[2], zq[3]);
+        if (v0 | v1 | v2 | v3) < 64 {
+            let (s0, s1, s2, s3) = (v0 as usize, v1 as usize, v2 as usize, v3 as usize);
+            sq[0] = s0 as u8;
+            sq[1] = s1 as u8;
+            sq[2] = s2 as u8;
+            sq[3] = s3 as u8;
+            c0[s0] += 1;
+            c1[s1] += 1;
+            c2[s2] += 1;
+            c3[s3] += 1;
+        } else {
+            classify_slow_quad(
+                zq,
+                sq,
+                &mut c0,
+                &mut bit_buf,
+                &mut bit_cnt,
+                &mut extra_bytes,
+            );
         }
+    }
+    if full_len < zz.len() {
+        classify_slow_quad(
+            &zz[full_len..],
+            &mut syms[full_len..],
+            &mut c0,
+            &mut bit_buf,
+            &mut bit_cnt,
+            &mut extra_bytes,
+        );
     }
     if bit_cnt > 0 {
         extra_bytes.push((bit_buf & 0xFF) as u8);
     }
 
-    encode_syms_rans4::<RESIDUAL_ALPHABET>(&syms, &extra_bytes, out);
+    for s in 0..RESIDUAL_ALPHABET {
+        c0[s] += c1[s] + c2[s] + c3[s];
+    }
+
+    encode_syms_rans4_with_counts::<RESIDUAL_ALPHABET>(&syms, &c0, &extra_bytes, out);
+}
+
+#[cold]
+#[inline(never)]
+fn decode_slow_quad_u32_inplace(
+    out_q: &mut [u32; 4],
+    br: &mut BitReader<'_>,
+) -> Result<(), DepthError> {
+    for slot in out_q.iter_mut() {
+        let sym = *slot as usize;
+        if sym >= 64 {
+            *slot = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn decode_slow_quad_i32_inplace(
+    out_q: &mut [i32; 4],
+    br: &mut BitReader<'_>,
+) -> Result<(), DepthError> {
+    for slot in out_q.iter_mut() {
+        if *slot >= 64 {
+            let sym = *slot as usize;
+            *slot = zigzag_decode_u32(CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_rans4_quads_u32(
+    lut: &[u32; PROB_SCALE as usize],
+    words: &[u8],
+    wpos: &mut usize,
+    st: &mut [u32; 4],
+    br: &mut BitReader<'_>,
+    quads_dst: &mut [u32],
+) -> Result<(), DepthError> {
+    let mut quad_iter = quads_dst.chunks_exact_mut(4);
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut w = &words[*wpos..];
+
+    // Branchless 4-way renorm with a single 64-bit load whenever >= 8 bytes remain.
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(out_slice) = quad_iter.next() else {
+            break;
+        };
+        let out_q: &mut [u32; 4] = out_slice.try_into().unwrap();
+
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        let o0 = e0 & 0xFF;
+        out_q[0] = o0;
+        let mut or_sym = o0;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        let o1 = e1 & 0xFF;
+        out_q[1] = o1;
+        or_sym |= o1;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        let o2 = e2 & 0xFF;
+        out_q[2] = o2;
+        or_sym |= o2;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        let o3 = e3 & 0xFF;
+        out_q[3] = o3;
+        or_sym |= o3;
+
+        let raw64 = u64::from_le_bytes(*w8);
+        let n0 = usize::from(s0 < RANS_L);
+        let n1 = usize::from(s1 < RANS_L);
+        let n2 = usize::from(s2 < RANS_L);
+        let n3 = usize::from(s3 < RANS_L);
+
+        let w0 = (raw64 & 0xFFFF) as u32;
+        let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
+        let n01 = n0 + n1;
+        let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
+        let n012 = n01 + n2;
+        let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
+
+        s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
+        s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
+        s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
+        s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
+        w = &w[(n012 + n3) << 1..];
+
+        if (or_sym & 0xC0) != 0 {
+            decode_slow_quad_u32_inplace(out_q, br)?;
+        }
+    }
+
+    let mut wp = words.len() - w.len();
+
+    // Checked tail quads near the end of `words`.
+    for out_slice in quad_iter {
+        let out_q: &mut [u32; 4] = out_slice.try_into().unwrap();
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        let o0 = e0 & 0xFF;
+        out_q[0] = o0;
+        let mut or_sym = o0;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        let o1 = e1 & 0xFF;
+        out_q[1] = o1;
+        or_sym |= o1;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        let o2 = e2 & 0xFF;
+        out_q[2] = o2;
+        or_sym |= o2;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        let o3 = e3 & 0xFF;
+        out_q[3] = o3;
+        or_sym |= o3;
+
+        if s0 < RANS_L {
+            s0 = (s0 << 16) | read_word(words, &mut wp)?;
+        }
+        if s1 < RANS_L {
+            s1 = (s1 << 16) | read_word(words, &mut wp)?;
+        }
+        if s2 < RANS_L {
+            s2 = (s2 << 16) | read_word(words, &mut wp)?;
+        }
+        if s3 < RANS_L {
+            s3 = (s3 << 16) | read_word(words, &mut wp)?;
+        }
+
+        if (or_sym & 0xC0) != 0 {
+            decode_slow_quad_u32_inplace(out_q, br)?;
+        }
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[inline(never)]
+fn decode_rans4_quads_i32(
+    lut: &[u32; PROB_SCALE as usize],
+    words: &[u8],
+    wpos: &mut usize,
+    st: &mut [u32; 4],
+    br: &mut BitReader<'_>,
+    quads_dst: &mut [i32],
+) -> Result<(), DepthError> {
+    let mut quad_iter = quads_dst.chunks_exact_mut(4);
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut w = &words[*wpos..];
+
+    // Branchless 4-way renorm with pre-unzigzagged `i8` fast path (`LUT_SLOW_BIT == 0`).
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(out_slice) = quad_iter.next() else {
+            break;
+        };
+        let out_q: &mut [i32; 4] = out_slice.try_into().unwrap();
+
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        out_q[0] = (e0 as i8) as i32;
+        let mut or_e = e0;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        out_q[1] = (e1 as i8) as i32;
+        or_e |= e1;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        out_q[2] = (e2 as i8) as i32;
+        or_e |= e2;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        out_q[3] = (e3 as i8) as i32;
+        or_e |= e3;
+
+        let raw64 = u64::from_le_bytes(*w8);
+        let n0 = usize::from(s0 < RANS_L);
+        let n1 = usize::from(s1 < RANS_L);
+        let n2 = usize::from(s2 < RANS_L);
+        let n3 = usize::from(s3 < RANS_L);
+
+        let w0 = (raw64 & 0xFFFF) as u32;
+        let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
+        let n01 = n0 + n1;
+        let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
+        let n012 = n01 + n2;
+        let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
+
+        s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
+        s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
+        s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
+        s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
+        w = &w[(n012 + n3) << 1..];
+
+        if (or_e & LUT_SLOW_BIT) != 0 {
+            decode_slow_quad_i32_inplace(out_q, br)?;
+        }
+    }
+
+    let mut wp = words.len() - w.len();
+
+    // Checked tail quads near the end of `words`.
+    for out_slice in quad_iter {
+        let out_q: &mut [i32; 4] = out_slice.try_into().unwrap();
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        out_q[0] = (e0 as i8) as i32;
+        let mut or_e = e0;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        out_q[1] = (e1 as i8) as i32;
+        or_e |= e1;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        out_q[2] = (e2 as i8) as i32;
+        or_e |= e2;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        out_q[3] = (e3 as i8) as i32;
+        or_e |= e3;
+
+        if s0 < RANS_L {
+            s0 = (s0 << 16) | read_word(words, &mut wp)?;
+        }
+        if s1 < RANS_L {
+            s1 = (s1 << 16) | read_word(words, &mut wp)?;
+        }
+        if s2 < RANS_L {
+            s2 = (s2 << 16) | read_word(words, &mut wp)?;
+        }
+        if s3 < RANS_L {
+            s3 = (s3 << 16) | read_word(words, &mut wp)?;
+        }
+
+        if (or_e & LUT_SLOW_BIT) != 0 {
+            decode_slow_quad_i32_inplace(out_q, br)?;
+        }
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_rans4_quads_bytes(
+    lut: &[u32; PROB_SCALE as usize],
+    words: &[u8],
+    wpos: &mut usize,
+    st: &mut [u32; 4],
+    quads_dst: &mut [u8],
+) -> Result<(), DepthError> {
+    let mut quad_iter = quads_dst.chunks_exact_mut(4);
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut w = &words[*wpos..];
+
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(dst_q) = quad_iter.next() else {
+            break;
+        };
+
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        dst_q[0] = e0 as u8;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        dst_q[1] = e1 as u8;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        dst_q[2] = e2 as u8;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        dst_q[3] = e3 as u8;
+
+        let raw64 = u64::from_le_bytes(*w8);
+        let n0 = usize::from(s0 < RANS_L);
+        let n1 = usize::from(s1 < RANS_L);
+        let n2 = usize::from(s2 < RANS_L);
+        let n3 = usize::from(s3 < RANS_L);
+
+        let w0 = (raw64 & 0xFFFF) as u32;
+        let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
+        let n01 = n0 + n1;
+        let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
+        let n012 = n01 + n2;
+        let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
+
+        s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
+        s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
+        s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
+        s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
+        w = &w[(n012 + n3) << 1..];
+    }
+
+    let mut wp = words.len() - w.len();
+
+    for dst_q in quad_iter {
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
+        dst_q[0] = e0 as u8;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
+        dst_q[1] = e1 as u8;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
+        dst_q[2] = e2 as u8;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
+        dst_q[3] = e3 as u8;
+
+        if s0 < RANS_L {
+            s0 = (s0 << 16) | read_word(words, &mut wp)?;
+        }
+        if s1 < RANS_L {
+            s1 = (s1 << 16) | read_word(words, &mut wp)?;
+        }
+        if s2 < RANS_L {
+            s2 = (s2 << 16) | read_word(words, &mut wp)?;
+        }
+        if s3 < RANS_L {
+            s3 = (s3 << 16) | read_word(words, &mut wp)?;
+        }
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    Ok(())
 }
 
 enum RansDecKind<'a> {
@@ -442,7 +1027,8 @@ enum RansDecKind<'a> {
         br: BitReader<'a>,
     },
     Rans4 {
-        lut: &'a [u32; PROB_SCALE as usize],
+        lut: &'a mut [u32; PROB_SCALE as usize],
+        lut_signed: bool,
         words: &'a [u8],
         wpos: usize,
         st: [u32; 4],
@@ -526,7 +1112,8 @@ impl<'a> RansResidualDecoder<'a> {
 
         Ok(Self {
             kind: RansDecKind::Rans4 {
-                lut: &*lut_storage,
+                lut: lut_storage,
+                lut_signed: false,
                 words: &input[pos..words_end],
                 wpos: 0,
                 st,
@@ -536,7 +1123,8 @@ impl<'a> RansResidualDecoder<'a> {
         })
     }
 
-    /// Decode up to `dst.len()` residuals (must be a multiple of 4 when `remaining > dst.len()`).
+    /// Decode up to `dst.len()` ZigZag residuals (must be a multiple of 4 when `remaining > dst.len()`).
+    #[inline(never)]
     pub(crate) fn decode_chunk(&mut self, dst: &mut [u32]) -> Result<usize, DepthError> {
         let take = dst.len().min(self.remaining);
         if take == 0 {
@@ -559,126 +1147,96 @@ impl<'a> RansResidualDecoder<'a> {
             }
             RansDecKind::Rans4 {
                 lut,
+                lut_signed,
                 words,
                 wpos,
                 st,
                 br,
             } => {
-                let full_quads = take / 4;
-                let mut s0 = st[0];
-                let mut s1 = st[1];
-                let mut s2 = st[2];
-                let mut s3 = st[3];
+                if *lut_signed {
+                    convert_lut_to_zigzag(lut);
+                    *lut_signed = false;
+                }
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
+                let words_slice: &[u8] = words;
+                let full_len = take & !3;
+                let (quads_dst, tail_dst) = dst[..take].split_at_mut(full_len);
+                if !quads_dst.is_empty() {
+                    decode_rans4_quads_u32(lut_ref, words_slice, wpos, st, br, quads_dst)?;
+                }
+
                 let mut wp = *wpos;
-                let wlen = words.len();
-                let mut q = 0usize;
-
-                // Branchless 4-way renorm with a single 64-bit load whenever >= 8 bytes remain.
-                while q < full_quads && wp + 8 <= wlen {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    let e2 = lut[(s2 & PROB_MASK) as usize];
-                    let e3 = lut[(s3 & PROB_MASK) as usize];
-
-                    s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
-                    s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
-                    s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
-                    s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
-
-                    let raw64 = u64::from_le_bytes(words[wp..wp + 8].try_into().unwrap());
-                    let n0 = usize::from(s0 < RANS_L);
-                    let n1 = usize::from(s1 < RANS_L);
-                    let n2 = usize::from(s2 < RANS_L);
-                    let n3 = usize::from(s3 < RANS_L);
-
-                    let w0 = (raw64 & 0xFFFF) as u32;
-                    let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
-                    let n01 = n0 + n1;
-                    let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
-                    let n012 = n01 + n2;
-                    let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
-
-                    s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
-                    s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
-                    s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
-                    s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
-                    wp += (n012 + n3) << 1;
-
-                    let sym0 = (e0 & 0xFF) as usize;
-                    let sym1 = (e1 & 0xFF) as usize;
-                    let sym2 = (e2 & 0xFF) as usize;
-                    let sym3 = (e3 & 0xFF) as usize;
-
-                    let out_q = &mut dst[q * 4..q * 4 + 4];
-                    if (sym0 | sym1 | sym2 | sym3) < 64 {
-                        out_q[0] = sym0 as u32;
-                        out_q[1] = sym1 as u32;
-                        out_q[2] = sym2 as u32;
-                        out_q[3] = sym3 as u32;
-                    } else {
-                        out_q[0] = CLASS_BASE[sym0] + br.read_bits(CLASS_EXTRA_BITS[sym0])?;
-                        out_q[1] = CLASS_BASE[sym1] + br.read_bits(CLASS_EXTRA_BITS[sym1])?;
-                        out_q[2] = CLASS_BASE[sym2] + br.read_bits(CLASS_EXTRA_BITS[sym2])?;
-                        out_q[3] = CLASS_BASE[sym3] + br.read_bits(CLASS_EXTRA_BITS[sym3])?;
-                    }
-                    q += 1;
-                }
-
-                // Checked tail quads near the end of `words`.
-                while q < full_quads {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    let e2 = lut[(s2 & PROB_MASK) as usize];
-                    let e3 = lut[(s3 & PROB_MASK) as usize];
-
-                    s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
-                    s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
-                    s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
-                    s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
-
-                    if s0 < RANS_L {
-                        s0 = (s0 << 16) | read_word(words, &mut wp)?;
-                    }
-                    if s1 < RANS_L {
-                        s1 = (s1 << 16) | read_word(words, &mut wp)?;
-                    }
-                    if s2 < RANS_L {
-                        s2 = (s2 << 16) | read_word(words, &mut wp)?;
-                    }
-                    if s3 < RANS_L {
-                        s3 = (s3 << 16) | read_word(words, &mut wp)?;
-                    }
-
-                    let sym0 = (e0 & 0xFF) as usize;
-                    let sym1 = (e1 & 0xFF) as usize;
-                    let sym2 = (e2 & 0xFF) as usize;
-                    let sym3 = (e3 & 0xFF) as usize;
-
-                    let out_q = &mut dst[q * 4..q * 4 + 4];
-                    if (sym0 | sym1 | sym2 | sym3) < 64 {
-                        out_q[0] = sym0 as u32;
-                        out_q[1] = sym1 as u32;
-                        out_q[2] = sym2 as u32;
-                        out_q[3] = sym3 as u32;
-                    } else {
-                        out_q[0] = CLASS_BASE[sym0] + br.read_bits(CLASS_EXTRA_BITS[sym0])?;
-                        out_q[1] = CLASS_BASE[sym1] + br.read_bits(CLASS_EXTRA_BITS[sym1])?;
-                        out_q[2] = CLASS_BASE[sym2] + br.read_bits(CLASS_EXTRA_BITS[sym2])?;
-                        out_q[3] = CLASS_BASE[sym3] + br.read_bits(CLASS_EXTRA_BITS[sym3])?;
-                    }
-                    q += 1;
-                }
-
-                *st = [s0, s1, s2, s3];
-                let tail_base = full_quads * 4;
-                for lane in 0..(take & 3) {
-                    let e = lut[(st[lane] & PROB_MASK) as usize];
+                for (lane, slot) in tail_dst.iter_mut().enumerate() {
+                    let e = lut_ref[(st[lane] & PROB_MASK) as usize];
                     st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
                     if st[lane] < RANS_L {
-                        st[lane] = (st[lane] << 16) | read_word(words, &mut wp)?;
+                        st[lane] = (st[lane] << 16) | read_word(words_slice, &mut wp)?;
                     }
                     let sym = (e & 0xFF) as usize;
-                    dst[tail_base + lane] = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
+                    *slot = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
+                }
+                *wpos = wp;
+                Ok(take)
+            }
+        }
+    }
+
+    /// Decode up to `dst.len()` signed `i32` residuals directly using a pre-unzigzagged LUT.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn decode_chunk_i32(&mut self, dst: &mut [i32]) -> Result<usize, DepthError> {
+        let take = dst.len().min(self.remaining);
+        if take == 0 {
+            return Ok(0);
+        }
+        debug_assert!(take == self.remaining || (take & 3) == 0);
+        self.remaining -= take;
+
+        match &mut self.kind {
+            RansDecKind::Empty => Ok(0),
+            RansDecKind::Const { base, nbits, br } => {
+                if *nbits == 0 {
+                    dst[..take].fill(zigzag_decode_u32(*base));
+                } else {
+                    for slot in &mut dst[..take] {
+                        *slot = zigzag_decode_u32(*base + br.read_bits(*nbits)?);
+                    }
+                }
+                Ok(take)
+            }
+            RansDecKind::Rans4 {
+                lut,
+                lut_signed,
+                words,
+                wpos,
+                st,
+                br,
+            } => {
+                if !*lut_signed {
+                    convert_lut_to_signed(lut);
+                    *lut_signed = true;
+                }
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
+                let words_slice: &[u8] = words;
+                let full_len = take & !3;
+                let (quads_dst, tail_dst) = dst[..take].split_at_mut(full_len);
+                if !quads_dst.is_empty() {
+                    decode_rans4_quads_i32(lut_ref, words_slice, wpos, st, br, quads_dst)?;
+                }
+
+                let mut wp = *wpos;
+                for (lane, slot) in tail_dst.iter_mut().enumerate() {
+                    let e = lut_ref[(st[lane] & PROB_MASK) as usize];
+                    st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
+                    if st[lane] < RANS_L {
+                        st[lane] = (st[lane] << 16) | read_word(words_slice, &mut wp)?;
+                    }
+                    *slot = if (e & LUT_SLOW_BIT) == 0 {
+                        (e as i8) as i32
+                    } else {
+                        let sym = (e & 0xFF) as usize;
+                        zigzag_decode_u32(CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?)
+                    };
                 }
                 *wpos = wp;
                 Ok(take)
@@ -738,10 +1296,28 @@ pub(crate) fn encode_rans_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     if bytes.is_empty() {
         return;
     }
-    encode_syms_rans4::<BYTE_ALPHABET>(bytes, &[], out);
+    let mut c0 = [0u32; BYTE_ALPHABET];
+    let mut c1 = [0u32; BYTE_ALPHABET];
+    let mut c2 = [0u32; BYTE_ALPHABET];
+    let mut c3 = [0u32; BYTE_ALPHABET];
+    let full_len = bytes.len() & !3;
+    for q in bytes[..full_len].chunks_exact(4) {
+        c0[q[0] as usize] += 1;
+        c1[q[1] as usize] += 1;
+        c2[q[2] as usize] += 1;
+        c3[q[3] as usize] += 1;
+    }
+    for &b in &bytes[full_len..] {
+        c0[b as usize] += 1;
+    }
+    for s in 0..BYTE_ALPHABET {
+        c0[s] += c1[s] + c2[s] + c3[s];
+    }
+    encode_syms_rans4_with_counts::<BYTE_ALPHABET>(bytes, &c0, &[], out);
 }
 
 /// Decode `count` bytes from a 4-way Recoil rANS byte stream (with branchless renorm).
+#[inline(never)]
 pub(crate) fn decode_rans_bytes(
     input: &[u8],
     count: usize,
@@ -793,100 +1369,28 @@ pub(crate) fn decode_rans_bytes(
         .checked_mul(2)
         .ok_or(DepthError::CorruptStream("rANS word count overflow"))?;
     if pos.checked_add(word_bytes) != Some(input.len()) {
-        return Err(DepthError::CorruptStream("rANS byte stream length mismatch"));
+        return Err(DepthError::CorruptStream(
+            "rANS byte stream length mismatch",
+        ));
     }
 
     let words = &input[pos..];
-    let wlen = words.len();
     let mut wpos = 0usize;
     out.resize(count, 0);
 
-    let full_quads = count / 4;
-    let mut s0 = st[0];
-    let mut s1 = st[1];
-    let mut s2 = st[2];
-    let mut s3 = st[3];
-    let mut q = 0usize;
-
-    while q < full_quads && wpos + 8 <= wlen {
-        let e0 = lut[(s0 & PROB_MASK) as usize];
-        let e1 = lut[(s1 & PROB_MASK) as usize];
-        let e2 = lut[(s2 & PROB_MASK) as usize];
-        let e3 = lut[(s3 & PROB_MASK) as usize];
-
-        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
-        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
-        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
-        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
-
-        let raw64 = u64::from_le_bytes(words[wpos..wpos + 8].try_into().unwrap());
-        let n0 = usize::from(s0 < RANS_L);
-        let n1 = usize::from(s1 < RANS_L);
-        let n2 = usize::from(s2 < RANS_L);
-        let n3 = usize::from(s3 < RANS_L);
-
-        let w0 = (raw64 & 0xFFFF) as u32;
-        let w1 = ((raw64 >> (n0 << 4)) & 0xFFFF) as u32;
-        let n01 = n0 + n1;
-        let w2 = ((raw64 >> (n01 << 4)) & 0xFFFF) as u32;
-        let n012 = n01 + n2;
-        let w3 = ((raw64 >> (n012 << 4)) & 0xFFFF) as u32;
-
-        s0 = if n0 != 0 { (s0 << 16) | w0 } else { s0 };
-        s1 = if n1 != 0 { (s1 << 16) | w1 } else { s1 };
-        s2 = if n2 != 0 { (s2 << 16) | w2 } else { s2 };
-        s3 = if n3 != 0 { (s3 << 16) | w3 } else { s3 };
-        wpos += (n012 + n3) << 1;
-
-        let dst_q = &mut out[q * 4..q * 4 + 4];
-        dst_q[0] = (e0 & 0xFF) as u8;
-        dst_q[1] = (e1 & 0xFF) as u8;
-        dst_q[2] = (e2 & 0xFF) as u8;
-        dst_q[3] = (e3 & 0xFF) as u8;
-        q += 1;
+    let full_len = count & !3;
+    let (quads_dst, tail_dst) = out[..count].split_at_mut(full_len);
+    if !quads_dst.is_empty() {
+        decode_rans4_quads_bytes(&lut, words, &mut wpos, &mut st, quads_dst)?;
     }
 
-    while q < full_quads {
-        let e0 = lut[(s0 & PROB_MASK) as usize];
-        let e1 = lut[(s1 & PROB_MASK) as usize];
-        let e2 = lut[(s2 & PROB_MASK) as usize];
-        let e3 = lut[(s3 & PROB_MASK) as usize];
-
-        s0 = (s0 >> PROB_BITS) * ((e0 >> 8) & PROB_MASK) + (e0 >> 20);
-        s1 = (s1 >> PROB_BITS) * ((e1 >> 8) & PROB_MASK) + (e1 >> 20);
-        s2 = (s2 >> PROB_BITS) * ((e2 >> 8) & PROB_MASK) + (e2 >> 20);
-        s3 = (s3 >> PROB_BITS) * ((e3 >> 8) & PROB_MASK) + (e3 >> 20);
-
-        if s0 < RANS_L {
-            s0 = (s0 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s1 < RANS_L {
-            s1 = (s1 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s2 < RANS_L {
-            s2 = (s2 << 16) | read_word(words, &mut wpos)?;
-        }
-        if s3 < RANS_L {
-            s3 = (s3 << 16) | read_word(words, &mut wpos)?;
-        }
-
-        let dst_q = &mut out[q * 4..q * 4 + 4];
-        dst_q[0] = (e0 & 0xFF) as u8;
-        dst_q[1] = (e1 & 0xFF) as u8;
-        dst_q[2] = (e2 & 0xFF) as u8;
-        dst_q[3] = (e3 & 0xFF) as u8;
-        q += 1;
-    }
-
-    st = [s0, s1, s2, s3];
-    let tail_base = full_quads * 4;
-    for lane in 0..(count & 3) {
+    for (lane, slot) in tail_dst.iter_mut().enumerate() {
         let e = lut[(st[lane] & PROB_MASK) as usize];
         st[lane] = (st[lane] >> PROB_BITS) * ((e >> 8) & PROB_MASK) + (e >> 20);
         if st[lane] < RANS_L {
             st[lane] = (st[lane] << 16) | read_word(words, &mut wpos)?;
         }
-        out[tail_base + lane] = (e & 0xFF) as u8;
+        *slot = e as u8;
     }
 
     if wpos != words.len() {
@@ -902,8 +1406,8 @@ pub(crate) fn decode_rans_bytes(
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn zigzag_class_bijection() {
@@ -919,7 +1423,7 @@ mod tests {
     #[test]
     fn reciprocal_division_exact_across_boundaries() {
         for f in 1..PROB_SCALE {
-            let rcp = (1u64 << 44).div_ceil(f as u64);
+            let e = EncSym::new(f as u16, 0);
             let x_max = f << (32 - PROB_BITS);
             for &x in &[
                 0u32,
@@ -932,8 +1436,12 @@ mod tests {
                 x_max - f - 1,
             ] {
                 if x < x_max {
-                    let q = ((x as u128 * rcp as u128) >> 44) as u32;
+                    let t = (x as u64 * e.rcp32 as u64) >> 32;
+                    let q = ((x as u64 + t) >> e.shift) as u32;
                     assert_eq!(q, x / f, "f={f} x={x}");
+                    let next = rans_encode_update(x, &e);
+                    let expected = ((x / f) << PROB_BITS) + (x % f);
+                    assert_eq!(next, expected, "next_state f={f} x={x}");
                 }
             }
         }
@@ -942,7 +1450,7 @@ mod tests {
     #[test]
     fn rans_residuals_roundtrip_mixed_and_constant() {
         let mut data = Vec::new();
-        for i in 0..2000u32 {
+        for i in 0..2003u32 {
             let v = match i % 10 {
                 0..=5 => i % 4,
                 6 => 63,
@@ -973,10 +1481,61 @@ mod tests {
         streamer.finish().unwrap();
         assert_eq!(streamed, data);
 
+        // Verify pre-unzigzagged `decode_chunk_i32` matches `zigzag_decode_u32` identically.
+        let expected_i32: Vec<i32> = data.iter().map(|&v| zigzag_decode_u32(v)).collect();
+        let mut streamer_i32 = RansResidualDecoder::new(&enc, data.len(), &mut lut).unwrap();
+        let mut streamed_i32 = Vec::new();
+        let mut buf_i32 = [0i32; 128];
+        loop {
+            let n = streamer_i32.decode_chunk_i32(&mut buf_i32).unwrap();
+            if n == 0 {
+                break;
+            }
+            streamed_i32.extend_from_slice(&buf_i32[..n]);
+        }
+        streamer_i32.finish().unwrap();
+        assert_eq!(streamed_i32, expected_i32);
+
+        // Verify alternating `decode_chunk_i32` and `decode_chunk` on the same decoder.
+        let mut mixed = RansResidualDecoder::new(&enc, data.len(), &mut lut).unwrap();
+        let mut first = [0i32; 128];
+        let n1 = mixed.decode_chunk_i32(&mut first).unwrap();
+        assert_eq!(n1, 128);
+        assert_eq!(&first[..], &expected_i32[..128]);
+        let mut rest = vec![0u32; data.len() - 128];
+        let n2 = mixed.decode_chunk(&mut rest).unwrap();
+        assert_eq!(n2, data.len() - 128);
+        assert_eq!(&rest[..], &data[128..]);
+        mixed.finish().unwrap();
+
         let constant = vec![12345u32; 77];
         enc.clear();
         encode_rans_residuals(&constant, &mut enc);
         decode_rans_residuals(&enc, constant.len(), &mut dec).unwrap();
         assert_eq!(dec, constant);
+
+        let mut const_dec = RansResidualDecoder::new(&enc, constant.len(), &mut lut).unwrap();
+        let mut const_i32 = vec![0i32; constant.len()];
+        assert_eq!(const_dec.decode_chunk_i32(&mut const_i32).unwrap(), 77);
+        const_dec.finish().unwrap();
+        assert!(const_i32.iter().all(|&x| x == zigzag_decode_u32(12345)));
+    }
+
+    #[test]
+    fn rans_bytes_roundtrip_edge_lengths() {
+        for &len in &[0usize, 1, 2, 3, 4, 5, 7, 15, 255, 256, 257, 1029] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| match i % 5 {
+                    0..=2 => 0xFF,
+                    3 => 0x00,
+                    _ => (i as u8).wrapping_mul(37),
+                })
+                .collect();
+            let mut enc = Vec::new();
+            encode_rans_bytes(&data, &mut enc);
+            let mut dec = Vec::new();
+            decode_rans_bytes(&enc, len, &mut dec).unwrap();
+            assert_eq!(dec, data, "len={len}");
+        }
     }
 }
