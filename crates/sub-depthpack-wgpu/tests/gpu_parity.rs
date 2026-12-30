@@ -867,23 +867,59 @@ fn gpu_detects_oor_samples_mismatched_quant_step_and_unproject_limits() {
         vec![65_535]
     );
 
-    // 2. F12: Mismatched or zero `quant_step` rejected cleanly.
-    let mut frame0 = prep_ok.clone();
-    let mut frame1 = prep_ok.clone();
-    frame1.quant_step = 2;
+    // 2. F12: Mismatched `quant_step` across frames in a sequence is rejected cleanly
+    //    (using legitimately prepared frames since `PreparedGpuFrame` fields are encapsulated).
+    let sdp_q2 = encode_frame(
+        &DepthSpec::new(1, 1),
+        &[65_535],
+        &EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 2,
+            keyframe_interval: 1,
+        },
+    )
+    .unwrap();
+    let prep_q2 = prepare_pfor_frame(&sdp_q2, 0).unwrap();
+    assert_eq!(prep_ok.quant_step(), 1);
+    assert_eq!(prep_q2.quant_step(), 2);
     assert!(matches!(
-        pipeline.upload_sequence(&device, &[frame0.clone(), frame1], GpuOutputFormat::PackedU16),
+        pipeline.upload_sequence(&device, &[prep_ok.clone(), prep_q2], GpuOutputFormat::PackedU16),
         Err(GpuDecodeError::InvalidInput(_))
     ));
-    frame0.quant_step = 0;
-    assert!(matches!(
-        pipeline.decode_to_buffer(&device, &queue, &frame0, GpuOutputFormat::PackedU16),
-        Err(GpuDecodeError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        pipeline.upload_sequence(&device, &[frame0], GpuOutputFormat::PackedU16),
-        Err(GpuDecodeError::InvalidInput(_))
-    ));
+    // Verify `SdpGpuPipeline::try_new` succeeds on a baseline WebGPU device (>= 8 storage buffers)
+    // and cleanly rejects a device limited to < 8 storage buffers per shader stage.
+    assert!(SdpGpuPipeline::try_new(&device).is_ok());
+    {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        if let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        })) {
+            let low_limits = wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 7,
+                ..wgpu::Limits::default()
+            };
+            if let Ok((low_dev, _low_q)) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("sdp-low-storage-limit-test"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: low_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )) {
+                assert!(matches!(
+                    SdpGpuPipeline::try_new(&low_dev),
+                    Err(GpuDecodeError::InvalidInput(_))
+                ));
+            }
+        }
+    }
 
     // 3. F11 + Grok #1: Unproject dimensions, overflow, buffer size, and usage validation.
     let intr = PinholeIntrinsics::from_depth_spec(&DepthSpec::new(4, 4), 10.0, 10.0, 2.0, 2.0);

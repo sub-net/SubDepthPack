@@ -66,6 +66,7 @@ const HDR_HAS_EXC: u8 = 0x20;
 const FRAME_FLAGS_MASK: u8 =
     FLAG_IS_P_FRAME | FLAG_ALL_VALID | FLAG_USES_MED_2D | FLAG_USES_RECOIL_RANS;
 const MAX_WG_PER_DIM: u32 = 65_535;
+const MIN_REQUIRED_STORAGE_BUFFERS: u32 = 8;
 const DEQUANT_WG_SIZE: u32 = 256;
 const POINTS_WG_SIZE: u32 = 256;
 const MAX_PATCHED_ZIGZAG: u64 = 131_070;
@@ -351,33 +352,97 @@ const _: () = {
 ///
 /// Built by [`prepare_pfor_frame`] or [`prepare_pfor_sequence`] with an `O(blocks)` header
 /// scan — zero BP128 payload unpacking or scanline reconstruction occurs on the CPU.
+///
+/// Fields are encapsulated behind read-only getters so validated PFOR block descriptors,
+/// exception index uniqueness, and `DepthSpec` bounds cannot be mutated after preparation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedGpuFrame {
-    pub spec: DepthSpec,
-    pub frame_idx: u32,
-    pub is_p_frame: bool,
-    pub all_valid: bool,
-    pub valid_count: u32,
-    pub quant_step: u16,
-    /// Compressed SIMD-PFOR residual payload packed into little-endian `u32` words
-    /// (with two trailing zero words for branch-free unaligned GPU reads).
-    pub payload_words: Vec<u32>,
-    /// Original compressed SIMD-PFOR residual payload length in bytes.
-    pub payload_byte_len: usize,
-    /// Per-block GPU descriptors (`ceil(valid_count / 128)` blocks).
-    pub blocks: Vec<PforBlockDesc>,
-    /// Unpacked LSB-first zero-bitmask packed into little-endian `u32` words
-    /// (empty when `all_valid == true`).
-    pub mask_words: Vec<u32>,
-    /// Per-scanline metadata (`spec.height` entries).
-    pub row_meta: Vec<GpuRowMeta>,
+    spec: DepthSpec,
+    frame_idx: u32,
+    is_p_frame: bool,
+    all_valid: bool,
+    valid_count: u32,
+    quant_step: u16,
+    payload_words: Vec<u32>,
+    payload_byte_len: usize,
+    blocks: Vec<PforBlockDesc>,
+    mask_words: Vec<u32>,
+    row_meta: Vec<GpuRowMeta>,
 }
 
 impl PreparedGpuFrame {
-    /// Total pixel count (`width * height`).
+    /// Frame geometry and physical unit metadata.
+    #[inline]
+    pub const fn spec(&self) -> DepthSpec {
+        self.spec
+    }
+
+    /// Zero-based frame index within the source `SDP1` container.
+    #[inline]
+    pub const fn frame_idx(&self) -> u32 {
+        self.frame_idx
+    }
+
+    /// Whether this frame uses adaptive temporal prediction against the previous frame.
+    #[inline]
+    pub const fn is_p_frame(&self) -> bool {
+        self.is_p_frame
+    }
+
+    /// Whether every pixel in this frame is valid (no zero-bitmask payload).
+    #[inline]
+    pub const fn all_valid(&self) -> bool {
+        self.all_valid
+    }
+
+    /// Number of valid pixels encoded in this frame.
+    #[inline]
+    pub const fn valid_count(&self) -> u32 {
+        self.valid_count
+    }
+
+    /// Quantization step (`>= 1`; `1` means lossless).
+    #[inline]
+    pub const fn quant_step(&self) -> u16 {
+        self.quant_step
+    }
+
+    /// Compressed SIMD-PFOR residual payload packed into little-endian `u32` words
+    /// (with two trailing zero words for branch-free unaligned GPU reads).
+    #[inline]
+    pub fn payload_words(&self) -> &[u32] {
+        &self.payload_words
+    }
+
+    /// Original compressed SIMD-PFOR residual payload length in bytes.
+    #[inline]
+    pub const fn payload_byte_len(&self) -> usize {
+        self.payload_byte_len
+    }
+
+    /// Validated per-block GPU descriptors (`ceil(valid_count / 128)` blocks).
+    #[inline]
+    pub fn blocks(&self) -> &[PforBlockDesc] {
+        &self.blocks
+    }
+
+    /// Unpacked LSB-first zero-bitmask packed into little-endian `u32` words
+    /// (empty when `all_valid() == true`).
+    #[inline]
+    pub fn mask_words(&self) -> &[u32] {
+        &self.mask_words
+    }
+
+    /// Per-scanline GPU reconstruction metadata (`spec().height` entries).
+    #[inline]
+    pub fn row_meta(&self) -> &[GpuRowMeta] {
+        &self.row_meta
+    }
+
+    /// Total pixel count (`width * height`, guaranteed `<= MAX_PIXELS_PER_FRAME`).
     #[inline]
     pub const fn pixel_count(&self) -> usize {
-        (self.spec.width as usize) * (self.spec.height as usize)
+        (self.spec.width as usize).saturating_mul(self.spec.height as usize)
     }
 
     /// Number of `u32` words in a packed `u16` output buffer (`ceil(width * height / 2)`).
@@ -793,7 +858,12 @@ fn compute_dispatch_2d_checked(
     let max_dim = device
         .limits()
         .max_compute_workgroups_per_dimension
-        .clamp(1, MAX_WG_PER_DIM);
+        .min(MAX_WG_PER_DIM);
+    if max_dim == 0 {
+        return Err(GpuDecodeError::InvalidInput(
+            "device max_compute_workgroups_per_dimension is zero",
+        ));
+    }
     let total = workgroups.max(1);
     let wg_x = total.min(max_dim);
     let wg_y = total.div_ceil(wg_x);
@@ -1004,6 +1074,10 @@ impl UploadedGpuSequence {
 /// Reusable `wgpu` compute pipeline for decoding `SDP1` `SIMD_PFOR + HORIZ_DELTA` frames
 /// directly into GPU-resident VRAM storage buffers and optionally unprojecting them into
 /// 3D point clouds.
+///
+/// Requires WebGPU 1.0 baseline `max_storage_buffers_per_shader_stage >= 8`. All methods on
+/// `&self` are stateless with respect to per-decode GPU status buffers and safe to invoke
+/// concurrently without cross-call status races.
 pub struct SdpGpuPipeline {
     bp128_bgl: wgpu::BindGroupLayout,
     bp128_pipeline: wgpu::ComputePipeline,
@@ -1013,7 +1087,6 @@ pub struct SdpGpuPipeline {
     dequant_pipeline: wgpu::ComputePipeline,
     points_bgl: wgpu::BindGroupLayout,
     points_pipeline: wgpu::ComputePipeline,
-    last_status_buf: wgpu::Buffer,
     dummy_ro_u32_buf: wgpu::Buffer,
     dummy_ro_f32_buf: wgpu::Buffer,
     dummy_rw_meta_buf: wgpu::Buffer,
@@ -1023,7 +1096,26 @@ pub struct SdpGpuPipeline {
 
 impl SdpGpuPipeline {
     /// Compile the bundled WGSL compute shaders and create reusable compute pipelines.
+    ///
+    /// # Panics
+    /// Panics if `device.limits().max_storage_buffers_per_shader_stage < 8` (below the
+    /// WebGPU 1.0 baseline default). Use [`Self::try_new`] for fallible initialization.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::try_new(device).expect(
+            "SdpGpuPipeline requires WebGPU baseline max_storage_buffers_per_shader_stage >= 8",
+        )
+    }
+
+    /// Fallible version of [`Self::new`] that checks required device limits
+    /// (`max_storage_buffers_per_shader_stage >= 8`) before creating bind group layouts
+    /// and compute pipelines.
+    pub fn try_new(device: &wgpu::Device) -> Result<Self, GpuDecodeError> {
+        if device.limits().max_storage_buffers_per_shader_stage < MIN_REQUIRED_STORAGE_BUFFERS {
+            return Err(GpuDecodeError::InvalidInput(
+                "device requires max_storage_buffers_per_shader_stage >= 8",
+            ));
+        }
+
         let bp128_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdp-bp128-bgl"),
             entries: &[
@@ -1282,12 +1374,6 @@ impl SdpGpuPipeline {
             cache: None,
         });
 
-        let last_status_buf = create_empty_buffer(
-            device,
-            "sdp-last-status",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            4,
-        );
         let dummy_ro_u32_buf = create_init_buffer(
             device,
             "sdp-dummy-ro-u32",
@@ -1319,7 +1405,7 @@ impl SdpGpuPipeline {
             &0f32.to_le_bytes(),
         );
 
-        Self {
+        Ok(Self {
             bp128_bgl,
             bp128_pipeline,
             horiz_bgl,
@@ -1328,33 +1414,12 @@ impl SdpGpuPipeline {
             dequant_pipeline,
             points_bgl,
             points_pipeline,
-            last_status_buf,
             dummy_ro_u32_buf,
             dummy_ro_f32_buf,
             dummy_rw_meta_buf,
             dummy_rw_u32_buf,
             dummy_rw_f32_buf,
-        }
-    }
-
-    /// Borrow the 4-byte GPU status buffer populated by the most recent
-    /// [`Self::decode_to_buffer`] or [`Self::decode_sequence_to_buffers`] submission.
-    #[inline]
-    pub fn status_buffer(&self) -> &wgpu::Buffer {
-        &self.last_status_buf
-    }
-
-    /// Synchronously inspect the GPU status flag written by the most recent
-    /// [`Self::decode_to_buffer`] or [`Self::decode_sequence_to_buffers`] submission, returning
-    /// `Err(GpuDecodeError::Depth(DepthError::CorruptStream(_)))` if any valid sample
-    /// reconstructed outside `0..=65535`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn check_last_status(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Result<(), GpuDecodeError> {
-        check_status_buffer(device, queue, &self.last_status_buf)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1634,12 +1699,16 @@ impl SdpGpuPipeline {
         validate_storage_binding_size(device, res_bytes)?;
 
         let reconstruct_wg = compute_dispatch_2d_checked(device, first_spec.height)?;
-        let dequant_wg = compute_dispatch_2d_checked(
-            device,
-            (frames[0].packed_u16_words() as u32)
-                .div_ceil(DEQUANT_WG_SIZE)
-                .max(1),
-        )?;
+        let dequant_wg = if first_quant_step > 1 {
+            compute_dispatch_2d_checked(
+                device,
+                (frames[0].packed_u16_words() as u32)
+                    .div_ceil(DEQUANT_WG_SIZE)
+                    .max(1),
+            )?
+        } else {
+            (0, 0)
+        };
 
         let out_usage =
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
@@ -2266,8 +2335,9 @@ impl SdpGpuPipeline {
     /// readback.
     ///
     /// Returned buffer usage includes `STORAGE | COPY_SRC | COPY_DST` for direct consumption
-    /// by visualization or perception shaders. Call [`Self::check_last_status`] (or use
-    /// [`Self::decode_to_u16_checked`]) to verify no reconstructed pixel fell outside `0..=65535`.
+    /// by visualization or perception shaders. Use [`Self::decode_to_u16_checked`] or
+    /// [`Self::upload_sequence`] + [`UploadedGpuSequence::check_status`] when host-side
+    /// out-of-range sample verification is required.
     pub fn decode_to_buffer(
         &self,
         device: &wgpu::Device,
@@ -2325,6 +2395,12 @@ impl SdpGpuPipeline {
             wgpu::BufferUsages::STORAGE,
             res_bytes,
         );
+        let status_buf = create_empty_buffer(
+            device,
+            "sdp-frame-status",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            4,
+        );
         let cur_mask_buf = if frame.all_valid {
             None
         } else {
@@ -2346,7 +2422,7 @@ impl SdpGpuPipeline {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sdp-decode-single-frame"),
         });
-        encoder.clear_buffer(&self.last_status_buf, 0, None);
+        encoder.clear_buffer(&status_buf, 0, None);
         self.encode_frame_passes(
             device,
             &mut encoder,
@@ -2358,7 +2434,7 @@ impl SdpGpuPipeline {
             &residuals_buf,
             &out_u16_buf,
             out_f32_buf.as_ref().unwrap_or(&self.dummy_rw_f32_buf),
-            &self.last_status_buf,
+            &status_buf,
             frame.quant_step,
             matches!(format, GpuOutputFormat::MetricF32),
         )?;
@@ -2370,9 +2446,11 @@ impl SdpGpuPipeline {
         })
     }
 
-    /// Decode a single prepared I-frame on GPU, check the GPU out-of-range status flag, and
-    /// read back the decoded `Vec<u16>`. Returns `Err(GpuDecodeError::Depth(DepthError::CorruptStream(_)))`
-    /// if any valid pixel reconstructed outside `0..=65535`.
+    /// Decode a single prepared I-frame on GPU, check its dedicated per-call GPU out-of-range
+    /// status flag, and read back the decoded `Vec<u16>` in a single GPU submission.
+    ///
+    /// Returns `Err(GpuDecodeError::Depth(DepthError::CorruptStream(_)))` if any valid pixel
+    /// reconstructed outside `0..=65535`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decode_to_u16_checked(
         &self,
@@ -2380,9 +2458,142 @@ impl SdpGpuPipeline {
         queue: &wgpu::Queue,
         frame: &PreparedGpuFrame,
     ) -> Result<Vec<u16>, GpuDecodeError> {
-        let buf = self.decode_to_buffer(device, queue, frame, GpuOutputFormat::PackedU16)?;
-        self.check_last_status(device, queue)?;
-        readback_u16_buffer(device, queue, &buf, frame.pixel_count())
+        let pixel_count = frame.spec.validate()?;
+        if frame.quant_step == 0 {
+            return Err(GpuDecodeError::InvalidInput("quant_step must be nonzero"));
+        }
+        if frame.is_p_frame {
+            return Err(GpuDecodeError::MissingReferenceFrame);
+        }
+        if frame.row_meta.len() != frame.spec.height as usize {
+            return Err(GpuDecodeError::InvalidInput(
+                "row_meta length does not match frame height",
+            ));
+        }
+        if frame.valid_count as usize > pixel_count {
+            return Err(GpuDecodeError::InvalidInput(
+                "valid_count exceeds frame pixel count",
+            ));
+        }
+
+        let u16_bytes = (pixel_count as u64)
+            .div_ceil(2)
+            .checked_mul(4)
+            .ok_or(GpuDecodeError::InvalidInput("u16 buffer size overflow"))?;
+        let res_bytes = (frame.valid_count as u64)
+            .checked_mul(4)
+            .ok_or(GpuDecodeError::InvalidInput("residuals buffer size overflow"))?
+            .max(4);
+        validate_storage_binding_size(device, u16_bytes)?;
+        validate_storage_binding_size(device, res_bytes)?;
+        if !frame.all_valid {
+            let mask_bytes = (frame.mask_words.len() as u64)
+                .checked_mul(4)
+                .ok_or(GpuDecodeError::InvalidInput("mask buffer size overflow"))?
+                .max(4);
+            validate_storage_binding_size(device, mask_bytes)?;
+        }
+
+        let out_usage =
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let residuals_buf = create_empty_buffer(
+            device,
+            "sdp-checked-residuals",
+            wgpu::BufferUsages::STORAGE,
+            res_bytes,
+        );
+        let status_buf = create_empty_buffer(
+            device,
+            "sdp-checked-status",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            4,
+        );
+        let cur_mask_buf = if frame.all_valid {
+            None
+        } else {
+            Some(create_init_buffer(
+                device,
+                "sdp-checked-cur-mask",
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(&frame.mask_words),
+            ))
+        };
+        let out_u16_buf = create_empty_buffer(device, "sdp-checked-out-u16", out_usage, u16_bytes);
+        let staging_u16 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdp-checked-staging-u16"),
+            size: u16_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging_status = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdp-checked-staging-status"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdp-decode-single-checked"),
+        });
+        encoder.clear_buffer(&status_buf, 0, None);
+        self.encode_frame_passes(
+            device,
+            &mut encoder,
+            frame,
+            None,
+            None,
+            true,
+            cur_mask_buf.as_ref().unwrap_or(&self.dummy_ro_u32_buf),
+            &residuals_buf,
+            &out_u16_buf,
+            &self.dummy_rw_f32_buf,
+            &status_buf,
+            frame.quant_step,
+            false,
+        )?;
+        encoder.copy_buffer_to_buffer(&out_u16_buf, 0, &staging_u16, 0, u16_bytes);
+        encoder.copy_buffer_to_buffer(&status_buf, 0, &staging_status, 0, 4);
+        queue.submit(Some(encoder.finish()));
+
+        let status_slice = staging_status.slice(..);
+        let data_slice = staging_u16.slice(..);
+        let (st_tx, st_rx) = std::sync::mpsc::channel();
+        let (dt_tx, dt_rx) = std::sync::mpsc::channel();
+        status_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = st_tx.send(res);
+        });
+        data_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = dt_tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        st_rx
+            .recv()
+            .map_err(|_| GpuDecodeError::ReadbackFailed("status staging map callback dropped"))?
+            .map_err(|_| GpuDecodeError::ReadbackFailed("status staging buffer map failed"))?;
+        dt_rx
+            .recv()
+            .map_err(|_| GpuDecodeError::ReadbackFailed("u16 staging map callback dropped"))?
+            .map_err(|_| GpuDecodeError::ReadbackFailed("u16 staging buffer map failed"))?;
+
+        let st_bytes = status_slice.get_mapped_range();
+        let status_flags = u32::from_le_bytes([st_bytes[0], st_bytes[1], st_bytes[2], st_bytes[3]]);
+        drop(st_bytes);
+        staging_status.unmap();
+        if (status_flags & STATUS_FLAG_OOR) != 0 {
+            staging_u16.unmap();
+            return Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+                "reconstructed sample out of u16 range",
+            )));
+        }
+
+        let data = data_slice.get_mapped_range();
+        let mut out = Vec::with_capacity(pixel_count);
+        for chunk in data.chunks_exact(2).take(pixel_count) {
+            out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        drop(data);
+        staging_u16.unmap();
+        Ok(out)
     }
 
     /// Decode an entire prepared I+P frame sequence chained in VRAM inside a single GPU command
@@ -2398,17 +2609,12 @@ impl SdpGpuPipeline {
             return Ok(Vec::new());
         }
         let uploaded = self.upload_sequence(device, frames, format)?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sdp-decode-sequence"),
-        });
-        self.encode_uploaded_sequence(&mut encoder, &uploaded);
-        encoder.copy_buffer_to_buffer(&uploaded.status_buf, 0, &self.last_status_buf, 0, 4);
-        queue.submit(Some(encoder.finish()));
+        self.dispatch_uploaded_sequence(device, queue, &uploaded);
         Ok(uploaded.into_output_buffers())
     }
 
-    /// Decode a prepared I+P sequence on GPU, check the GPU out-of-range status flag, and
-    /// read back every frame's `Vec<u16>` in a single batched staging transfer.
+    /// Decode a prepared I+P sequence on GPU, check its dedicated per-sequence GPU out-of-range
+    /// status flag, and read back every frame's `Vec<u16>` in a single GPU submission.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decode_sequence_to_u16_checked(
         &self,
@@ -2419,10 +2625,95 @@ impl SdpGpuPipeline {
         if frames.is_empty() {
             return Ok(Vec::new());
         }
-        let pixel_count = frames[0].pixel_count();
-        let bufs = self.decode_sequence_to_buffers(device, queue, frames, GpuOutputFormat::PackedU16)?;
-        self.check_last_status(device, queue)?;
-        readback_u16_buffers(device, queue, &bufs, pixel_count)
+        let pixel_count = frames[0].spec.validate()?;
+        let frame_bytes = (pixel_count as u64)
+            .div_ceil(2)
+            .checked_mul(4)
+            .ok_or(GpuDecodeError::InvalidInput("batched readback frame size overflow"))?;
+        let total_bytes = frame_bytes
+            .checked_mul(frames.len() as u64)
+            .ok_or(GpuDecodeError::InvalidInput("batched readback size overflow"))?;
+        if total_bytes > device.limits().max_buffer_size {
+            return Err(GpuDecodeError::InvalidInput(
+                "batched readback exceeds device max_buffer_size",
+            ));
+        }
+
+        let uploaded = self.upload_sequence(device, frames, GpuOutputFormat::PackedU16)?;
+        let staging_u16 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdp-checked-seq-staging-u16"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging_status = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdp-checked-seq-staging-status"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdp-decode-sequence-checked"),
+        });
+        self.encode_uploaded_sequence(&mut encoder, &uploaded);
+        for (i, buf) in uploaded.out_buffers.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(
+                buf,
+                0,
+                &staging_u16,
+                i as u64 * frame_bytes,
+                frame_bytes,
+            );
+        }
+        encoder.copy_buffer_to_buffer(&uploaded.status_buf, 0, &staging_status, 0, 4);
+        queue.submit(Some(encoder.finish()));
+
+        let status_slice = staging_status.slice(..);
+        let data_slice = staging_u16.slice(..);
+        let (st_tx, st_rx) = std::sync::mpsc::channel();
+        let (dt_tx, dt_rx) = std::sync::mpsc::channel();
+        status_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = st_tx.send(res);
+        });
+        data_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = dt_tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        st_rx
+            .recv()
+            .map_err(|_| GpuDecodeError::ReadbackFailed("status staging map callback dropped"))?
+            .map_err(|_| GpuDecodeError::ReadbackFailed("status staging buffer map failed"))?;
+        dt_rx
+            .recv()
+            .map_err(|_| GpuDecodeError::ReadbackFailed("u16 staging map callback dropped"))?
+            .map_err(|_| GpuDecodeError::ReadbackFailed("u16 staging buffer map failed"))?;
+
+        let st_bytes = status_slice.get_mapped_range();
+        let status_flags = u32::from_le_bytes([st_bytes[0], st_bytes[1], st_bytes[2], st_bytes[3]]);
+        drop(st_bytes);
+        staging_status.unmap();
+        if (status_flags & STATUS_FLAG_OOR) != 0 {
+            staging_u16.unmap();
+            return Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+                "reconstructed sample out of u16 range",
+            )));
+        }
+
+        let data = data_slice.get_mapped_range();
+        let stride = frame_bytes as usize;
+        let mut out_frames = Vec::with_capacity(frames.len());
+        for i in 0..frames.len() {
+            let slice_bytes = &data[i * stride..(i + 1) * stride];
+            let mut out = Vec::with_capacity(pixel_count);
+            for chunk in slice_bytes.chunks_exact(2).take(pixel_count) {
+                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            out_frames.push(out);
+        }
+        drop(data);
+        staging_u16.unmap();
+        Ok(out_frames)
     }
 
     /// Convenience helper: parse `sdp` via [`prepare_pfor_sequence`] and decode every frame

@@ -90,26 +90,26 @@ fn prepare_pfor_frame_validates_blocks_exceptions_masks_and_non_mult_128_widths(
     let sdp = encode_frame(&spec, &pixels, &opts).unwrap();
 
     let prep = prepare_pfor_frame(&sdp, 0).unwrap();
-    assert_eq!(prep.spec, spec);
-    assert_eq!(prep.frame_idx, 0);
-    assert!(!prep.is_p_frame);
-    assert!(!prep.all_valid);
-    assert_eq!(prep.valid_count, expected_valid);
-    assert_eq!(prep.blocks.len(), (expected_valid as usize).div_ceil(128));
-    assert_eq!(prep.row_meta.len(), h as usize);
-    assert_eq!(prep.row_meta[2].valid_count(), 0);
+    assert_eq!(prep.spec(), spec);
+    assert_eq!(prep.frame_idx(), 0);
+    assert!(!prep.is_p_frame());
+    assert!(!prep.all_valid());
+    assert_eq!(prep.valid_count(), expected_valid);
+    assert_eq!(prep.blocks().len(), (expected_valid as usize).div_ceil(128));
+    assert_eq!(prep.row_meta().len(), h as usize);
+    assert_eq!(prep.row_meta()[2].valid_count(), 0);
 
     // Verify block descriptor invariants: offsets strictly monotonic, tail flagged, exceptions present.
     let mut sum_elems = 0u32;
     let mut saw_exc = false;
     let mut saw_tail = false;
     let mut prev_off = 0u32;
-    for (i, blk) in prep.blocks.iter().enumerate() {
+    for (i, blk) in prep.blocks().iter().enumerate() {
         assert_eq!(blk.out_offset, (i * 128) as u32);
         assert!(blk.bit_width() <= 17);
         assert!((1..=128).contains(&blk.elem_count()));
         assert!(blk.packed_byte_off > prev_off || i == 0);
-        assert!((blk.packed_byte_off as usize) <= prep.payload_byte_len);
+        assert!((blk.packed_byte_off as usize) <= prep.payload_byte_len());
         prev_off = blk.packed_byte_off;
         if blk.exc_count() > 0 {
             saw_exc = true;
@@ -118,7 +118,7 @@ fn prepare_pfor_frame_validates_blocks_exceptions_masks_and_non_mult_128_widths(
         }
         if blk.is_tail() {
             saw_tail = true;
-            assert_eq!(i, prep.blocks.len() - 1);
+            assert_eq!(i, prep.blocks().len() - 1);
             assert!(blk.elem_count() < 128);
         } else {
             assert_eq!(blk.elem_count(), 128);
@@ -132,7 +132,7 @@ fn prepare_pfor_frame_validates_blocks_exceptions_masks_and_non_mult_128_widths(
     }
 
     // Verify row_meta valid_count sum equals frame valid_count.
-    let row_valid_sum: u32 = prep.row_meta.iter().map(|r| r.valid_count()).sum();
+    let row_valid_sum: u32 = prep.row_meta().iter().map(|r| r.valid_count()).sum();
     assert_eq!(row_valid_sum, expected_valid);
 }
 
@@ -180,12 +180,12 @@ fn prepare_pfor_sequence_handles_ip_frames_and_rejects_med2d_or_rans() {
 
     let seq = prepare_pfor_sequence(&sdp).unwrap();
     assert_eq!(seq.len(), 4);
-    assert!(!seq[0].is_p_frame);
-    assert!(seq[1].is_p_frame);
-    assert!(seq[2].is_p_frame);
-    assert!(seq[3].is_p_frame);
+    assert!(!seq[0].is_p_frame());
+    assert!(seq[1].is_p_frame());
+    assert!(seq[2].is_p_frame());
+    assert!(seq[3].is_p_frame());
     assert!(
-        seq[1].row_meta.iter().any(|r| r.is_temporal()),
+        seq[1].row_meta().iter().any(|r| r.is_temporal()),
         "expected temporal rows in P-frame"
     );
 
@@ -240,19 +240,19 @@ fn prepare_pfor_handles_all_zero_and_all_valid_edge_frames() {
     let all_zero = vec![0u16; 105];
     let sdp_zero = encode_frame(&spec, &all_zero, &opts).unwrap();
     let prep_zero = prepare_pfor_frame(&sdp_zero, 0).unwrap();
-    assert_eq!(prep_zero.valid_count, 0);
-    assert!(prep_zero.blocks.is_empty());
-    assert!(!prep_zero.all_valid);
+    assert_eq!(prep_zero.valid_count(), 0);
+    assert!(prep_zero.blocks().is_empty());
+    assert!(!prep_zero.all_valid());
 
     let all_valid: Vec<u16> = (1..=105u16).map(|v| v * 10).collect();
     let sdp_valid = encode_frame(&spec, &all_valid, &opts).unwrap();
     let prep_valid = prepare_pfor_frame(&sdp_valid, 0).unwrap();
-    assert_eq!(prep_valid.valid_count, 105);
-    assert!(prep_valid.all_valid);
-    assert!(prep_valid.mask_words.is_empty());
-    assert_eq!(prep_valid.blocks.len(), 1);
-    assert!(prep_valid.blocks[0].is_tail());
-    assert_eq!(prep_valid.blocks[0].elem_count(), 105);
+    assert_eq!(prep_valid.valid_count(), 105);
+    assert!(prep_valid.all_valid());
+    assert!(prep_valid.mask_words().is_empty());
+    assert_eq!(prep_valid.blocks().len(), 1);
+    assert!(prep_valid.blocks()[0].is_tail());
+    assert_eq!(prep_valid.blocks()[0].elem_count(), 105);
 }
 
 #[test]
