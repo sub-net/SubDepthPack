@@ -15,7 +15,7 @@ const MAX_BITS: usize = 17;
 const HDR_HAS_EXC: u8 = 0x20;
 
 /// Runtime AVX2 detection for `no_std` x86_64 builds (`feature = "simd"`).
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 fn has_avx2() -> bool {
     #[cfg(target_feature = "avx2")]
@@ -34,7 +34,7 @@ fn has_avx2() -> bool {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 #[cold]
 #[inline(never)]
 fn detect_avx2_slow(state: &core::sync::atomic::AtomicU8) -> bool {
@@ -156,8 +156,8 @@ fn choose_bit_width_scalar(block: &[u32], is_full_block: bool) -> (usize, usize,
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 ))]
@@ -195,7 +195,7 @@ fn finish_full_block_from_bit_lens(bit_lens: &[u8; BLOCK_LEN], max_bits: usize) 
     (best_b, best_exc, best_fmt)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 fn choose_bit_width_sse2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
     use core::arch::x86_64::*;
 
@@ -302,7 +302,7 @@ fn choose_bit_width_sse2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
     choose_bit_width_scalar(block, true)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn choose_bit_width_avx2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
     use core::arch::x86_64::*;
@@ -407,7 +407,7 @@ unsafe fn choose_bit_width_avx2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) 
 }
 
 /// Choose the exact cost-minimal base bit-width `b in 0..=17` for a full 128-element block (aarch64 NEON).
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 fn choose_bit_width_neon(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
     use core::arch::aarch64::*;
 
@@ -592,7 +592,7 @@ fn choose_bit_width_wasm(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
 /// Choose the exact cost-minimal base bit-width `b in 0..=17` for a block.
 #[inline]
 fn choose_bit_width(block: &[u32], is_full_block: bool) -> (usize, usize, u8) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if is_full_block && block.len() == BLOCK_LEN {
         let arr: &[u32; BLOCK_LEN] = block.try_into().unwrap();
         return if has_avx2() {
@@ -602,7 +602,7 @@ fn choose_bit_width(block: &[u32], is_full_block: bool) -> (usize, usize, u8) {
             choose_bit_width_sse2(arr)
         };
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     if is_full_block && block.len() == BLOCK_LEN {
         let arr: &[u32; BLOCK_LEN] = block.try_into().unwrap();
         return choose_bit_width_neon(arr);
@@ -619,8 +619,8 @@ fn choose_bit_width(block: &[u32], is_full_block: bool) -> (usize, usize, u8) {
 #[cfg(not(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -685,8 +685,8 @@ fn pack_bp128_scalar(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     not(all(
         feature = "simd",
         any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     ))
@@ -698,8 +698,8 @@ fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
 #[cfg(not(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -762,8 +762,8 @@ fn unpack_bp128_scalar(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 ))]
@@ -804,7 +804,7 @@ macro_rules! unroll_32 {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! unroll_16 {
     ($k:ident => $body:block) => {{
         { const $k: usize = 0; $body }
@@ -828,7 +828,7 @@ macro_rules! unroll_16 {
 
 /// Unrolled constant-`B` SSE2 4-lane BP128 pack: writes `16 * B` bytes directly to `dst`
 /// with zero stack array, zero `memset`/`memcpy`, and immediate constant shifts.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! pack_bp128_sse2_body {
     ($b:literal, $vals:expr, $dst:expr) => {{
         use core::arch::x86_64::*;
@@ -860,7 +860,7 @@ macro_rules! pack_bp128_sse2_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_sse2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
@@ -889,7 +889,7 @@ unsafe fn pack_bp128_sse2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
 /// Unrolled constant-`B` AVX2 paired-group 4-lane BP128 pack (`1 <= B <= 16`).
 /// Loads 8 `u32`s per step (even group in low 128-bit lane, odd group in high 128-bit lane),
 /// cutting loads/shifts/masks in half and storing each completed 16-byte word directly to `dst`.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! pack_bp128_avx2_body {
     ($b:literal, $vals:expr, $dst:expr) => {{
         use core::arch::x86_64::*;
@@ -935,7 +935,7 @@ macro_rules! pack_bp128_avx2_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[allow(unused_assignments)]
 #[inline(never)]
@@ -963,7 +963,7 @@ unsafe fn pack_bp128_avx2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
 }
 
 /// x86_64 SSE2/AVX2 4-lane BP128 pack wrapper for parity tests (bit-exact with scalar).
-#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     if b == 0 {
         return;
@@ -986,7 +986,7 @@ fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
 }
 
 /// Unrolled constant-`B` SSE2 4-lane BP128 unpack (optional fused SIMD unzigzag).
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! unpack_bp128_sse2_body {
     ($b:literal, $unzigzag:expr, $src:expr, $out:expr) => {{
         use core::arch::x86_64::*;
@@ -1032,7 +1032,7 @@ macro_rules! unpack_bp128_sse2_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_sse2<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
@@ -1068,7 +1068,7 @@ unsafe fn unpack_bp128_sse2<const UNZIGZAG: bool>(src: *const u8, b: usize, out:
 /// Unrolled constant-`B` AVX2 paired-group 4-lane BP128 unpack (`1 <= B <= 16`).
 /// Pairs word `W[w]` (low 128-bit lane) with `W_shift[w] = (W[w] >> B) | (W[w+1] << (32 - B))`
 /// (high 128-bit lane) so each 256-bit step emits 8 contiguous `u32`/`i32` outputs in one store.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! unpack_bp128_avx2_body {
     ($b:literal, $unzigzag:expr, $src:expr, $out:expr) => {{
         use core::arch::x86_64::*;
@@ -1150,7 +1150,7 @@ macro_rules! unpack_bp128_avx2_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[allow(unused_assignments)]
 #[inline(never)]
@@ -1184,7 +1184,7 @@ unsafe fn unpack_bp128_avx2<const UNZIGZAG: bool>(src: *const u8, b: usize, out:
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1199,7 +1199,7 @@ fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1217,7 +1217,7 @@ fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
 
 /// Unrolled constant-`B` aarch64 NEON 4-lane BP128 pack: writes `16 * B` bytes directly to `dst`
 /// with zero stack array and immediate constant shifts.
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 macro_rules! pack_bp128_neon_body {
     ($b:literal, $vals:expr, $dst:expr) => {{
         use core::arch::aarch64::*;
@@ -1255,7 +1255,7 @@ macro_rules! pack_bp128_neon_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_neon(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
@@ -1282,7 +1282,7 @@ unsafe fn pack_bp128_neon(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
 }
 
 /// aarch64 NEON 4-lane BP128 pack (bit-exact with scalar, zero stack array).
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     if b == 0 {
         return;
@@ -1301,7 +1301,7 @@ fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
 }
 
 /// Unrolled constant-`B` aarch64 NEON 4-lane BP128 unpack (optional fused SIMD unzigzag).
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 macro_rules! unpack_bp128_neon_body {
     ($b:literal, $unzigzag:expr, $src:expr, $out:expr) => {{
         use core::arch::aarch64::*;
@@ -1353,7 +1353,7 @@ macro_rules! unpack_bp128_neon_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_neon<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
@@ -1386,7 +1386,7 @@ unsafe fn unpack_bp128_neon<const UNZIGZAG: bool>(src: *const u8, b: usize, out:
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(test, feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1397,7 +1397,7 @@ fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1639,7 +1639,7 @@ fn unpack_tail(src: &[u8], count: usize, b: usize, out: &mut [u32]) -> Result<()
 }
 
 /// Collect `(idx, v >> b)` for all elements with `v >> b != 0` in a full 128-element block.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn collect_exceptions_avx2(
     arr: &[u32; BLOCK_LEN],
@@ -1672,7 +1672,7 @@ unsafe fn collect_exceptions_avx2(
     written
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 fn collect_exceptions_sse2(
     arr: &[u32; BLOCK_LEN],
     b: usize,
@@ -1707,7 +1707,7 @@ fn collect_exceptions_sse2(
     }
 }
 
-#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
 #[inline]
 fn collect_exceptions_full(
     arr: &[u32; BLOCK_LEN],
@@ -1727,7 +1727,7 @@ fn collect_exceptions_full(
     written
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn encode_full_blocks_avx2(zz_full: &[u32], out: &mut Vec<u8>) {
@@ -1767,7 +1767,7 @@ unsafe fn encode_full_blocks_avx2(zz_full: &[u32], out: &mut Vec<u8>) {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(never)]
 fn encode_full_blocks_sse2(zz_full: &[u32], out: &mut Vec<u8>) {
     let mut exc_indices = [0u8; BLOCK_LEN];
@@ -1833,7 +1833,7 @@ pub(crate) fn encode_pfor_residuals(zz: &[u32], out: &mut Vec<u8>) {
     out.reserve(zz.len() / 2 + zz.len() / BLOCK_LEN + 64);
 
     let full_len = zz.len() & !(BLOCK_LEN - 1);
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if full_len > 0 {
         if has_avx2() {
             // SAFETY: `has_avx2()` verified AVX2 + OS YMM state support.
@@ -1843,7 +1843,7 @@ pub(crate) fn encode_pfor_residuals(zz: &[u32], out: &mut Vec<u8>) {
         }
     }
 
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     if full_len > 0 {
         let mut exc_indices = [0u8; BLOCK_LEN];
         let mut exc_hi = [0u32; BLOCK_LEN];
@@ -1956,6 +1956,22 @@ fn parse_exception_slices<'a>(
     let hi_end = *pos + payload_len;
     let indices = &input[*pos..idx_end];
     let hi_slice = &input[idx_end..hi_end];
+    debug_assert!(block_len <= BLOCK_LEN);
+    let mut seen = [0u64; 2];
+    for &idx_u8 in indices {
+        let idx = idx_u8 as usize;
+        if idx >= block_len {
+            return Err(DepthError::CorruptStream(
+                "PFOR exception index out of range",
+            ));
+        }
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if (seen[word] & bit) != 0 {
+            return Err(DepthError::CorruptStream("duplicate PFOR exception index"));
+        }
+        seen[word] |= bit;
+    }
     *pos = hi_end;
     Ok((indices, hi_slice))
 }
@@ -2071,7 +2087,7 @@ fn apply_exceptions_i32(
     Ok(())
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn decode_full_blocks_u32_avx2(
@@ -2126,7 +2142,7 @@ unsafe fn decode_full_blocks_u32_avx2(
     Ok(())
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(never)]
 fn decode_full_blocks_u32_sse2(
     input: &[u8],
@@ -2184,7 +2200,7 @@ fn decode_full_blocks_u32_sse2(
     Ok(())
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
 #[inline(never)]
@@ -2240,7 +2256,7 @@ unsafe fn decode_full_blocks_i32_avx2(
     Ok(())
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(dead_code)]
 #[inline(never)]
 fn decode_full_blocks_i32_sse2(
@@ -2332,7 +2348,7 @@ impl<'a> PforResidualDecoder<'a> {
         self.remaining -= take;
 
         let full_blocks = take / BLOCK_LEN;
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         if full_blocks > 0 {
             if has_avx2() {
                 // SAFETY: `has_avx2()` verified AVX2 + OS YMM state support; `dst.len() >= full_blocks * 128`.
@@ -2344,7 +2360,7 @@ impl<'a> PforResidualDecoder<'a> {
             }
         }
 
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
         for blk in 0..full_blocks {
             let hdr = *self
                 .input
@@ -2422,7 +2438,7 @@ impl<'a> PforResidualDecoder<'a> {
         self.remaining -= take;
 
         let full_blocks = take / BLOCK_LEN;
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         if full_blocks > 0 {
             if has_avx2() {
                 // SAFETY: `has_avx2()` verified AVX2 + OS YMM state support; `dst.len() >= full_blocks * 128`.
@@ -2434,7 +2450,7 @@ impl<'a> PforResidualDecoder<'a> {
             }
         }
 
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
         for blk in 0..full_blocks {
             let hdr = *self
                 .input
@@ -2569,7 +2585,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn bp128_sse2_and_avx2_explicit_bit_identical() {
         let mut vals = [0u32; BLOCK_LEN];
@@ -2720,7 +2736,7 @@ mod tests {
             let expected = reference(blk, true);
             assert_eq!(choose_bit_width_scalar(blk, true), expected);
             assert_eq!(choose_bit_width(blk, true), expected);
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             {
                 assert_eq!(choose_bit_width_sse2(blk), expected);
                 if has_avx2() {
@@ -2764,5 +2780,54 @@ mod tests {
         dec_i32.finish().unwrap();
         let expected_i32: Vec<i32> = data.iter().map(|&u| zigzag_decode(u)).collect();
         assert_eq!(out_i32, expected_i32);
+    }
+
+    #[test]
+    fn rejects_duplicate_exception_index() {
+        // Full 128-element block (low half idx=5 and high half idx=70)
+        for dup_idx in [5u8, 70u8] {
+            let mut stream = Vec::new();
+            // hdr: b=4, has_exc=1, exc_fmt=0 (1-byte high bits)
+            stream.push(4 | HDR_HAS_EXC);
+            stream.extend_from_slice(&[0u8; 16 * 4]);
+            stream.push(1); // exc_count - 1 => 2 exceptions
+            stream.extend_from_slice(&[dup_idx, dup_idx]);
+            stream.extend_from_slice(&[1, 2]);
+
+            let mut out_u32 = Vec::new();
+            let err_u32 = decode_pfor_residuals(&stream, BLOCK_LEN, &mut out_u32);
+            assert!(
+                matches!(err_u32, Err(DepthError::CorruptStream(_))),
+                "u32 decode must reject duplicate exception index {dup_idx}"
+            );
+
+            let mut dec_i32 = PforResidualDecoder::new(&stream, BLOCK_LEN).unwrap();
+            let mut buf_i32 = [0i32; BLOCK_LEN];
+            let err_i32 = dec_i32.decode_chunk_i32(&mut buf_i32);
+            assert!(
+                matches!(err_i32, Err(DepthError::CorruptStream(_))),
+                "i32 decode must reject duplicate exception index {dup_idx}"
+            );
+        }
+
+        // Tail block (count=16, duplicate idx=3)
+        let mut tail_stream = Vec::new();
+        tail_stream.push(4 | HDR_HAS_EXC);
+        tail_stream.extend_from_slice(&[0u8; 8]); // 16 * 4 bits = 8 bytes
+        tail_stream.push(1); // 2 exceptions
+        tail_stream.extend_from_slice(&[3, 3]);
+        tail_stream.extend_from_slice(&[1, 2]);
+
+        let mut out_u32 = Vec::new();
+        assert!(matches!(
+            decode_pfor_residuals(&tail_stream, 16, &mut out_u32),
+            Err(DepthError::CorruptStream(_))
+        ));
+        let mut dec_i32 = PforResidualDecoder::new(&tail_stream, 16).unwrap();
+        let mut buf_i32 = [0i32; 16];
+        assert!(matches!(
+            dec_i32.decode_chunk_i32(&mut buf_i32),
+            Err(DepthError::CorruptStream(_))
+        ));
     }
 }
