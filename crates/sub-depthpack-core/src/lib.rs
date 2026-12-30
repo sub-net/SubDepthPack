@@ -21,8 +21,8 @@ mod rans;
 mod types;
 
 pub use codec::{
-    decode_all, decode_frame, decode_frame_into, encode_frame, encode_sequence, read_frame_index,
-    read_header, DecodedFrameMeta,
+    decode_all, decode_all_into, decode_frame, decode_frame_into, encode_frame, encode_sequence,
+    read_frame_index, read_header, DecodedFrameMeta,
 };
 pub use crc32c::crc32c;
 pub use types::{
@@ -413,6 +413,96 @@ mod tests {
                     Err(DepthError::FrameOutOfRange)
                 );
                 assert_eq!(buf, snap);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_all_into_matches_decode_all_and_reuses_buffers() {
+        let w = 64u32;
+        let h = 24u32;
+        let n = (w * h) as usize;
+        let mut frames: Vec<Vec<u16>> = Vec::with_capacity(5);
+        let mut seed = 0x9E37_79B9u64;
+        for t in 0..5u16 {
+            let mut f = vec![0u16; n];
+            for (i, px) in f.iter_mut().enumerate() {
+                #[allow(clippy::manual_is_multiple_of)]
+                if (i + t as usize) % 13 == 0 {
+                    *px = 0;
+                } else {
+                    let base = 1800 + ((i * 17) % 5000) as u16;
+                    *px = base.saturating_add((lcg(&mut seed) % 9) as u16 + t);
+                }
+            }
+            frames.push(f);
+        }
+        let refs: Vec<&[u16]> = frames.iter().map(|v| v.as_slice()).collect();
+        let spec = DepthSpec::new(w, h);
+
+        for &quant_step in &[1u16, 4] {
+            for &backend in &[EntropyBackend::SimdPfor, EntropyBackend::RecoilRans] {
+                let opts = EncodeOptions {
+                    predictor: Predictor::Med2D,
+                    backend,
+                    quant_step,
+                    keyframe_interval: 3,
+                };
+                let sdp = encode_sequence(&spec, &refs, &opts).unwrap();
+                let expected = decode_all(&sdp).unwrap();
+
+                // 1. Cold empty outer Vec allocates exact frame count.
+                let mut dst: Vec<Vec<u16>> = Vec::new();
+                let metas1 = decode_all_into(&sdp, &mut dst).unwrap();
+                assert_eq!(metas1.len(), expected.len());
+                assert_eq!(dst.len(), expected.len());
+                for (i, (m, exp)) in metas1.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(m.spec, exp.spec);
+                    assert_eq!(m.frame_idx, exp.frame_idx);
+                    assert_eq!(m.is_p_frame, exp.is_p_frame);
+                    assert_eq!(m.uses_med_2d, exp.uses_med_2d);
+                    assert_eq!(m.uses_recoil_rans, exp.uses_recoil_rans);
+                    assert_eq!(m.valid_count, exp.valid_count);
+                    assert_eq!(m.quant_step, exp.quant_step);
+                    assert_eq!(dst[i], exp.pixels, "cold decode_all_into mismatch frame {i}");
+                }
+
+                // 2. Second call reuses every inner Vec<u16> allocation in place (pointer-stable).
+                let orig_outer_ptr = dst.as_ptr();
+                let orig_ptrs: Vec<(*const u16, usize)> =
+                    dst.iter().map(|b| (b.as_ptr(), b.capacity())).collect();
+                for b in &mut dst {
+                    b.fill(0xBEEF);
+                }
+                let metas2 = decode_all_into(&sdp, &mut dst).unwrap();
+                assert_eq!(metas2, metas1);
+                assert_eq!(dst.as_ptr(), orig_outer_ptr, "outer Vec reallocated");
+                for (i, (&(ptr, cap), exp)) in orig_ptrs.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(dst[i].as_ptr(), ptr, "frame {i} buffer reallocated");
+                    assert_eq!(dst[i].capacity(), cap, "frame {i} capacity changed");
+                    assert_eq!(dst[i], exp.pixels, "reused decode_all_into mismatch frame {i}");
+                }
+
+                // 3. Shorter sequence reuses prefix buffers and truncates trailing frames.
+                let sdp_short = encode_sequence(&spec, &refs[..2], &opts).unwrap();
+                let expected_short = decode_all(&sdp_short).unwrap();
+                let metas_short = decode_all_into(&sdp_short, &mut dst).unwrap();
+                assert_eq!(metas_short.len(), 2);
+                assert_eq!(dst.len(), 2);
+                for i in 0..2 {
+                    assert_eq!(dst[i].as_ptr(), orig_ptrs[i].0, "short prefix {i} reallocated");
+                    assert_eq!(dst[i], expected_short[i].pixels);
+                }
+
+                // 4. Header/index validation error leaves dst unmodified.
+                let snap = dst.clone();
+                let mut bad = sdp.clone();
+                bad[44] ^= 0xFF;
+                assert!(matches!(
+                    decode_all_into(&bad, &mut dst),
+                    Err(DepthError::InvalidHeader(_))
+                ));
+                assert_eq!(dst, snap);
             }
         }
     }

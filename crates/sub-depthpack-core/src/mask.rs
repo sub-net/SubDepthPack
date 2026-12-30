@@ -143,10 +143,11 @@ unsafe fn extract_zero_mask_tail_ptr(
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"),
     ))
 ))]
-fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+fn extract_zero_mask_scalar_into(pixels: &[u16], zero_value: u16, mask: &mut Vec<u8>) -> u32 {
     let n = pixels.len();
     let byte_len = n.div_ceil(8);
-    let mut mask = vec![0u8; byte_len];
+    mask.clear();
+    mask.resize(byte_len, 0);
     let mut valid_count = 0u32;
     let mut i = 0usize;
     let mut out_i = 0usize;
@@ -178,6 +179,13 @@ fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
         mask[out_i] = b;
     }
 
+    valid_count
+}
+
+#[cfg(test)]
+fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+    let mut mask = Vec::new();
+    let valid_count = extract_zero_mask_scalar_into(pixels, zero_value, &mut mask);
     (mask, valid_count)
 }
 
@@ -421,49 +429,53 @@ unsafe fn extract_zero_mask_wasm128(pixels: &[u16], zero_value: u16, out_ptr: *m
     valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
-/// Extract the LSB-first validity bitmask from `pixels`, returning `(mask_bytes, valid_count)`.
-pub(crate) fn extract_zero_mask(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+/// Extract the LSB-first validity bitmask from `pixels` into a reusable buffer `mask`,
+/// returning `valid_count`.
+pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut Vec<u8>) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
         let byte_len = pixels.len().div_ceil(8);
-        let mut mask = Vec::with_capacity(byte_len);
+        mask.clear();
+        mask.reserve(byte_len);
         let out_ptr = mask.as_mut_ptr();
         let valid_count = if x86_caps::has_avx2() && x86_caps::has_popcnt() {
             // SAFETY: AVX2 + OSXSAVE(XMM+YMM) + POPCNT verified via CPUID/XGETBV;
-            // `out_ptr` has capacity `byte_len` and every byte `0..byte_len` is initialized.
+            // `out_ptr` has capacity >= `byte_len` and every byte `0..byte_len` is initialized.
             unsafe { extract_zero_mask_avx2(pixels, zero_value, out_ptr) }
         } else {
             // SAFETY: SSE2 is guaranteed on all x86_64 targets;
-            // `out_ptr` has capacity `byte_len` and every byte `0..byte_len` is initialized.
+            // `out_ptr` has capacity >= `byte_len` and every byte `0..byte_len` is initialized.
             unsafe { extract_zero_mask_sse2(pixels, zero_value, out_ptr) }
         };
         // SAFETY: Every byte in `0..byte_len` was written by the SIMD loop + tail helper.
         unsafe { mask.set_len(byte_len) };
-        (mask, valid_count)
+        valid_count
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         let byte_len = pixels.len().div_ceil(8);
-        let mut mask = Vec::with_capacity(byte_len);
+        mask.clear();
+        mask.reserve(byte_len);
         let out_ptr = mask.as_mut_ptr();
-        // SAFETY: NEON is mandatory on aarch64; `out_ptr` has capacity `byte_len` and every byte
+        // SAFETY: NEON is mandatory on aarch64; `out_ptr` has capacity >= `byte_len` and every byte
         // `0..byte_len` is initialized by the SIMD loop + tail helper.
         let valid_count = unsafe { extract_zero_mask_neon(pixels, zero_value, out_ptr) };
         // SAFETY: Every byte in `0..byte_len` was written above.
         unsafe { mask.set_len(byte_len) };
-        (mask, valid_count)
+        valid_count
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
         let byte_len = pixels.len().div_ceil(8);
-        let mut mask = Vec::with_capacity(byte_len);
+        mask.clear();
+        mask.reserve(byte_len);
         let out_ptr = mask.as_mut_ptr();
-        // SAFETY: simd128 is enabled via `target_feature`; `out_ptr` has capacity `byte_len` and
-        // every byte `0..byte_len` is initialized by the SIMD loop + tail helper.
+        // SAFETY: simd128 is enabled via `target_feature`; `out_ptr` has capacity >= `byte_len`
+        // and every byte `0..byte_len` is initialized by the SIMD loop + tail helper.
         let valid_count = unsafe { extract_zero_mask_wasm128(pixels, zero_value, out_ptr) };
         // SAFETY: Every byte in `0..byte_len` was written above.
         unsafe { mask.set_len(byte_len) };
-        (mask, valid_count)
+        valid_count
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64"),
@@ -471,8 +483,16 @@ pub(crate) fn extract_zero_mask(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u3
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"),
     )))]
     {
-        extract_zero_mask_scalar(pixels, zero_value)
+        extract_zero_mask_scalar_into(pixels, zero_value, mask)
     }
+}
+
+/// Extract the LSB-first validity bitmask from `pixels`, returning `(mask_bytes, valid_count)`.
+#[allow(dead_code)]
+pub(crate) fn extract_zero_mask(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
+    let mut mask = Vec::new();
+    let valid_count = extract_zero_mask_into(pixels, zero_value, &mut mask);
+    (mask, valid_count)
 }
 
 #[cold]
@@ -498,14 +518,14 @@ fn push_varint_u32(out: &mut Vec<u8>, v: u32) {
 
 #[cold]
 #[inline(never)]
-fn read_varint_u32_slow(input: &[u8], pos: &mut usize, b0: u8) -> Result<u32, DepthError> {
+fn read_varint_slice_slow(rest: &mut &[u8], b0: u8) -> Result<u32, DepthError> {
     let mut val = (b0 & 0x7F) as u32;
     let mut shift = 7u32;
     loop {
-        let b = *input
-            .get(*pos)
-            .ok_or(DepthError::Truncated("zero-bitmask RLE varint"))?;
-        *pos += 1;
+        let Some((&b, tail)) = rest.split_first() else {
+            return Err(DepthError::Truncated("zero-bitmask RLE varint"));
+        };
+        *rest = tail;
         if shift >= 28 && (b >> (32 - shift)) != 0 {
             return Err(DepthError::CorruptStream("zero-bitmask RLE varint overflow"));
         }
@@ -521,27 +541,25 @@ fn read_varint_u32_slow(input: &[u8], pos: &mut usize, b0: u8) -> Result<u32, De
 }
 
 #[inline(always)]
-fn read_varint_u32(input: &[u8], pos: &mut usize) -> Result<u32, DepthError> {
-    let p = *pos;
-    if p >= input.len() {
+fn read_varint_slice(rest: &mut &[u8]) -> Result<u32, DepthError> {
+    let Some((&b0, tail0)) = rest.split_first() else {
         return Err(DepthError::Truncated("zero-bitmask RLE varint"));
-    }
-    let b0 = input[p];
-    *pos = p + 1;
+    };
     if b0 < 0x80 {
+        *rest = tail0;
         return Ok(b0 as u32);
     }
-    if p + 1 < input.len() {
-        let b1 = input[p + 1];
+    if let Some((&b1, tail1)) = tail0.split_first() {
         if b1 < 0x80 {
-            *pos = p + 2;
+            *rest = tail1;
             return Ok(((b0 & 0x7F) as u32) | ((b1 as u32) << 7));
         }
     }
-    read_varint_u32_slow(input, pos, b0)
+    *rest = tail0;
+    read_varint_slice_slow(rest, b0)
 }
 
-/// Encode bitmask as alternating run lengths using 64-bit word scanning.
+/// Encode bitmask as alternating run lengths using 64-bit word XOR transition scanning.
 ///
 /// Returns `true` if the encoded stream stayed strictly shorter than `max_len`; returns `false`
 /// early if it reaches `max_len` (in which case raw mask beats RLE).
@@ -556,46 +574,33 @@ fn encode_bit_rle(mask: &[u8], pixel_count: usize, max_len: usize, out: &mut Vec
     out.push(first_bit);
 
     let mut cur_bit = first_bit;
-    let mut expect_word = if first_bit == 0 { 0u64 } else { u64::MAX };
     let mut run = 0u32;
 
-    // Fast word-at-a-time scan over 64-bit chunks.
+    // Fast word-at-a-time scan over 64-bit chunks: bit k of `t` is 1 iff bit k of `word`
+    // differs from the preceding bit (bit k-1, or `cur_bit` for k=0).
     let full_words = pixel_count / 64;
     for chunk in mask[..full_words * 8].chunks_exact(8) {
         let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        if word == expect_word {
+        let mut t = word ^ ((word << 1) | (cur_bit as u64));
+        if t == 0 {
             run += 64;
             continue;
         }
-        if word == !expect_word {
-            // Bit 0 of word 0 matches `cur_bit`, so `run > 0` whenever a full-inverted word occurs.
-            push_varint_u32(out, run);
-            cur_bit ^= 1;
-            expect_word = !expect_word;
-            run = 64;
-            if out.len() >= max_len {
-                return false;
-            }
-            continue;
-        }
 
-        // Mixed word: XOR with `expect_word` so matching bits are 0 and mismatches are 1.
-        let mut w = word ^ expect_word;
-        let mut rem_bits = 64u32;
-        loop {
-            let matching = w.trailing_zeros();
-            if matching >= rem_bits {
-                run += rem_bits;
-                break;
-            }
-            run += matching;
-            push_varint_u32(out, run);
-            cur_bit ^= 1;
-            expect_word = !expect_word;
-            w = !(w >> matching);
-            rem_bits -= matching;
-            run = 0;
+        let first = t.trailing_zeros();
+        push_varint_u32(out, run + first);
+        let mut prev = first;
+        t &= t - 1;
+        // Every subsequent run inside a 64-bit word has length 1..=63 (< 0x80),
+        // so it encodes as a single byte directly.
+        while t != 0 {
+            let next = t.trailing_zeros();
+            out.push((next - prev) as u8);
+            prev = next;
+            t &= t - 1;
         }
+        run = 64 - prev;
+        cur_bit = (word >> 63) as u8;
         if out.len() >= max_len {
             return false;
         }
@@ -634,7 +639,7 @@ pub(crate) fn compress_zero_mask(
     }
 
     let raw_len = 1 + mask.len();
-    out.reserve(mask.len().min(4096) + 8);
+    out.reserve(mask.len().min(16384) + 8);
     let best_is_rle = encode_bit_rle(mask, pixel_count, raw_len, out);
     let best_len = if best_is_rle { out.len() } else { raw_len };
 
@@ -660,15 +665,94 @@ pub(crate) fn compress_zero_mask(
     }
 }
 
-/// Fill `run` consecutive 1-bits starting at `bit_pos` in `mask`.
+/// Register `u64` bit-accumulator for sequential `MASK_BIT_RLE` decoding.
+///
+/// Accumulates short `< 64`-bit runs in `acc` and flushes completed 64-bit words directly
+/// into `mask` with write-only stores (zero read-modify-write traffic), skipping multi-word
+/// zero-runs entirely on the pre-zeroed output buffer.
+struct MaskWordAcc<'a> {
+    mask: &'a mut [u8],
+    word_idx: usize,
+    bit_in_word: usize,
+    acc: u64,
+}
+
+impl<'a> MaskWordAcc<'a> {
+    #[inline(always)]
+    fn new(mask: &'a mut [u8]) -> Self {
+        Self {
+            mask,
+            word_idx: 0,
+            bit_in_word: 0,
+            acc: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn skip_zeros(&mut self, zrun: usize) {
+        let nb = self.bit_in_word + zrun;
+        if nb < 64 {
+            self.bit_in_word = nb;
+        } else {
+            if self.acc != 0 {
+                let off = self.word_idx << 3;
+                self.mask[off..off + 8].copy_from_slice(&self.acc.to_le_bytes());
+                self.acc = 0;
+            }
+            self.word_idx += nb >> 6;
+            self.bit_in_word = nb & 63;
+        }
+    }
+
+    #[inline(always)]
+    fn put_ones(&mut self, orun: usize) {
+        let nb = self.bit_in_word + orun;
+        if nb < 64 {
+            self.acc |= ((1u64 << orun) - 1) << self.bit_in_word;
+            self.bit_in_word = nb;
+        } else {
+            let word = self.acc | (u64::MAX << self.bit_in_word);
+            let off = self.word_idx << 3;
+            self.mask[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            let words_crossed = nb >> 6;
+            if words_crossed > 1 {
+                let fill_start = off + 8;
+                if words_crossed == 2 {
+                    self.mask[fill_start..fill_start + 8].copy_from_slice(&[0xFF; 8]);
+                } else {
+                    let fill_bytes = (words_crossed - 1) << 3;
+                    self.mask[fill_start..fill_start + fill_bytes].fill(0xFF);
+                }
+            }
+            self.word_idx += words_crossed;
+            let rem = nb & 63;
+            self.acc = (1u64 << rem) - 1;
+            self.bit_in_word = rem;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) {
+        if self.acc != 0 {
+            let off = self.word_idx << 3;
+            let rem_bytes = (self.mask.len() - off).min(8);
+            let bytes = self.acc.to_le_bytes();
+            self.mask[off..off + rem_bytes].copy_from_slice(&bytes[..rem_bytes]);
+        }
+    }
+}
+
+/// Clear `run` consecutive bits to `0` starting at `bit_pos` in `mask`.
 #[inline]
-fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
+fn clear_zero_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
+    if run == 1 {
+        mask[bit_pos >> 3] &= !(1u8 << (bit_pos & 7));
+        return;
+    }
     if run == 0 {
         return;
     }
 
-    // Word-aligned 64-bit fast path: avoids cross-address store-forwarding stalls and handles
-    // runs >= 8 bits (and within-word short runs) in 1-2 `u64` operations.
     let word_byte = (bit_pos >> 6) << 3;
     if word_byte + 8 <= mask.len() {
         let bit_in_word = bit_pos & 63;
@@ -679,14 +763,14 @@ fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
                 ((1u64 << run) - 1) << bit_in_word
             };
             let dst: &mut [u8; 8] = (&mut mask[word_byte..word_byte + 8]).try_into().unwrap();
-            *dst = (u64::from_le_bytes(*dst) | bits).to_le_bytes();
+            *dst = (u64::from_le_bytes(*dst) & !bits).to_le_bytes();
             return;
         }
 
         if bit_in_word != 0 {
             let bits = u64::MAX << bit_in_word;
             let dst: &mut [u8; 8] = (&mut mask[word_byte..word_byte + 8]).try_into().unwrap();
-            *dst = (u64::from_le_bytes(*dst) | bits).to_le_bytes();
+            *dst = (u64::from_le_bytes(*dst) & !bits).to_le_bytes();
             let take = 64 - bit_in_word;
             bit_pos += take;
             run -= take;
@@ -699,10 +783,10 @@ fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
             let slice = &mut mask[byte_off..byte_off + full_bytes];
             if full_words < 8 {
                 for w in slice.chunks_exact_mut(8) {
-                    w.copy_from_slice(&[0xFF; 8]);
+                    w.copy_from_slice(&[0u8; 8]);
                 }
             } else {
-                slice.fill(0xFF);
+                slice.fill(0);
             }
             byte_off += full_bytes;
             bit_pos += full_bytes << 3;
@@ -715,48 +799,191 @@ fn set_one_run(mask: &mut [u8], mut bit_pos: usize, mut run: usize) {
         if byte_off + 8 <= mask.len() {
             let bits = (1u64 << run) - 1;
             let dst: &mut [u8; 8] = (&mut mask[byte_off..byte_off + 8]).try_into().unwrap();
-            *dst = (u64::from_le_bytes(*dst) | bits).to_le_bytes();
+            *dst = (u64::from_le_bytes(*dst) & !bits).to_le_bytes();
             return;
         }
     }
 
-    // Tail path for runs touching the final `< 8` bytes of a non-8-byte-multiple mask.
     let start_rem = bit_pos & 7;
     if start_rem != 0 {
         let take = (8 - start_rem).min(run);
         let bits = (((1u16 << take) - 1) as u8) << start_rem;
-        mask[bit_pos >> 3] |= bits;
+        mask[bit_pos >> 3] &= !bits;
         bit_pos += take;
         run -= take;
     }
     let full_bytes = run >> 3;
     if full_bytes > 0 {
         let byte_start = bit_pos >> 3;
-        mask[byte_start..byte_start + full_bytes].fill(0xFF);
+        mask[byte_start..byte_start + full_bytes].fill(0);
         bit_pos += full_bytes * 8;
         run &= 7;
     }
     if run > 0 {
         let bits = ((1u16 << run) - 1) as u8;
-        mask[bit_pos >> 3] |= bits;
+        mask[bit_pos >> 3] &= !bits;
     }
+}
+
+#[inline(always)]
+fn reset_ones_buf(dst: &mut Vec<u8>, byte_len: usize, pixel_count: usize) {
+    if dst.len() == byte_len {
+        dst.fill(0xFF);
+    } else {
+        dst.clear();
+        dst.resize(byte_len, 0xFF);
+    }
+    let tail_bits = pixel_count & 7;
+    if tail_bits != 0 {
+        dst[byte_len - 1] = (1u8 << tail_bits) - 1;
+    }
+}
+
+/// Decode a `MASK_BIT_RLE` stream into a `0xFF`-prefilled mask by only clearing zero-runs.
+///
+/// Optimal when `expected_valid > pixel_count / 2` (dense valid frames such as RGB-D and LiDAR,
+/// where 1-runs are long/variable and 0-runs are mostly 1-pixel dropouts or large sky blocks).
+fn decompress_bit_rle_clear_zeros(
+    mut rest: &[u8],
+    first_bit: u8,
+    pixel_count: usize,
+    expected_valid: u32,
+    byte_len: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), DepthError> {
+    reset_ones_buf(dst, byte_len, pixel_count);
+    let mask = dst.as_mut_slice();
+    // `pixel_count <= byte_len * 8` always holds; stating it lets LLVM prove `bit_pos >> 3 < mask.len()`.
+    let max_px = pixel_count.min(mask.len() << 3);
+    let mut bit_pos = 0usize;
+    let mut zero_count = 0usize;
+
+    if first_bit == 1 && bit_pos < max_px {
+        let run = read_varint_slice(&mut rest)? as usize;
+        if run == 0 {
+            return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
+        }
+        if run > max_px - bit_pos {
+            return Err(DepthError::CorruptStream(
+                "bitmask RLE run exceeds frame pixels",
+            ));
+        }
+        bit_pos += run;
+    }
+
+    while bit_pos < max_px {
+        // Tight inner fast loop for isolated 1-pixel zero dropouts followed by a 1-byte 1-run:
+        // constant 2-byte stride breaks pointer dependencies; zero word-boundary writes for `orun`.
+        while rest.len() >= 2 {
+            let b0 = rest[0];
+            let b1 = rest[1];
+            if b0 != 1 || b1 == 0 || b1 >= 0x80 {
+                break;
+            }
+            let next_pos = bit_pos + 1 + (b1 as usize);
+            if next_pos > max_px {
+                break;
+            }
+            mask[bit_pos >> 3] &= !(1u8 << (bit_pos & 7));
+            bit_pos = next_pos;
+            zero_count += 1;
+            rest = &rest[2..];
+        }
+        if bit_pos >= max_px {
+            break;
+        }
+
+        // Fast continuation for `zrun == 1` followed by a 2-byte `orun` (`128..16383`).
+        if rest.len() >= 3 && rest[0] == 1 {
+            let b1 = rest[1];
+            let b2 = rest[2];
+            if b1 >= 0x80 && b2 < 0x80 {
+                let orun = ((b1 & 0x7F) as usize) | ((b2 as usize) << 7);
+                let next_pos = bit_pos + 1 + orun;
+                if orun != 0 && next_pos <= max_px {
+                    mask[bit_pos >> 3] &= !(1u8 << (bit_pos & 7));
+                    bit_pos = next_pos;
+                    zero_count += 1;
+                    rest = &rest[3..];
+                    continue;
+                }
+            }
+        }
+
+        let zrun = read_varint_slice(&mut rest)? as usize;
+        if zrun == 0 {
+            return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
+        }
+        if zrun > max_px - bit_pos {
+            return Err(DepthError::CorruptStream(
+                "bitmask RLE run exceeds frame pixels",
+            ));
+        }
+        clear_zero_run(mask, bit_pos, zrun);
+        bit_pos += zrun;
+        zero_count += zrun;
+        if bit_pos >= max_px {
+            break;
+        }
+
+        let orun = read_varint_slice(&mut rest)? as usize;
+        if orun == 0 {
+            return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
+        }
+        if orun > max_px - bit_pos {
+            return Err(DepthError::CorruptStream(
+                "bitmask RLE run exceeds frame pixels",
+            ));
+        }
+        bit_pos += orun;
+    }
+
+    if !rest.is_empty() {
+        return Err(DepthError::CorruptStream(
+            "trailing bytes in RLE zero-bitmask",
+        ));
+    }
+    let valid = (pixel_count - zero_count) as u32;
+    if valid != expected_valid {
+        return Err(DepthError::CorruptStream(
+            "decoded RLE mask valid_count mismatch",
+        ));
+    }
+    Ok(())
 }
 
 /// Out-of-line wrapper so `MASK_BIT_RLE`/`MASK_RAW`/`MASK_ALL_ZERO` frames never incur
 /// `decode_rans_bytes`'s ~9 KiB stack frame and stack probe.
 #[inline(never)]
-fn decode_rans_mask_bytes(src: &[u8], byte_len: usize) -> Result<Vec<u8>, DepthError> {
-    let mut mask = Vec::with_capacity(byte_len);
-    decode_rans_bytes(src, byte_len, &mut mask)?;
-    Ok(mask)
+fn decode_rans_mask_bytes_into(
+    src: &[u8],
+    byte_len: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), DepthError> {
+    dst.clear();
+    dst.reserve(byte_len);
+    decode_rans_bytes(src, byte_len, dst)
 }
 
-/// Decompress a zero-bitmask and verify its `valid_count` matches the frame header.
-pub(crate) fn decompress_zero_mask(
+#[inline(always)]
+fn reset_zeroed_buf(dst: &mut Vec<u8>, byte_len: usize) {
+    if dst.capacity() == 0 {
+        *dst = vec![0u8; byte_len];
+    } else if dst.len() == byte_len {
+        dst.fill(0);
+    } else {
+        dst.clear();
+        dst.resize(byte_len, 0);
+    }
+}
+
+/// Decompress a zero-bitmask into a reusable buffer `dst` and verify its `valid_count`.
+pub(crate) fn decompress_zero_mask_into(
     encoded: &[u8],
     pixel_count: usize,
     expected_valid: u32,
-) -> Result<Vec<u8>, DepthError> {
+    dst: &mut Vec<u8>,
+) -> Result<(), DepthError> {
     let byte_len = pixel_count.div_ceil(8);
     let mode = *encoded
         .first()
@@ -772,15 +999,16 @@ pub(crate) fn decompress_zero_mask(
                     "all-zero mask has nonzero valid_count",
                 ));
             }
-            Ok(vec![0u8; byte_len])
+            reset_zeroed_buf(dst, byte_len);
+            Ok(())
         }
         MASK_RAW => {
             if encoded.len() != 1 + byte_len {
                 return Err(DepthError::CorruptStream("raw zero-bitmask length mismatch"));
             }
-            let mask = encoded[1..].to_vec();
-            verify_mask_tail_and_count(&mask, pixel_count, expected_valid)?;
-            Ok(mask)
+            dst.clear();
+            dst.extend_from_slice(&encoded[1..]);
+            verify_mask_tail_and_count(dst, pixel_count, expected_valid)
         }
         MASK_BIT_RLE => {
             if encoded.len() < 2 {
@@ -792,55 +1020,93 @@ pub(crate) fn decompress_zero_mask(
                     "invalid initial bit in RLE zero-bitmask",
                 ));
             }
-            let mut mask = vec![0u8; byte_len];
-            let mut pos = 2usize;
-            let mut bit_pos = 0usize;
+            if (expected_valid as usize) > (pixel_count >> 1) {
+                return decompress_bit_rle_clear_zeros(
+                    &encoded[2..],
+                    first_bit,
+                    pixel_count,
+                    expected_valid,
+                    byte_len,
+                    dst,
+                );
+            }
+            reset_zeroed_buf(dst, byte_len);
+            let mut rest = &encoded[2..];
+            let mut rem_pixels = pixel_count;
             let mut valid = 0u32;
+            let mut acc = MaskWordAcc::new(dst);
 
-            if first_bit == 1 && bit_pos < pixel_count {
-                let run = read_varint_u32(encoded, &mut pos)? as usize;
+            if first_bit == 1 && rem_pixels > 0 {
+                let run = read_varint_slice(&mut rest)? as usize;
                 if run == 0 {
                     return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
                 }
-                if run > pixel_count - bit_pos {
+                if run > rem_pixels {
                     return Err(DepthError::CorruptStream(
                         "bitmask RLE run exceeds frame pixels",
                     ));
                 }
-                set_one_run(&mut mask, bit_pos, run);
+                acc.put_ones(run);
                 valid += run as u32;
-                bit_pos += run;
+                rem_pixels -= run;
             }
 
-            while bit_pos < pixel_count {
-                let zrun = read_varint_u32(encoded, &mut pos)? as usize;
-                if zrun == 0 {
-                    return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
+            while rem_pixels > 0 {
+                // Tight inner fast loop for pairs where both `zrun` and `orun` are 1-byte varints
+                // (< 128) and fit inside the remaining frame pixels.
+                while rest.len() >= 2 {
+                    let b0 = rest[0];
+                    let b1 = rest[1];
+                    if ((b0 | b1) & 0x80) != 0 || b0 == 0 || b1 == 0 {
+                        break;
+                    }
+                    let zrun = b0 as usize;
+                    let orun = b1 as usize;
+                    let pair = zrun + orun;
+                    if pair > rem_pixels {
+                        break;
+                    }
+                    rest = &rest[2..];
+                    rem_pixels -= pair;
+                    valid += orun as u32;
+                    acc.skip_zeros(zrun);
+                    acc.put_ones(orun);
                 }
-                if zrun > pixel_count - bit_pos {
-                    return Err(DepthError::CorruptStream(
-                        "bitmask RLE run exceeds frame pixels",
-                    ));
-                }
-                bit_pos += zrun;
-                if bit_pos >= pixel_count {
+                if rem_pixels == 0 {
                     break;
                 }
 
-                let orun = read_varint_u32(encoded, &mut pos)? as usize;
-                if orun == 0 {
+                let zrun = read_varint_slice(&mut rest)? as usize;
+                if zrun == 0 {
                     return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
                 }
-                if orun > pixel_count - bit_pos {
+                if zrun > rem_pixels {
                     return Err(DepthError::CorruptStream(
                         "bitmask RLE run exceeds frame pixels",
                     ));
                 }
-                set_one_run(&mut mask, bit_pos, orun);
+                acc.skip_zeros(zrun);
+                rem_pixels -= zrun;
+                if rem_pixels == 0 {
+                    break;
+                }
+
+                let orun = read_varint_slice(&mut rest)? as usize;
+                if orun == 0 {
+                    return Err(DepthError::CorruptStream("zero-length run in bitmask RLE"));
+                }
+                if orun > rem_pixels {
+                    return Err(DepthError::CorruptStream(
+                        "bitmask RLE run exceeds frame pixels",
+                    ));
+                }
+                acc.put_ones(orun);
                 valid += orun as u32;
-                bit_pos += orun;
+                rem_pixels -= orun;
             }
-            if pos != encoded.len() {
+
+            acc.finish();
+            if !rest.is_empty() {
                 return Err(DepthError::CorruptStream(
                     "trailing bytes in RLE zero-bitmask",
                 ));
@@ -850,15 +1116,26 @@ pub(crate) fn decompress_zero_mask(
                     "decoded RLE mask valid_count mismatch",
                 ));
             }
-            Ok(mask)
+            Ok(())
         }
         MASK_RANS_BYTES => {
-            let mask = decode_rans_mask_bytes(&encoded[1..], byte_len)?;
-            verify_mask_tail_and_count(&mask, pixel_count, expected_valid)?;
-            Ok(mask)
+            decode_rans_mask_bytes_into(&encoded[1..], byte_len, dst)?;
+            verify_mask_tail_and_count(dst, pixel_count, expected_valid)
         }
         _ => Err(DepthError::CorruptStream("unknown zero-bitmask mode")),
     }
+}
+
+/// Decompress a zero-bitmask and verify its `valid_count` matches the frame header.
+#[allow(dead_code)]
+pub(crate) fn decompress_zero_mask(
+    encoded: &[u8],
+    pixel_count: usize,
+    expected_valid: u32,
+) -> Result<Vec<u8>, DepthError> {
+    let mut mask = Vec::new();
+    decompress_zero_mask_into(encoded, pixel_count, expected_valid, &mut mask)?;
+    Ok(mask)
 }
 
 #[cfg(any(test, not(all(feature = "simd", target_arch = "aarch64"))))]
@@ -1099,19 +1376,22 @@ mod tests {
     }
 
     #[test]
-    fn set_one_run_all_short_and_long_lengths() {
+    fn mask_word_acc_all_short_and_long_lengths() {
         let total_bits = 700usize;
         let byte_len = total_bits.div_ceil(8);
-        for bit_pos in 0..16usize {
+        for bit_pos in 0..70usize {
             for run in 0..=600usize {
                 let mut fast = vec![0u8; byte_len];
-                set_one_run(&mut fast, bit_pos, run);
+                let mut acc = MaskWordAcc::new(&mut fast);
+                acc.skip_zeros(bit_pos);
+                acc.put_ones(run);
+                acc.finish();
 
                 let mut ref_mask = vec![0u8; byte_len];
                 for b in bit_pos..bit_pos + run {
                     ref_mask[b >> 3] |= 1u8 << (b & 7);
                 }
-                assert_eq!(fast, ref_mask, "set_one_run mismatch pos={bit_pos} run={run}");
+                assert_eq!(fast, ref_mask, "MaskWordAcc mismatch pos={bit_pos} run={run}");
             }
         }
         // Also test non-8-byte-multiple mask lengths (tail-byte path).
@@ -1120,7 +1400,10 @@ mod tests {
             for bit_pos in 0..max_bits {
                 for run in 0..=(max_bits - bit_pos) {
                     let mut fast = vec![0u8; byte_len];
-                    set_one_run(&mut fast, bit_pos, run);
+                    let mut acc = MaskWordAcc::new(&mut fast);
+                    acc.skip_zeros(bit_pos);
+                    acc.put_ones(run);
+                    acc.finish();
 
                     let mut ref_mask = vec![0u8; byte_len];
                     for b in bit_pos..bit_pos + run {
@@ -1128,7 +1411,7 @@ mod tests {
                     }
                     assert_eq!(
                         fast, ref_mask,
-                        "set_one_run tail mismatch len={byte_len} pos={bit_pos} run={run}"
+                        "MaskWordAcc tail mismatch len={byte_len} pos={bit_pos} run={run}"
                     );
                 }
             }
@@ -1170,5 +1453,77 @@ mod tests {
             decompress_zero_mask(&rans_enc, pixels.len(), valid).unwrap(),
             mask
         );
+    }
+
+    #[test]
+    fn bit_rle_both_polarities_tail_bits_and_errors() {
+        let mut enc = Vec::new();
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        // Cover sparse (<= 50% valid -> MaskWordAcc), dense (> 50% valid -> clear_zeros),
+        // first_bit 0 and 1, isolated 1-pixel dropouts with 1-byte and 2-byte 1-runs,
+        // and non-multiple-of-8 pixel counts.
+        for &len in &[1usize, 7, 8, 9, 17, 63, 64, 65, 131, 519, 4099] {
+            for &dense in &[false, true] {
+                for &start_valid in &[false, true] {
+                    let mut px = vec![0u16; len];
+                    for (i, slot) in px.iter_mut().enumerate() {
+                        let r = next() % 100;
+                        let is_valid = if i == 0 {
+                            start_valid
+                        } else if dense {
+                            r >= 3
+                        } else {
+                            r < 10
+                        };
+                        *slot = if is_valid { 1000 } else { 0 };
+                    }
+                    let (mask, valid) = extract_zero_mask(&px, 0);
+                    if valid == 0 || valid as usize == len {
+                        continue;
+                    }
+                    if encode_bit_rle(&mask, len, usize::MAX, &mut enc) {
+                        let dec = decompress_zero_mask(&enc, len, valid).unwrap();
+                        assert_eq!(
+                            dec, mask,
+                            "RLE mismatch len={len} dense={dense} start={start_valid}"
+                        );
+                        // Also test buffer reuse with pre-dirty contents.
+                        let mut reused = vec![0xAAu8; dec.len()];
+                        decompress_zero_mask_into(&enc, len, valid, &mut reused).unwrap();
+                        assert_eq!(reused, mask);
+                    }
+                }
+            }
+        }
+
+        // Error checks on both dense (clear_zeros) and sparse (MaskWordAcc) paths:
+        for &(expected_valid, pixel_count) in &[(90u32, 100usize), (10u32, 100usize)] {
+            // Zero-length run
+            assert!(decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 0, 99], pixel_count, expected_valid).is_err());
+            // Overlong zero varint in 2-byte fast continuation (`zrun=1, orun=[0x80, 0x00]`)
+            assert!(
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 0x80, 0x00, 99], pixel_count, expected_valid)
+                    .is_err()
+            );
+            // Trailing bytes after exact pixel_count
+            assert!(
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 100, 1], pixel_count, expected_valid).is_err()
+            );
+            // Run exceeds pixel_count
+            assert!(
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 100], pixel_count, expected_valid).is_err()
+            );
+            // Valid count mismatch
+            assert!(
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 50, 50], pixel_count, expected_valid).is_err()
+            );
+        }
     }
 }
