@@ -1,4 +1,7 @@
-//! 4-way interleaved 16-bit-renorm Recoil rANS entropy coder (arXiv:2306.12141).
+//! 4-way interleaved entropy coder:
+//! - `MODE_TANS4` (`2`): 4-way 11-bit table-driven ANS (FSE, zero `imul`, default encoder)
+//! - `MODE_RANS4` (`1`): 4-way 16-bit-renorm Recoil rANS (v0.1.0 backward-compatible decoder)
+//! - `MODE_CONST` (`0`): single-symbol fast path
 //!
 //! Supports:
 //! - 80-symbol ZigZag residual coding (`0..63` literal, `64..79` exponent class + raw extra bits)
@@ -14,18 +17,40 @@ const RANS_L: u32 = 1 << 16;
 const PROB_BITS: u32 = 11;
 const PROB_SCALE: u32 = 1 << PROB_BITS; // 2048
 const PROB_MASK: u32 = PROB_SCALE - 1;
+const PROB_MASK_USIZE: usize = PROB_MASK as usize;
 const RESIDUAL_ALPHABET: usize = 80;
 const BYTE_ALPHABET: usize = 256;
 
 const MODE_CONST: u8 = 0;
 const MODE_RANS4: u8 = 1;
+const MODE_TANS4: u8 = 2;
 
-/// Flag bit (unused bit 19 of LUT entry) marking `sym >= 64` in the pre-unzigzagged `i32` LUT.
+/// Canonical FSE spread step (`(TABLE_SIZE >> 1) + (TABLE_SIZE >> 3) + 3 = 1283`, coprime to 2048).
+const TANS_STEP: usize = (PROB_SCALE as usize >> 1) + (PROB_SCALE as usize >> 3) + 3;
+
+/// Flag bit (unused bit 19 of rANS LUT entry) marking `sym >= 64` in the pre-unzigzagged `i32` LUT.
 /// Bits `0..8`: signed `i8` (if `sym < 64`) or raw `sym` `64..79` (if `sym >= 64`).
 /// Bits `8..19`: 11-bit frequency (`(e >> 8) & PROB_MASK` ignores bit 19).
 /// Bit `19`: `1` iff `sym >= 64`.
 /// Bits `20..31`: 11-bit bias (`e >> 20` ignores bit 19; bit 31 is always 0).
 const LUT_SLOW_BIT: u32 = 1 << 19;
+
+/// Packed 32-bit tANS decode LUT entry layout (8 KiB L1-resident):
+/// - Bits `0..8`: signed `i8` (residuals `< 64` when signed) or raw symbol (`64..79` / bytes).
+/// - Bit `16`: `TANS_SLOW_BIT` (`1` iff residual `sym >= 64`).
+/// - Bits `17..28`: 11-bit `new_state_base` (`0..=2047`).
+/// - Bits `28..32`: 4-bit `nb_bits` (`0..=11`, extracted as `e >> 28` in 1 op with zero mask).
+///
+/// Since `e >> 17 == new_state_base + (nb_bits << 11)` and `nb_bits << 11` is a multiple of 2048,
+/// `((e >> 17) + bits) & PROB_MASK` computes `new_state` AND proves `< 2048` in one mask!
+const TANS_SLOW_BIT: u32 = 1 << 16;
+const TANS_BASE_SHIFT: u32 = 17;
+const TANS_NB_SHIFT: u32 = 28;
+
+/// Branchless bit masks for `0..=11` bits (16 entries so `e >> 28` is bounds-check free).
+const TANS_BIT_MASK: [u32; 16] = [
+    0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 0, 0, 0, 0,
+];
 
 /// Base value for each of the 80 residual symbol classes (`0..=79`).
 pub(crate) const CLASS_BASE: [u32; RESIDUAL_ALPHABET] = [
@@ -184,10 +209,8 @@ fn read_freq_varint(input: &[u8], pos: &mut usize) -> Result<u16, DepthError> {
 
 /// 16-byte per-symbol rANS encode descriptor (Granlund-Montgomery 32-bit reciprocal).
 ///
-/// For any `1 <= f < PROB_SCALE` and `0 <= x < (f << (32 - PROB_BITS))`:
-/// `k = ceil(log2(f))` (`0..=11`), `rcp_full = ceil(2^(32+k) / f)`, `rcp32 = (rcp_full - 2^32) as u32`.
-/// Then `q = ((x as u64 + ((x as u64 * rcp32 as u64) >> 32)) >> k) as u32 == x / f`,
-/// and `next_state = (q << PROB_BITS) + (x - q * f) + cum = x + cum + q * (PROB_SCALE - f)`.
+/// Kept under `#[cfg(test)]` to generate v0.1.0 `MODE_RANS4` streams for backward-compatibility tests.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct EncSym {
@@ -199,6 +222,7 @@ struct EncSym {
     _pad: [u8; 3],
 }
 
+#[cfg(test)]
 impl EncSym {
     const ZERO: Self = Self {
         x_max: 0,
@@ -226,6 +250,7 @@ impl EncSym {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn rans_encode_update(x: u32, e: &EncSym) -> u32 {
     let x64 = x as u64;
@@ -234,6 +259,7 @@ fn rans_encode_update(x: u32, e: &EncSym) -> u32 {
     x + e.cum as u32 + q * e.inv_freq as u32
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn rans_encode_scalar(state: &mut u32, e: &EncSym, words_rev: &mut Vec<u16>) {
     let mut x = *state;
@@ -244,6 +270,7 @@ fn rans_encode_scalar(state: &mut u32, e: &EncSym, words_rev: &mut Vec<u16>) {
     *state = rans_encode_update(x, e);
 }
 
+#[cfg(test)]
 #[inline(never)]
 fn encode_rans4_block(
     table: &[EncSym; 256],
@@ -289,7 +316,8 @@ fn encode_rans4_block(
     bw
 }
 
-/// Core 4-way rANS encoder using precomputed symbol counts.
+/// Core 4-way rANS encoder using precomputed symbol counts (kept for legacy `MODE_RANS4` tests).
+#[cfg(test)]
 #[inline(never)]
 fn encode_syms_rans4_with_counts<const ALPHA: usize>(
     syms: &[u8],
@@ -320,10 +348,8 @@ fn encode_syms_rans4_with_counts<const ALPHA: usize>(
     }
 
     let mut st = [RANS_L; 4];
-    // Estimate ~0.25 words/sym to avoid both reallocation and >128 KiB mmap overhead on typical frames.
     let mut words_rev: Vec<u16> = Vec::with_capacity(syms.len() / 4 + 64);
 
-    // Encode trailing `syms.len() % 4` symbols first (highest index down to `full_len`).
     let full_len = syms.len() & !3;
     let mut tail_i = syms.len();
     while tail_i > full_len {
@@ -332,9 +358,6 @@ fn encode_syms_rans4_with_counts<const ALPHA: usize>(
         rans_encode_scalar(&mut st[tail_i & 3], e, &mut words_rev);
     }
 
-    // 4-way register-resident reverse encoding in blocks of 64 quads (256 symbols -> <= 256 words).
-    // Branchless speculative emission into stack `block_words` eliminates per-word push checks
-    // and unpredictable renorm branch mispredictions.
     let mut block_words = [0u16; 256];
     for block in syms[..full_len].rchunks(256) {
         let bw = encode_rans4_block(&table, block, &mut st, &mut block_words);
@@ -360,7 +383,6 @@ fn encode_syms_rans4_with_counts<const ALPHA: usize>(
         out.extend_from_slice(&lane_state.to_le_bytes());
     }
 
-    // Write reversed `u16` words 4 at a time without per-word capacity checks.
     let start = out.len();
     out.resize(start + word_bytes, 0);
     let rem = words_rev.len() & 3;
@@ -376,6 +398,224 @@ fn encode_syms_rans4_with_counts<const ALPHA: usize>(
     }
     for (dst, &w) in dst_tail.chunks_exact_mut(2).zip(head_words.iter().rev()) {
         dst.copy_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(extra_bytes);
+}
+
+/// 8-byte per-symbol 11-bit tANS (FSE) encode descriptor (zero multiply, zero branches).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct TansEncSym {
+    /// `(hi_bits << 16) - split`, so `nb = (state + delta_nb_bits) >> 16` is branchless.
+    delta_nb_bits: u32,
+    /// `(cum - freq) & PROB_MASK`, so `state_table[(((state + 2048) >> nb) + delta_find) & 2047]`
+    /// maps directly to the next state in `0..2048`.
+    delta_find: u32,
+}
+
+impl TansEncSym {
+    const ZERO: Self = Self {
+        delta_nb_bits: 0,
+        delta_find: 0,
+    };
+}
+
+#[inline(never)]
+fn encode_tans4_block(
+    table: &[TansEncSym; 256],
+    state_table: &[u16; PROB_SCALE as usize],
+    block: &[u8],
+    st: &mut [u32; 4],
+    acc: &mut u64,
+    acc_bits: &mut u32,
+    block_bytes: &mut [u8; 520],
+) -> usize {
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut a = *acc;
+    let mut ab = *acc_bits & 7;
+    let mut bw = 0usize;
+
+    // Prior `ab <= 7` + 4 lanes (`<= 44` bits) => `ab <= 51 < 64`: single branchless byte-granularity
+    // flush per quad (at most 6 bytes/quad * 64 quads = 384 bytes <= 512).
+    for quad in block.chunks_exact(4).rev() {
+        let e3 = table[quad[3] as usize];
+        let nb3 = (s3 + e3.delta_nb_bits) >> 16;
+        a = (a << nb3) | ((s3 & TANS_BIT_MASK[(nb3 & 15) as usize]) as u64);
+        ab += nb3;
+        s3 =
+            state_table[((((s3 + PROB_SCALE) >> nb3) + e3.delta_find) & PROB_MASK) as usize] as u32;
+
+        let e2 = table[quad[2] as usize];
+        let nb2 = (s2 + e2.delta_nb_bits) >> 16;
+        a = (a << nb2) | ((s2 & TANS_BIT_MASK[(nb2 & 15) as usize]) as u64);
+        ab += nb2;
+        s2 =
+            state_table[((((s2 + PROB_SCALE) >> nb2) + e2.delta_find) & PROB_MASK) as usize] as u32;
+
+        let e1 = table[quad[1] as usize];
+        let nb1 = (s1 + e1.delta_nb_bits) >> 16;
+        a = (a << nb1) | ((s1 & TANS_BIT_MASK[(nb1 & 15) as usize]) as u64);
+        ab += nb1;
+        s1 =
+            state_table[((((s1 + PROB_SCALE) >> nb1) + e1.delta_find) & PROB_MASK) as usize] as u32;
+
+        let e0 = table[quad[0] as usize];
+        let nb0 = (s0 + e0.delta_nb_bits) >> 16;
+        a = (a << nb0) | ((s0 & TANS_BIT_MASK[(nb0 & 15) as usize]) as u64);
+        ab += nb0;
+        s0 =
+            state_table[((((s0 + PROB_SCALE) >> nb0) + e0.delta_find) & PROB_MASK) as usize] as u32;
+
+        let aligned = a << (64u32.wrapping_sub(ab) & 63);
+        let off = bw & 511;
+        block_bytes[off..off + 8].copy_from_slice(&aligned.to_be_bytes());
+        bw += (ab >> 3) as usize;
+        ab &= 7;
+    }
+
+    *st = [s0, s1, s2, s3];
+    *acc = a;
+    *acc_bits = ab;
+    bw
+}
+
+/// Core 4-way 11-bit tANS (FSE) encoder using precomputed symbol counts.
+#[inline(never)]
+fn encode_syms_tans4_with_counts<const ALPHA: usize>(
+    syms: &[u8],
+    counts: &[u32; ALPHA],
+    extra_bytes: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let mut freqs = [0u16; ALPHA];
+    let (present, const_sym) = normalize_freqs(counts, syms.len() as u64, &mut freqs);
+
+    if let Some(s0) = const_sym {
+        out.push(MODE_CONST);
+        out.push(s0);
+        out.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(extra_bytes);
+        return;
+    }
+
+    // Canonical two-pass FSE spread so state `u` preserves `1/(u + 2048)` stationary density.
+    let mut table_symbol = [0u8; PROB_SCALE as usize];
+    let mut table = [TansEncSym::ZERO; 256];
+    let mut sym_pos = [0u16; 256];
+    let mut pos = 0usize;
+    let mut cum = 0usize;
+    for s in 0..ALPHA {
+        let f = freqs[s] as usize;
+        if f == 0 {
+            continue;
+        }
+        let k = 31 - (f as u32).leading_zeros();
+        let hi_bits = PROB_BITS - k;
+        let split = ((f as u32) << hi_bits) - PROB_SCALE;
+        table[s] = TansEncSym {
+            delta_nb_bits: (hi_bits << 16) - split,
+            delta_find: (cum.wrapping_sub(f) as u32) & PROB_MASK,
+        };
+        sym_pos[s] = cum as u16;
+        for _ in 0..f {
+            table_symbol[pos] = s as u8;
+            pos = (pos + TANS_STEP) & PROB_MASK_USIZE;
+        }
+        cum += f;
+    }
+
+    let mut state_table = [0u16; PROB_SCALE as usize];
+    for (u, &sym_u8) in table_symbol.iter().enumerate() {
+        let s = sym_u8 as usize;
+        let idx = sym_pos[s] as usize;
+        sym_pos[s] = (idx + 1) as u16;
+        state_table[idx & PROB_MASK_USIZE] = u as u16;
+    }
+
+    let mut st = [0u32; 4];
+    let mut acc = 0u64;
+    let mut acc_bits = 0u32;
+    let mut bytes_rev: Vec<u8> = Vec::with_capacity(syms.len() / 2 + 64);
+
+    // Encode trailing `syms.len() % 4` symbols first (highest index down to `full_len`).
+    let full_len = syms.len() & !3;
+    let mut tail_i = syms.len();
+    while tail_i > full_len {
+        tail_i -= 1;
+        let lane = tail_i & 3;
+        let e = table[syms[tail_i] as usize];
+        let s = st[lane];
+        let nb = (s + e.delta_nb_bits) >> 16;
+        acc = (acc << nb) | ((s & TANS_BIT_MASK[(nb & 15) as usize]) as u64);
+        acc_bits += nb;
+        while acc_bits >= 8 {
+            acc_bits -= 8;
+            bytes_rev.push((acc >> acc_bits) as u8);
+        }
+        st[lane] =
+            state_table[((((s + PROB_SCALE) >> nb) + e.delta_find) & PROB_MASK) as usize] as u32;
+    }
+
+    let mut block_bytes = [0u8; 520];
+    for block in syms[..full_len].rchunks(256) {
+        let bw = encode_tans4_block(
+            &table,
+            &state_table,
+            block,
+            &mut st,
+            &mut acc,
+            &mut acc_bits,
+            &mut block_bytes,
+        );
+        bytes_rev.extend_from_slice(&block_bytes[..bw]);
+    }
+
+    let pad_bits = if acc_bits > 0 {
+        let pad = 8 - acc_bits;
+        let mask = (1u64 << acc_bits) - 1;
+        bytes_rev.push(((acc & mask) << pad) as u8);
+        pad
+    } else {
+        0
+    };
+    let stream_len = bytes_rev.len();
+
+    out.push(MODE_TANS4);
+    out.push((present - 1) as u8);
+    out.push(pad_bits as u8);
+
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            out.push(s as u8);
+            write_freq_varint(out, f - 1);
+        }
+    }
+
+    out.reserve(16 + stream_len + extra_bytes.len());
+    out.extend_from_slice(&(stream_len as u32).to_le_bytes());
+    out.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
+    for lane_state in st {
+        out.extend_from_slice(&(lane_state as u16).to_le_bytes());
+    }
+
+    // Reverse `bytes_rev` into `out` 8 bytes at a time via `swap_bytes`.
+    let start = out.len();
+    out.resize(start + stream_len, 0);
+    let rem = stream_len & 7;
+    let (head_bytes, chunk_bytes) = bytes_rev.split_at(rem);
+    let (dst_chunks, dst_tail) = out[start..].split_at_mut(chunk_bytes.len());
+    for (dst, src) in dst_chunks
+        .chunks_exact_mut(8)
+        .zip(chunk_bytes.chunks_exact(8).rev())
+    {
+        let v = u64::from_le_bytes(src.try_into().unwrap()).swap_bytes();
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    for (dst, &b) in dst_tail.iter_mut().zip(head_bytes.iter().rev()) {
+        *dst = b;
     }
     out.extend_from_slice(extra_bytes);
 }
@@ -465,6 +705,165 @@ fn parse_rans4_header<const ALPHA: usize>(
     *pos += split_bytes;
 
     Ok((word_count, extra_len, st))
+}
+
+/// Parse a `MODE_TANS4` frequency table and build the 2048-entry L1-resident decode LUT in one pass.
+/// When `SIGNED_RESIDUAL` is true, pre-unzigzags `sym < 64` to signed `i8` and sets `TANS_SLOW_BIT`
+/// for `sym >= 64`.
+fn parse_tans4_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
+    input: &[u8],
+    pos: &mut usize,
+    lut: &mut [u32; PROB_SCALE as usize],
+) -> Result<(u32, usize, usize, [u32; 4]), DepthError> {
+    let present_m1 = *input
+        .get(*pos)
+        .ok_or(DepthError::Truncated("tANS symbol count"))?;
+    *pos += 1;
+    let present = present_m1 as usize + 1;
+    if present < 2 || present > ALPHA {
+        return Err(DepthError::CorruptStream("invalid tANS symbol count"));
+    }
+
+    let flags = *input
+        .get(*pos)
+        .ok_or(DepthError::Truncated("tANS flags byte"))?;
+    *pos += 1;
+    if flags > 7 {
+        return Err(DepthError::CorruptStream("invalid tANS padding flags"));
+    }
+    let pad_bits = flags as u32;
+
+    let mut seen = [false; ALPHA];
+    let mut freqs = [0u16; ALPHA];
+    let mut sum = 0u32;
+    for _ in 0..present {
+        let sym = *input
+            .get(*pos)
+            .ok_or(DepthError::Truncated("tANS symbol id"))? as usize;
+        *pos += 1;
+        if sym >= ALPHA || seen[sym] {
+            return Err(DepthError::CorruptStream(
+                "invalid or duplicate tANS symbol",
+            ));
+        }
+        seen[sym] = true;
+        let f = read_freq_varint(input, pos)? as u32 + 1;
+        if f == 0 || f >= PROB_SCALE {
+            return Err(DepthError::CorruptStream("invalid tANS frequency"));
+        }
+        freqs[sym] = f as u16;
+        sum += f;
+    }
+    if sum != PROB_SCALE {
+        return Err(DepthError::CorruptStream(
+            "tANS frequency table does not sum to PROB_SCALE",
+        ));
+    }
+
+    // Canonical two-pass FSE spread + linear decode LUT construction (< 2 us).
+    let mut table_symbol = [0u8; PROB_SCALE as usize];
+    let mut sym_next = [0u16; 256];
+    let mut sym_packed = [0u32; 256];
+    let mut slot = 0usize;
+    for (s, &freq) in freqs.iter().enumerate() {
+        let f = freq as usize;
+        if f == 0 {
+            continue;
+        }
+        sym_next[s] = freq;
+        sym_packed[s] = if SIGNED_RESIDUAL {
+            if s < 64 {
+                (zigzag_decode_u32(s as u32) as i8 as u8) as u32
+            } else {
+                (s as u32) | TANS_SLOW_BIT
+            }
+        } else {
+            s as u32
+        };
+        for _ in 0..f {
+            table_symbol[slot] = s as u8;
+            slot = (slot + TANS_STEP) & PROB_MASK_USIZE;
+        }
+    }
+
+    for (dst, &sym_u8) in lut.iter_mut().zip(table_symbol.iter()) {
+        let s = sym_u8 as usize;
+        let x = sym_next[s] as u32;
+        sym_next[s] = (x + 1) as u16;
+        let nb = x.leading_zeros() - (31 - PROB_BITS);
+        let base = (x << nb) - PROB_SCALE;
+        *dst = sym_packed[s] | (nb << TANS_NB_SHIFT) | (base << TANS_BASE_SHIFT);
+    }
+
+    if *pos + 16 > input.len() {
+        return Err(DepthError::Truncated("tANS stream header"));
+    }
+    let stream_len = u32::from_le_bytes(input[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let extra_len = u32::from_le_bytes(input[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
+    *pos += 8;
+
+    let mut st = [0u32; 4];
+    for s in &mut st {
+        let v = u16::from_le_bytes(input[*pos..*pos + 2].try_into().unwrap()) as u32;
+        *pos += 2;
+        if v >= PROB_SCALE {
+            return Err(DepthError::CorruptStream("initial tANS state out of range"));
+        }
+        *s = v;
+    }
+
+    Ok((pad_bits, stream_len, extra_len, st))
+}
+
+#[cold]
+#[inline(never)]
+fn convert_tans_lut_to_signed(lut: &mut [u32; PROB_SCALE as usize]) {
+    for entry in lut.iter_mut() {
+        let e = *entry;
+        if (e & TANS_SLOW_BIT) == 0 {
+            let signed_byte = (zigzag_decode_u32(e & 0xFF) as i8 as u8) as u32;
+            *entry = (e & !0xFF) | signed_byte;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg(test)]
+fn convert_tans_lut_to_zigzag(lut: &mut [u32; PROB_SCALE as usize]) {
+    for entry in lut.iter_mut() {
+        let e = *entry;
+        if (e & TANS_SLOW_BIT) == 0 {
+            let zz = zigzag_encode_i32((e as i8) as i32);
+            *entry = (e & !0xFF) | zz;
+        }
+    }
+}
+
+#[inline(always)]
+fn tans_read_bits_checked(
+    stream: &[u8],
+    wpos: &mut usize,
+    bit_off: &mut u32,
+    nb: u32,
+) -> Result<u32, DepthError> {
+    if nb == 0 {
+        return Ok(0);
+    }
+    let rem_bytes = stream.len() - *wpos;
+    let total_bits = *bit_off + nb;
+    let need_bytes = total_bits.div_ceil(8) as usize;
+    if need_bytes > rem_bytes {
+        return Err(DepthError::Truncated("tANS bitstream"));
+    }
+    let mut raw = 0u32;
+    for i in 0..need_bytes {
+        raw |= (stream[*wpos + i] as u32) << (i * 8);
+    }
+    let val = (raw >> *bit_off) & ((1u32 << nb) - 1);
+    *wpos += (total_bits >> 3) as usize;
+    *bit_off = total_bits & 7;
+    Ok(val)
 }
 
 #[cold]
@@ -655,7 +1054,7 @@ pub(crate) fn encode_rans_residuals(zz: &[u32], out: &mut Vec<u8>) {
         c0[s] += c1[s] + c2[s] + c3[s];
     }
 
-    encode_syms_rans4_with_counts::<RESIDUAL_ALPHABET>(&syms, &c0, &extra_bytes, out);
+    encode_syms_tans4_with_counts::<RESIDUAL_ALPHABET>(&syms, &c0, &extra_bytes, out);
 }
 
 #[cfg(test)]
@@ -1023,6 +1422,336 @@ fn decode_rans4_quads_bytes(
     Ok(())
 }
 
+#[cfg(test)]
+#[inline(never)]
+fn decode_tans4_quads_u32(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8],
+    wpos: &mut usize,
+    bit_off: &mut u32,
+    st: &mut [u32; 4],
+    br: &mut BitReader<'_>,
+    quads_dst: &mut [u32],
+) -> Result<(), DepthError> {
+    let mut quad_iter = quads_dst.chunks_exact_mut(4);
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut bo = *bit_off & 7;
+    let mut w = &stream[*wpos..];
+
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(out_slice) = quad_iter.next() else {
+            break;
+        };
+        let out_q: &mut [u32; 4] = out_slice.try_into().unwrap();
+        let mut raw = u64::from_le_bytes(*w8) >> bo;
+
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let nb0 = e0 >> TANS_NB_SHIFT;
+        s0 = ((e0 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb0 as usize])) & PROB_MASK;
+        raw >>= nb0;
+        bo += nb0;
+        out_q[0] = e0 & 0xFF;
+
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let nb1 = e1 >> TANS_NB_SHIFT;
+        s1 = ((e1 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb1 as usize])) & PROB_MASK;
+        raw >>= nb1;
+        bo += nb1;
+        out_q[1] = e1 & 0xFF;
+
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let nb2 = e2 >> TANS_NB_SHIFT;
+        s2 = ((e2 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb2 as usize])) & PROB_MASK;
+        raw >>= nb2;
+        bo += nb2;
+        out_q[2] = e2 & 0xFF;
+
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        let nb3 = e3 >> TANS_NB_SHIFT;
+        s3 = ((e3 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb3 as usize])) & PROB_MASK;
+        bo += nb3;
+        out_q[3] = e3 & 0xFF;
+
+        w = &w[(bo >> 3) as usize..];
+        bo &= 7;
+
+        if ((e0 | e1 | e2 | e3) & TANS_SLOW_BIT) != 0 {
+            decode_slow_quad_u32_inplace(out_q, br)?;
+        }
+    }
+
+    let mut wp = stream.len() - w.len();
+
+    for out_slice in quad_iter {
+        let out_q: &mut [u32; 4] = out_slice.try_into().unwrap();
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+
+        out_q[0] = e0 & 0xFF;
+        out_q[1] = e1 & 0xFF;
+        out_q[2] = e2 & 0xFF;
+        out_q[3] = e3 & 0xFF;
+
+        let b0 = tans_read_bits_checked(stream, &mut wp, &mut bo, e0 >> TANS_NB_SHIFT)?;
+        let b1 = tans_read_bits_checked(stream, &mut wp, &mut bo, e1 >> TANS_NB_SHIFT)?;
+        let b2 = tans_read_bits_checked(stream, &mut wp, &mut bo, e2 >> TANS_NB_SHIFT)?;
+        let b3 = tans_read_bits_checked(stream, &mut wp, &mut bo, e3 >> TANS_NB_SHIFT)?;
+
+        s0 = ((e0 >> TANS_BASE_SHIFT) + b0) & PROB_MASK;
+        s1 = ((e1 >> TANS_BASE_SHIFT) + b1) & PROB_MASK;
+        s2 = ((e2 >> TANS_BASE_SHIFT) + b2) & PROB_MASK;
+        s3 = ((e3 >> TANS_BASE_SHIFT) + b3) & PROB_MASK;
+
+        if ((e0 | e1 | e2 | e3) & TANS_SLOW_BIT) != 0 {
+            decode_slow_quad_u32_inplace(out_q, br)?;
+        }
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    *bit_off = bo;
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_tans4_fast_run_i32(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8],
+    wpos: &mut usize,
+    bit_off: &mut u32,
+    st: &mut [u32; 4],
+    quads_dst: &mut [i32],
+) -> (usize, bool) {
+    let mut s0 = (st[0] & PROB_MASK) as usize;
+    let mut s1 = (st[1] & PROB_MASK) as usize;
+    let mut s2 = (st[2] & PROB_MASK) as usize;
+    let mut s3 = (st[3] & PROB_MASK) as usize;
+    let mut bo = *bit_off & 7;
+    let mut w = &stream[*wpos..];
+    let mut iter = quads_dst.chunks_exact_mut(4);
+    let total_quads = iter.len();
+    let mut hit_slow = false;
+
+    // Zero-call, zero-Result inner loop: `e >> 28` gives `nb` in 1 op, and
+    // `((e >> 17) + b) & PROB_MASK` computes the next state AND proves `< 2048` in 1 mask.
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(out_slice) = iter.next() else {
+            break;
+        };
+        let out_q: &mut [i32; 4] = out_slice.try_into().unwrap();
+        let mut raw = u64::from_le_bytes(*w8) >> bo;
+
+        let e0 = lut[s0];
+        let nb0 = e0 >> TANS_NB_SHIFT;
+        s0 = (((e0 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb0 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb0;
+        bo += nb0;
+        out_q[0] = (e0 as i8) as i32;
+
+        let e1 = lut[s1];
+        let nb1 = e1 >> TANS_NB_SHIFT;
+        s1 = (((e1 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb1 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb1;
+        bo += nb1;
+        out_q[1] = (e1 as i8) as i32;
+
+        let e2 = lut[s2];
+        let nb2 = e2 >> TANS_NB_SHIFT;
+        s2 = (((e2 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb2 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb2;
+        bo += nb2;
+        out_q[2] = (e2 as i8) as i32;
+
+        let e3 = lut[s3];
+        let nb3 = e3 >> TANS_NB_SHIFT;
+        s3 = (((e3 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb3 as usize])) & PROB_MASK)
+            as usize;
+        bo += nb3;
+        out_q[3] = (e3 as i8) as i32;
+
+        w = &w[(bo >> 3) as usize..];
+        bo &= 7;
+
+        if ((e0 | e1 | e2 | e3) & TANS_SLOW_BIT) != 0 {
+            hit_slow = true;
+            break;
+        }
+    }
+
+    *st = [s0 as u32, s1 as u32, s2 as u32, s3 as u32];
+    *wpos = stream.len() - w.len();
+    *bit_off = bo;
+    ((total_quads - iter.len()) << 2, hit_slow)
+}
+
+#[inline(never)]
+fn decode_tans4_quads_i32(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8],
+    wpos: &mut usize,
+    bit_off: &mut u32,
+    st: &mut [u32; 4],
+    br: &mut BitReader<'_>,
+    quads_dst: &mut [i32],
+) -> Result<(), DepthError> {
+    let mut done = 0usize;
+    let total_len = quads_dst.len() & !3;
+    while done < total_len {
+        let (n, hit_slow) =
+            decode_tans4_fast_run_i32(lut, stream, wpos, bit_off, st, &mut quads_dst[done..]);
+        done += n;
+        if hit_slow {
+            let out_q: &mut [i32; 4] = (&mut quads_dst[done - 4..done]).try_into().unwrap();
+            decode_slow_quad_i32_inplace(out_q, br)?;
+        } else {
+            break;
+        }
+    }
+
+    if done == total_len {
+        return Ok(());
+    }
+
+    let mut s0 = st[0];
+    let mut s1 = st[1];
+    let mut s2 = st[2];
+    let mut s3 = st[3];
+    let mut wp = *wpos;
+    let mut bo = *bit_off & 7;
+
+    for out_slice in quads_dst[done..total_len].chunks_exact_mut(4) {
+        let out_q: &mut [i32; 4] = out_slice.try_into().unwrap();
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+
+        out_q[0] = (e0 as i8) as i32;
+        out_q[1] = (e1 as i8) as i32;
+        out_q[2] = (e2 as i8) as i32;
+        out_q[3] = (e3 as i8) as i32;
+
+        let b0 = tans_read_bits_checked(stream, &mut wp, &mut bo, e0 >> TANS_NB_SHIFT)?;
+        let b1 = tans_read_bits_checked(stream, &mut wp, &mut bo, e1 >> TANS_NB_SHIFT)?;
+        let b2 = tans_read_bits_checked(stream, &mut wp, &mut bo, e2 >> TANS_NB_SHIFT)?;
+        let b3 = tans_read_bits_checked(stream, &mut wp, &mut bo, e3 >> TANS_NB_SHIFT)?;
+
+        s0 = ((e0 >> TANS_BASE_SHIFT) + b0) & PROB_MASK;
+        s1 = ((e1 >> TANS_BASE_SHIFT) + b1) & PROB_MASK;
+        s2 = ((e2 >> TANS_BASE_SHIFT) + b2) & PROB_MASK;
+        s3 = ((e3 >> TANS_BASE_SHIFT) + b3) & PROB_MASK;
+
+        if ((e0 | e1 | e2 | e3) & TANS_SLOW_BIT) != 0 {
+            decode_slow_quad_i32_inplace(out_q, br)?;
+        }
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    *bit_off = bo;
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_tans4_quads_bytes(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8],
+    wpos: &mut usize,
+    bit_off: &mut u32,
+    st: &mut [u32; 4],
+    quads_dst: &mut [u8],
+) -> Result<(), DepthError> {
+    let mut quad_iter = quads_dst.chunks_exact_mut(4);
+    let mut s0 = (st[0] & PROB_MASK) as usize;
+    let mut s1 = (st[1] & PROB_MASK) as usize;
+    let mut s2 = (st[2] & PROB_MASK) as usize;
+    let mut s3 = (st[3] & PROB_MASK) as usize;
+    let mut bo = *bit_off & 7;
+    let mut w = &stream[*wpos..];
+
+    while let Some(w8) = w.first_chunk::<8>() {
+        let Some(dst_q) = quad_iter.next() else {
+            break;
+        };
+        let mut raw = u64::from_le_bytes(*w8) >> bo;
+
+        let e0 = lut[s0];
+        let nb0 = e0 >> TANS_NB_SHIFT;
+        s0 = (((e0 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb0 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb0;
+        bo += nb0;
+        dst_q[0] = e0 as u8;
+
+        let e1 = lut[s1];
+        let nb1 = e1 >> TANS_NB_SHIFT;
+        s1 = (((e1 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb1 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb1;
+        bo += nb1;
+        dst_q[1] = e1 as u8;
+
+        let e2 = lut[s2];
+        let nb2 = e2 >> TANS_NB_SHIFT;
+        s2 = (((e2 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb2 as usize])) & PROB_MASK)
+            as usize;
+        raw >>= nb2;
+        bo += nb2;
+        dst_q[2] = e2 as u8;
+
+        let e3 = lut[s3];
+        let nb3 = e3 >> TANS_NB_SHIFT;
+        s3 = (((e3 >> TANS_BASE_SHIFT) + ((raw as u32) & TANS_BIT_MASK[nb3 as usize])) & PROB_MASK)
+            as usize;
+        bo += nb3;
+        dst_q[3] = e3 as u8;
+
+        w = &w[(bo >> 3) as usize..];
+        bo &= 7;
+    }
+
+    let mut wp = stream.len() - w.len();
+    let mut s0 = s0 as u32;
+    let mut s1 = s1 as u32;
+    let mut s2 = s2 as u32;
+    let mut s3 = s3 as u32;
+
+    for dst_q in quad_iter {
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+
+        dst_q[0] = e0 as u8;
+        dst_q[1] = e1 as u8;
+        dst_q[2] = e2 as u8;
+        dst_q[3] = e3 as u8;
+
+        let b0 = tans_read_bits_checked(stream, &mut wp, &mut bo, e0 >> TANS_NB_SHIFT)?;
+        let b1 = tans_read_bits_checked(stream, &mut wp, &mut bo, e1 >> TANS_NB_SHIFT)?;
+        let b2 = tans_read_bits_checked(stream, &mut wp, &mut bo, e2 >> TANS_NB_SHIFT)?;
+        let b3 = tans_read_bits_checked(stream, &mut wp, &mut bo, e3 >> TANS_NB_SHIFT)?;
+
+        s0 = ((e0 >> TANS_BASE_SHIFT) + b0) & PROB_MASK;
+        s1 = ((e1 >> TANS_BASE_SHIFT) + b1) & PROB_MASK;
+        s2 = ((e2 >> TANS_BASE_SHIFT) + b2) & PROB_MASK;
+        s3 = ((e3 >> TANS_BASE_SHIFT) + b3) & PROB_MASK;
+    }
+
+    *st = [s0, s1, s2, s3];
+    *wpos = wp;
+    *bit_off = bo;
+    Ok(())
+}
+
 enum RansDecKind<'a> {
     Empty,
     Const {
@@ -1035,6 +1764,15 @@ enum RansDecKind<'a> {
         lut_signed: bool,
         words: &'a [u8],
         wpos: usize,
+        st: [u32; 4],
+        br: BitReader<'a>,
+    },
+    Tans4 {
+        lut: &'a mut [u32; PROB_SCALE as usize],
+        lut_signed: bool,
+        stream: &'a [u8],
+        wpos: usize,
+        bit_off: u32,
         st: [u32; 4],
         br: BitReader<'a>,
     },
@@ -1090,6 +1828,43 @@ impl<'a> RansResidualDecoder<'a> {
                     base,
                     nbits,
                     br: BitReader::new(&input[6..]),
+                },
+                remaining: count,
+            });
+        }
+
+        if mode == MODE_TANS4 {
+            let (pad_bits, stream_len, extra_len, st) =
+                parse_tans4_header::<RESIDUAL_ALPHABET, true>(input, &mut pos, lut_storage)?;
+            let stream_end = pos
+                .checked_add(stream_len)
+                .ok_or(DepthError::CorruptStream("tANS stream length overflow"))?;
+            let total_end = stream_end
+                .checked_add(extra_len)
+                .ok_or(DepthError::CorruptStream("tANS stream length overflow"))?;
+            if total_end != input.len() {
+                return Err(DepthError::CorruptStream("tANS payload length mismatch"));
+            }
+            let stream = &input[pos..stream_end];
+            if pad_bits > 0 {
+                let first = *stream
+                    .first()
+                    .ok_or(DepthError::CorruptStream("tANS padding on empty stream"))?;
+                if (first & ((1u8 << pad_bits) - 1)) != 0 {
+                    return Err(DepthError::CorruptStream(
+                        "nonzero padding bits in tANS stream",
+                    ));
+                }
+            }
+            return Ok(Self {
+                kind: RansDecKind::Tans4 {
+                    lut: lut_storage,
+                    lut_signed: true,
+                    stream,
+                    wpos: 0,
+                    bit_off: pad_bits,
+                    st,
+                    br: BitReader::new(&input[stream_end..total_end]),
                 },
                 remaining: count,
             });
@@ -1183,6 +1958,49 @@ impl<'a> RansResidualDecoder<'a> {
                 *wpos = wp;
                 Ok(take)
             }
+            RansDecKind::Tans4 {
+                lut,
+                lut_signed,
+                stream,
+                wpos,
+                bit_off,
+                st,
+                br,
+            } => {
+                if *lut_signed {
+                    convert_tans_lut_to_zigzag(lut);
+                    *lut_signed = false;
+                }
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
+                let stream_slice: &[u8] = stream;
+                let full_len = take & !3;
+                let (quads_dst, tail_dst) = dst[..take].split_at_mut(full_len);
+                if !quads_dst.is_empty() {
+                    decode_tans4_quads_u32(
+                        lut_ref,
+                        stream_slice,
+                        wpos,
+                        bit_off,
+                        st,
+                        br,
+                        quads_dst,
+                    )?;
+                }
+
+                let mut wp = *wpos;
+                let mut bo = *bit_off;
+                for (lane, slot) in tail_dst.iter_mut().enumerate() {
+                    let e = lut_ref[(st[lane] & PROB_MASK) as usize];
+                    let b =
+                        tans_read_bits_checked(stream_slice, &mut wp, &mut bo, e >> TANS_NB_SHIFT)?;
+                    st[lane] = ((e >> TANS_BASE_SHIFT) + b) & PROB_MASK;
+                    let sym = (e & 0xFF) as usize;
+                    *slot = CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?;
+                }
+                *wpos = wp;
+                *bit_off = bo;
+                Ok(take)
+            }
         }
     }
 
@@ -1245,6 +2063,53 @@ impl<'a> RansResidualDecoder<'a> {
                 *wpos = wp;
                 Ok(take)
             }
+            RansDecKind::Tans4 {
+                lut,
+                lut_signed,
+                stream,
+                wpos,
+                bit_off,
+                st,
+                br,
+            } => {
+                if !*lut_signed {
+                    convert_tans_lut_to_signed(lut);
+                    *lut_signed = true;
+                }
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
+                let stream_slice: &[u8] = stream;
+                let full_len = take & !3;
+                let (quads_dst, tail_dst) = dst[..take].split_at_mut(full_len);
+                if !quads_dst.is_empty() {
+                    decode_tans4_quads_i32(
+                        lut_ref,
+                        stream_slice,
+                        wpos,
+                        bit_off,
+                        st,
+                        br,
+                        quads_dst,
+                    )?;
+                }
+
+                let mut wp = *wpos;
+                let mut bo = *bit_off;
+                for (lane, slot) in tail_dst.iter_mut().enumerate() {
+                    let e = lut_ref[(st[lane] & PROB_MASK) as usize];
+                    let b =
+                        tans_read_bits_checked(stream_slice, &mut wp, &mut bo, e >> TANS_NB_SHIFT)?;
+                    st[lane] = ((e >> TANS_BASE_SHIFT) + b) & PROB_MASK;
+                    *slot = if (e & TANS_SLOW_BIT) == 0 {
+                        (e as i8) as i32
+                    } else {
+                        let sym = (e & 0xFF) as usize;
+                        zigzag_decode_u32(CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?)
+                    };
+                }
+                *wpos = wp;
+                *bit_off = bo;
+                Ok(take)
+            }
         }
     }
 
@@ -1268,6 +2133,24 @@ impl<'a> RansResidualDecoder<'a> {
                 if st != [RANS_L; 4] {
                     return Err(DepthError::CorruptStream(
                         "rANS final state verification failed",
+                    ));
+                }
+                br.finish()
+            }
+            RansDecKind::Tans4 {
+                stream,
+                wpos,
+                bit_off,
+                st,
+                br,
+                ..
+            } => {
+                if wpos != stream.len() || bit_off != 0 {
+                    return Err(DepthError::CorruptStream("trailing tANS bitstream data"));
+                }
+                if st != [0; 4] {
+                    return Err(DepthError::CorruptStream(
+                        "tANS final state verification failed",
                     ));
                 }
                 br.finish()
@@ -1317,10 +2200,10 @@ pub(crate) fn encode_rans_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     for s in 0..BYTE_ALPHABET {
         c0[s] += c1[s] + c2[s] + c3[s];
     }
-    encode_syms_rans4_with_counts::<BYTE_ALPHABET>(bytes, &c0, &[], out);
+    encode_syms_tans4_with_counts::<BYTE_ALPHABET>(bytes, &c0, &[], out);
 }
 
-/// Decode `count` bytes from a 4-way Recoil rANS byte stream (with branchless renorm).
+/// Decode `count` bytes from a 4-way tANS or Recoil rANS byte stream.
 #[inline(never)]
 pub(crate) fn decode_rans_bytes(
     input: &[u8],
@@ -1354,6 +2237,60 @@ pub(crate) fn decode_rans_bytes(
             ));
         }
         out.resize(count, input[1]);
+        return Ok(());
+    }
+
+    if mode == MODE_TANS4 {
+        let mut lut = [0u32; PROB_SCALE as usize];
+        let (pad_bits, stream_len, extra_len, mut st) =
+            parse_tans4_header::<BYTE_ALPHABET, false>(input, &mut pos, &mut lut)?;
+        if extra_len != 0 {
+            return Err(DepthError::CorruptStream(
+                "unexpected extra bytes in tANS byte stream",
+            ));
+        }
+        if pos.checked_add(stream_len) != Some(input.len()) {
+            return Err(DepthError::CorruptStream(
+                "tANS byte stream length mismatch",
+            ));
+        }
+        let stream = &input[pos..];
+        if pad_bits > 0 {
+            let first = *stream
+                .first()
+                .ok_or(DepthError::CorruptStream("tANS padding on empty stream"))?;
+            if (first & ((1u8 << pad_bits) - 1)) != 0 {
+                return Err(DepthError::CorruptStream(
+                    "nonzero padding bits in tANS byte stream",
+                ));
+            }
+        }
+
+        let mut wpos = 0usize;
+        let mut bit_off = pad_bits;
+        out.resize(count, 0);
+
+        let full_len = count & !3;
+        let (quads_dst, tail_dst) = out[..count].split_at_mut(full_len);
+        if !quads_dst.is_empty() {
+            decode_tans4_quads_bytes(&lut, stream, &mut wpos, &mut bit_off, &mut st, quads_dst)?;
+        }
+
+        for (lane, slot) in tail_dst.iter_mut().enumerate() {
+            let e = lut[(st[lane] & PROB_MASK) as usize];
+            let b = tans_read_bits_checked(stream, &mut wpos, &mut bit_off, e >> TANS_NB_SHIFT)?;
+            st[lane] = ((e >> TANS_BASE_SHIFT) + b) & PROB_MASK;
+            *slot = e as u8;
+        }
+
+        if wpos != stream.len() || bit_off != 0 {
+            return Err(DepthError::CorruptStream("trailing tANS byte stream data"));
+        }
+        if st != [0; 4] {
+            return Err(DepthError::CorruptStream(
+                "tANS byte final state verification failed",
+            ));
+        }
         return Ok(());
     }
 
@@ -1527,7 +2464,9 @@ mod tests {
 
     #[test]
     fn rans_bytes_roundtrip_edge_lengths() {
-        for &len in &[0usize, 1, 2, 3, 4, 5, 7, 15, 255, 256, 257, 1029] {
+        for &len in &[
+            0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 64, 255, 256, 257, 1029, 2000,
+        ] {
             let data: Vec<u8> = (0..len)
                 .map(|i| match i % 5 {
                     0..=2 => 0xFF,
@@ -1537,9 +2476,338 @@ mod tests {
                 .collect();
             let mut enc = Vec::new();
             encode_rans_bytes(&data, &mut enc);
+            if len >= 4 {
+                assert_eq!(enc[0], MODE_TANS4, "len={len}");
+            } else if len >= 1 {
+                assert_eq!(enc[0], MODE_CONST, "len={len}");
+            }
             let mut dec = Vec::new();
             decode_rans_bytes(&enc, len, &mut dec).unwrap();
             assert_eq!(dec, data, "len={len}");
         }
+
+        // Skewed byte stream (>95% 0xFF -> freq > 1024 -> nb_bits == 0 transitions)
+        let mut skewed = vec![0xFFu8; 1027];
+        for i in (0..skewed.len()).step_by(37) {
+            skewed[i] = (i & 0xFF) as u8;
+        }
+        let mut enc = Vec::new();
+        encode_rans_bytes(&skewed, &mut enc);
+        assert_eq!(enc[0], MODE_TANS4);
+        let mut dec = Vec::new();
+        decode_rans_bytes(&enc, skewed.len(), &mut dec).unwrap();
+        assert_eq!(dec, skewed);
+
+        // Uniform all-256-symbol byte stream
+        let uniform: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
+        enc.clear();
+        encode_rans_bytes(&uniform, &mut enc);
+        assert_eq!(enc[0], MODE_TANS4);
+        decode_rans_bytes(&enc, uniform.len(), &mut dec).unwrap();
+        assert_eq!(dec, uniform);
+
+        // Single-byte constant stream emits MODE_CONST
+        let constant = vec![0xA5u8; 313];
+        enc.clear();
+        encode_rans_bytes(&constant, &mut enc);
+        assert_eq!(enc[0], MODE_CONST);
+        decode_rans_bytes(&enc, constant.len(), &mut dec).unwrap();
+        assert_eq!(dec, constant);
+    }
+
+    #[test]
+    fn tans4_residuals_roundtrip_distributions_and_edges() {
+        let mut lut = [0u32; RANS_LUT_LEN];
+        let mut enc = Vec::new();
+        let mut dec_u32 = Vec::new();
+
+        // 1. Edge lengths 1..=2000 (mixed small + slow + extreme 131070)
+        for &len in &[
+            1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255,
+            256, 257, 511, 512, 513, 1023, 1024, 1025, 1999, 2000,
+        ] {
+            let data: Vec<u32> = (0..len)
+                .map(|i| match i % 11 {
+                    0..=5 => (i % 5) as u32,
+                    6 => 63,
+                    7 => 64 + ((i * 7) % 1900) as u32,
+                    8 => 2048 + ((i * 97) % 60_000) as u32,
+                    9 => 131_070,
+                    _ => 0,
+                })
+                .collect();
+            enc.clear();
+            encode_rans_residuals(&data, &mut enc);
+            if len == 1 {
+                assert_eq!(enc[0], MODE_CONST);
+            } else {
+                assert_eq!(enc[0], MODE_TANS4, "len={len}");
+            }
+            decode_rans_residuals(&enc, len, &mut dec_u32).unwrap();
+            assert_eq!(dec_u32, data, "u32 roundtrip len={len}");
+
+            let expected_i32: Vec<i32> = data.iter().map(|&v| zigzag_decode_u32(v)).collect();
+            let mut dec = RansResidualDecoder::new(&enc, len, &mut lut).unwrap();
+            let mut got_i32 = Vec::with_capacity(len);
+            let mut chunk = [0i32; 128];
+            loop {
+                let n = dec.decode_chunk_i32(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got_i32.extend_from_slice(&chunk[..n]);
+            }
+            dec.finish().unwrap();
+            assert_eq!(got_i32, expected_i32, "i32 roundtrip len={len}");
+        }
+
+        // 2. Heavily skewed (freq > 1024 -> nb_bits == 0 AND freq == 1 -> nb_bits == 11 in same table!)
+        let mut ultra_skewed = vec![0u32; 2048];
+        ultra_skewed[0] = 131_070;
+        ultra_skewed[1023] = 1;
+        enc.clear();
+        encode_rans_residuals(&ultra_skewed, &mut enc);
+        assert_eq!(enc[0], MODE_TANS4);
+        decode_rans_residuals(&enc, ultra_skewed.len(), &mut dec_u32).unwrap();
+        assert_eq!(dec_u32, ultra_skewed);
+
+        let mut dec = RansResidualDecoder::new(&enc, ultra_skewed.len(), &mut lut).unwrap();
+        let mut got_i32 = vec![0i32; ultra_skewed.len()];
+        assert_eq!(
+            dec.decode_chunk_i32(&mut got_i32).unwrap(),
+            ultra_skewed.len()
+        );
+        dec.finish().unwrap();
+        let expected_i32: Vec<i32> = ultra_skewed.iter().map(|&v| zigzag_decode_u32(v)).collect();
+        assert_eq!(got_i32, expected_i32);
+
+        // 3. Uniform across all 80 residual classes including extreme 131070
+        let mut uniform = Vec::with_capacity(1600);
+        for rep in 0..20u32 {
+            for cls in 0..RESIDUAL_ALPHABET {
+                let base = CLASS_BASE[cls];
+                let eb = CLASS_EXTRA_BITS[cls];
+                let extra = if eb == 0 {
+                    0
+                } else {
+                    (rep * 131) & ((1u32 << eb) - 1)
+                };
+                uniform.push((base + extra).min(131_070));
+            }
+        }
+        enc.clear();
+        encode_rans_residuals(&uniform, &mut enc);
+        assert_eq!(enc[0], MODE_TANS4);
+        decode_rans_residuals(&enc, uniform.len(), &mut dec_u32).unwrap();
+        assert_eq!(dec_u32, uniform);
+
+        // 4. Constant streams (fast class and slow extreme 131070 class)
+        for &val in &[0u32, 63, 64, 131_070] {
+            let constant = vec![val; 133];
+            enc.clear();
+            encode_rans_residuals(&constant, &mut enc);
+            assert_eq!(enc[0], MODE_CONST);
+            decode_rans_residuals(&enc, constant.len(), &mut dec_u32).unwrap();
+            assert_eq!(dec_u32, constant);
+        }
+    }
+
+    #[test]
+    fn legacy_rans4_decode_compatibility() {
+        // Construct legacy v0.1.0 MODE_RANS4 residual stream and verify both u32 and i32 decode.
+        let mut data = Vec::with_capacity(1029);
+        for i in 0..1029u32 {
+            let v = match i % 9 {
+                0..=4 => i % 6,
+                5 => 63,
+                6 => 64 + (i % 400),
+                7 => 4096 + (i * 19) % 10_000,
+                _ => 131_070,
+            };
+            data.push(v);
+        }
+        let mut syms = vec![0u8; data.len()];
+        let mut extra = Vec::new();
+        let mut bit_buf = 0u64;
+        let mut bit_cnt = 0u32;
+        let mut counts = [0u32; RESIDUAL_ALPHABET];
+        classify_slow_quad(
+            &data,
+            &mut syms,
+            &mut counts,
+            &mut bit_buf,
+            &mut bit_cnt,
+            &mut extra,
+        );
+        if bit_cnt > 0 {
+            extra.push((bit_buf & 0xFF) as u8);
+        }
+
+        let mut legacy_res = Vec::new();
+        encode_syms_rans4_with_counts::<RESIDUAL_ALPHABET>(&syms, &counts, &extra, &mut legacy_res);
+        assert_eq!(legacy_res[0], MODE_RANS4);
+
+        let mut dec_u32 = Vec::new();
+        decode_rans_residuals(&legacy_res, data.len(), &mut dec_u32).unwrap();
+        assert_eq!(dec_u32, data);
+
+        let expected_i32: Vec<i32> = data.iter().map(|&v| zigzag_decode_u32(v)).collect();
+        let mut lut = [0u32; RANS_LUT_LEN];
+        let mut dec = RansResidualDecoder::new(&legacy_res, data.len(), &mut lut).unwrap();
+        let mut got_i32 = Vec::new();
+        let mut buf = [0i32; 128];
+        loop {
+            let n = dec.decode_chunk_i32(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got_i32.extend_from_slice(&buf[..n]);
+        }
+        dec.finish().unwrap();
+        assert_eq!(got_i32, expected_i32);
+
+        // Construct legacy v0.1.0 MODE_RANS4 byte stream and verify decode_rans_bytes.
+        let bytes: Vec<u8> = (0..517)
+            .map(|i| if i % 4 == 0 { 0x00 } else { (i * 29) as u8 })
+            .collect();
+        let mut bcounts = [0u32; BYTE_ALPHABET];
+        for &b in &bytes {
+            bcounts[b as usize] += 1;
+        }
+        let mut legacy_bytes = Vec::new();
+        encode_syms_rans4_with_counts::<BYTE_ALPHABET>(&bytes, &bcounts, &[], &mut legacy_bytes);
+        assert_eq!(legacy_bytes[0], MODE_RANS4);
+        let mut dec_bytes = Vec::new();
+        decode_rans_bytes(&legacy_bytes, bytes.len(), &mut dec_bytes).unwrap();
+        assert_eq!(dec_bytes, bytes);
+    }
+
+    #[test]
+    fn tans4_adversarial_corrupt_and_truncated_streams() {
+        let mut lut = [0u32; RANS_LUT_LEN];
+
+        // Helper: decode full residual stream with decode_chunk_i32 + finish.
+        let try_dec_res =
+            |buf: &[u8], count: usize, lut: &mut [u32; RANS_LUT_LEN]| -> Result<(), DepthError> {
+                let mut dec = RansResidualDecoder::new(buf, count, lut)?;
+                let mut tmp = [0i32; 64];
+                let mut rem = count;
+                while rem > 0 {
+                    let n = dec.decode_chunk_i32(&mut tmp)?;
+                    if n == 0 {
+                        break;
+                    }
+                    rem -= n;
+                }
+                dec.finish()
+            };
+
+        // Valid residual stream for mutation tests
+        let data: Vec<u32> = (0..131u32)
+            .map(|i| if i % 7 == 0 { 100 + i * 3 } else { i % 9 })
+            .collect();
+        let mut enc_res = Vec::new();
+        encode_rans_residuals(&data, &mut enc_res);
+        assert_eq!(enc_res[0], MODE_TANS4);
+
+        // Every strict prefix truncation must cleanly return Err (never panic).
+        for cut in 0..enc_res.len() {
+            assert!(
+                try_dec_res(&enc_res[..cut], data.len(), &mut lut).is_err(),
+                "expected Err on truncated residual stream cut={cut}/{}",
+                enc_res.len()
+            );
+        }
+
+        // Trailing garbage byte
+        let mut with_trail = enc_res.clone();
+        with_trail.push(0);
+        assert!(try_dec_res(&with_trail, data.len(), &mut lut).is_err());
+
+        // Unknown mode byte
+        let mut bad_mode = enc_res.clone();
+        bad_mode[0] = 3;
+        assert!(try_dec_res(&bad_mode, data.len(), &mut lut).is_err());
+
+        // Invalid padding flags (> 7)
+        let mut bad_flags = enc_res.clone();
+        bad_flags[2] = 8;
+        assert!(try_dec_res(&bad_flags, data.len(), &mut lut).is_err());
+
+        // Nonzero padding bits when pad_bits > 0: craft a stream with pad_bits = 1..7 and flip LSB
+        let mut found_pad = false;
+        for len in 5..30usize {
+            let sample: Vec<u32> = (0..len as u32).map(|i| i % 5).collect();
+            let mut s = Vec::new();
+            encode_rans_residuals(&sample, &mut s);
+            if s[0] == MODE_TANS4 && s[2] > 0 {
+                // Locate stream start (skip mode, present_m1, flags, freq table, 16-byte header)
+                let present = s[1] as usize + 1;
+                let mut p = 3usize;
+                for _ in 0..present {
+                    p += 1;
+                    let _ = read_freq_varint(&s, &mut p).unwrap();
+                }
+                p += 16;
+                let mut bad_pad = s.clone();
+                bad_pad[p] |= 1; // bit 0 is guaranteed inside pad_bits since pad_bits >= 1
+                assert!(try_dec_res(&bad_pad, sample.len(), &mut lut).is_err());
+                found_pad = true;
+                break;
+            }
+        }
+        assert!(found_pad, "expected at least one sample with pad_bits > 0");
+
+        // Bit-flip in bitstream payload must fail final-state or length verification
+        let present = enc_res[1] as usize + 1;
+        let mut hdr_end = 3usize;
+        for _ in 0..present {
+            hdr_end += 1;
+            let _ = read_freq_varint(&enc_res, &mut hdr_end).unwrap();
+        }
+        let stream_start = hdr_end + 16;
+        let mut flipped = enc_res.clone();
+        flipped[stream_start + 5] ^= 0x80;
+        assert!(try_dec_res(&flipped, data.len(), &mut lut).is_err());
+
+        // Initial state >= PROB_SCALE (2048)
+        let mut bad_state = enc_res.clone();
+        bad_state[hdr_end + 8..hdr_end + 10].copy_from_slice(&2048u16.to_le_bytes());
+        assert!(try_dec_res(&bad_state, data.len(), &mut lut).is_err());
+
+        // Wrong symbol count (too few / too many)
+        assert!(try_dec_res(&enc_res, data.len() - 1, &mut lut).is_err());
+        assert!(try_dec_res(&enc_res, data.len() + 4, &mut lut).is_err());
+        assert!(try_dec_res(&enc_res, 0, &mut lut).is_err());
+
+        // Corrupt frequency tables: present < 2, duplicate sym, out-of-range sym, wrong sum
+        let bad_present = [MODE_TANS4, 0, 0, 0, 0];
+        assert!(try_dec_res(&bad_present, 4, &mut lut).is_err());
+        let bad_dup = [MODE_TANS4, 1, 0, 0, 0xFF, 0x07, 0, 0xFF, 0x07];
+        assert!(try_dec_res(&bad_dup, 4, &mut lut).is_err());
+        let bad_sym = [MODE_TANS4, 1, 0, 80, 0xFF, 0x07, 0, 0xFF, 0x07];
+        assert!(try_dec_res(&bad_sym, 4, &mut lut).is_err());
+        let bad_sum = [MODE_TANS4, 1, 0, 0, 10, 1, 10];
+        assert!(try_dec_res(&bad_sum, 4, &mut lut).is_err());
+
+        // Byte stream truncations and corruptions
+        let bdata: Vec<u8> = (0..129).map(|i| (i * 17) as u8).collect();
+        let mut enc_b = Vec::new();
+        encode_rans_bytes(&bdata, &mut enc_b);
+        assert_eq!(enc_b[0], MODE_TANS4);
+        let mut out_b = Vec::new();
+        for cut in 0..enc_b.len() {
+            assert!(
+                decode_rans_bytes(&enc_b[..cut], bdata.len(), &mut out_b).is_err(),
+                "expected Err on truncated byte stream cut={cut}/{}",
+                enc_b.len()
+            );
+        }
+        let mut bad_bmode = enc_b.clone();
+        bad_bmode[0] = 9;
+        assert!(decode_rans_bytes(&bad_bmode, bdata.len(), &mut out_b).is_err());
+        let mut bad_btrail = enc_b.clone();
+        bad_btrail.push(0x42);
+        assert!(decode_rans_bytes(&bad_btrail, bdata.len(), &mut out_b).is_err());
     }
 }
