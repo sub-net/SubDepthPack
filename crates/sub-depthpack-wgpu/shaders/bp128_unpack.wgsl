@@ -105,6 +105,8 @@ fn bp128_unpack(
     workgroupBarrier();
 
     // Stage 2: Patch high-bit exceptions in parallel.
+    // Host `scan_pfor_blocks` guarantees every exception index is unique and `< elem_count`,
+    // and every patched ZigZag value fits within `0..=131070`, so writes are data-race free.
     if (lid < exc_count) {
         let idx = read_u8(desc.exc_idx_off + lid);
         let hi_base = desc.exc_idx_off + exc_count;

@@ -1,8 +1,50 @@
 use sub_depthpack_core::{
-    encode_frame, encode_sequence, ChannelKind, DepthError, DepthSpec, EncodeOptions,
-    EntropyBackend, Predictor,
+    crc32c, encode_frame, encode_sequence, ChannelKind, DepthError, DepthSpec, EncodeOptions,
+    EntropyBackend, Predictor, FLAG_ALL_VALID, MAGIC, VERSION,
 };
 use sub_depthpack_wgpu::{prepare_pfor_frame, prepare_pfor_sequence};
+
+/// Build a valid single-frame SDP1 container with custom raw frame payload sections.
+fn build_raw_single_frame_sdp(
+    width: u32,
+    height: u32,
+    flags: u8,
+    valid_count: u32,
+    mask_payload: &[u8],
+    residual_payload: &[u8],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(17 + mask_payload.len() + residual_payload.len());
+    frame.push(flags);
+    frame.extend_from_slice(&valid_count.to_le_bytes());
+    frame.extend_from_slice(&(mask_payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes()); // row_mode_len = 0 (I-frame)
+    frame.extend_from_slice(&(residual_payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(mask_payload);
+    frame.extend_from_slice(residual_payload);
+
+    let mut sdp = Vec::with_capacity(48 + 12 + frame.len());
+    sdp.extend_from_slice(MAGIC);
+    sdp.push(VERSION);
+    sdp.push(ChannelKind::DepthMm as u8);
+    sdp.push(Predictor::HorizDelta as u8);
+    sdp.push(EntropyBackend::SimdPfor as u8);
+    sdp.extend_from_slice(&width.to_le_bytes());
+    sdp.extend_from_slice(&height.to_le_bytes());
+    sdp.extend_from_slice(&1u32.to_le_bytes()); // frame_count = 1
+    sdp.extend_from_slice(&1u16.to_le_bytes()); // quant_step = 1
+    sdp.extend_from_slice(&0u16.to_le_bytes()); // zero_value = 0
+    sdp.extend_from_slice(&1u32.to_le_bytes()); // unit_scale_num
+    sdp.extend_from_slice(&1000u32.to_le_bytes()); // unit_scale_den
+    sdp.extend_from_slice(&0i32.to_le_bytes()); // unit_offset
+    sdp.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+    let crc = crc32c(&sdp[0..44]);
+    sdp.extend_from_slice(&crc.to_le_bytes());
+    // Frame index entry 0: offset=0, len=frame.len()
+    sdp.extend_from_slice(&0u64.to_le_bytes());
+    sdp.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    sdp.extend_from_slice(&frame);
+    sdp
+}
 
 fn lcg(seed: &mut u64) -> u32 {
     *seed = seed
@@ -211,4 +253,74 @@ fn prepare_pfor_handles_all_zero_and_all_valid_edge_frames() {
     assert_eq!(prep_valid.blocks.len(), 1);
     assert!(prep_valid.blocks[0].is_tail());
     assert_eq!(prep_valid.blocks[0].elem_count(), 105);
+}
+
+#[test]
+fn prepare_pfor_rejects_duplicate_oob_and_overflow_exceptions() {
+    // 1. Duplicate exception index inside a tail block (4 elements, b=0, has_exc=1, fmt=0 (1B)).
+    //    hdr = 0x20 (has_exc=1, b=0, fmt=0), exc_count_m1 = 1 (2 exceptions), indices = [1, 1], hi = [5, 6].
+    let dup_res = [0x20u8, 1, 1, 1, 5, 6];
+    let sdp_dup = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &dup_res);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_dup, 0),
+        Err(DepthError::CorruptStream("duplicate PFOR exception index"))
+    );
+
+    // 2. Out-of-range exception index (`idx = 4 >= elem_count = 4` in tail block).
+    let oob_tail_res = [0x20u8, 0, 4, 5];
+    let sdp_oob_tail = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &oob_tail_res);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_oob_tail, 0),
+        Err(DepthError::CorruptStream("PFOR exception index out of range"))
+    );
+
+    // 3. Out-of-range exception index (`idx = 128 >= 128`) in a full BP128 block (b=0).
+    let oob_full_res = [0x20u8, 0, 128, 1];
+    let sdp_oob_full = build_raw_single_frame_sdp(128, 1, FLAG_ALL_VALID, 128, &[], &oob_full_res);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_oob_full, 0),
+        Err(DepthError::CorruptStream("PFOR exception index out of range"))
+    );
+
+    // 4. Patched value > 131_070 via `hi << b > 131_070` (b=1, fmt=2 (3B), hi=65536 -> 131_072).
+    //    hdr = 1 | 0x20 | (2 << 6) = 0xA1; packed tail for 4 elems * 1 bit = 1 byte (0x00).
+    let mut hi_over = vec![0xA1u8, 0x00, 0, 0];
+    hi_over.extend_from_slice(&65_536u32.to_le_bytes()[..3]);
+    let sdp_hi_over = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &hi_over);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_hi_over, 0),
+        Err(DepthError::CorruptStream(
+            "PFOR patched residual out of 17-bit range"
+        ))
+    );
+
+    // 5. Exact boundary `patched == 131_071` via `b=1, hi=65535 (hi<<1 = 131_070), low_v=1`:
+    //    must be rejected (matching CPU `apply_exceptions`), whereas `low_v=0` (`131_070`) passes.
+    //    hdr = 1 | 0x20 | (1 << 6) = 0x61 (b=1, has_exc=1, fmt=1 (2B)).
+    let mut bound_bad = vec![0x61u8, 0x01, 0, 0]; // slot 0 low bit = 1 -> 131_070 | 1 = 131_071
+    bound_bad.extend_from_slice(&65_535u16.to_le_bytes());
+    let sdp_bound_bad = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &bound_bad);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_bound_bad, 0),
+        Err(DepthError::CorruptStream(
+            "PFOR patched residual out of 17-bit range"
+        ))
+    );
+
+    let mut bound_ok = vec![0x61u8, 0x00, 0, 0]; // slot 0 low bit = 0 -> 131_070 | 0 = 131_070
+    bound_ok.extend_from_slice(&65_535u16.to_le_bytes());
+    let sdp_bound_ok = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &bound_ok);
+    assert!(prepare_pfor_frame(&sdp_bound_ok, 0).is_ok());
+}
+
+#[test]
+fn prepare_pfor_fails_fast_on_malformed_tall_frame_before_row_meta_alloc() {
+    // `1 x 67_108_864` frame with valid_count=1 and empty (truncated) PFOR stream:
+    // must fail immediately in `scan_pfor_blocks` without allocating ~1 GiB `row_meta`.
+    let mask_dummy = [0x01u8]; // would also be invalid mask, but PFOR scan runs first
+    let sdp_tall_bad = build_raw_single_frame_sdp(1, 67_108_864, 0, 1, &mask_dummy, &[]);
+    assert_eq!(
+        prepare_pfor_frame(&sdp_tall_bad, 0),
+        Err(DepthError::Truncated("PFOR tail block header"))
+    );
 }

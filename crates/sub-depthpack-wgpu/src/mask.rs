@@ -113,7 +113,7 @@ fn read_freq_varint(input: &[u8], pos: &mut usize) -> Result<u16, DepthError> {
 
 #[inline]
 fn read_word(words: &[u8], idx: &mut usize) -> Result<u32, DepthError> {
-    if *idx + 2 > words.len() {
+    if words.len() - *idx < 2 {
         return Err(DepthError::CorruptStream("rANS word underflow"));
     }
     let v = u16::from_le_bytes([words[*idx], words[*idx + 1]]) as u32;
@@ -206,7 +206,7 @@ fn decode_rans_bytes(input: &[u8], count: usize) -> Result<Vec<u8>, DepthError> 
                 }
             }
 
-            if pos + 24 > input.len() {
+            if input.len() - pos < 24 {
                 return Err(DepthError::Truncated("rANS stream header"));
             }
             let word_count =
@@ -232,18 +232,24 @@ fn decode_rans_bytes(input: &[u8], count: usize) -> Result<Vec<u8>, DepthError> 
             let split_bytes = (num_splits as usize)
                 .checked_mul(24)
                 .ok_or(DepthError::CorruptStream("rANS split table overflow"))?;
-            if pos + split_bytes > input.len() {
+            let split_end = pos
+                .checked_add(split_bytes)
+                .ok_or(DepthError::CorruptStream("rANS split table overflow"))?;
+            if split_end > input.len() {
                 return Err(DepthError::Truncated("rANS split table"));
             }
-            pos += split_bytes;
+            pos = split_end;
 
             let word_bytes = word_count
                 .checked_mul(2)
                 .ok_or(DepthError::CorruptStream("rANS word byte length overflow"))?;
-            if pos + word_bytes != input.len() {
+            let word_end = pos
+                .checked_add(word_bytes)
+                .ok_or(DepthError::CorruptStream("rANS word byte length overflow"))?;
+            if word_end != input.len() {
                 return Err(DepthError::CorruptStream("rANS byte stream length mismatch"));
             }
-            let words = &input[pos..pos + word_bytes];
+            let words = &input[pos..word_end];
             let mut wpos = 0usize;
             let mut out = Vec::with_capacity(count);
 
@@ -295,7 +301,7 @@ pub(crate) fn decompress_zero_mask(
             Ok(vec![0u8; byte_len])
         }
         MASK_RAW => {
-            if encoded.len() != 1 + byte_len {
+            if encoded.len() - 1 != byte_len {
                 return Err(DepthError::CorruptStream("raw zero-bitmask length mismatch"));
             }
             let mask = encoded[1..].to_vec();

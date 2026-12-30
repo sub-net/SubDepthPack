@@ -1,12 +1,13 @@
 use std::time::Instant;
 
 use sub_depthpack_core::{
-    decode_all, encode_frame, encode_sequence, ChannelKind, DepthSpec, EncodeOptions,
-    EntropyBackend, Predictor,
+    crc32c, decode_all, encode_frame, encode_sequence, ChannelKind, DepthError, DepthSpec,
+    EncodeOptions, EntropyBackend, Predictor, FLAG_ALL_VALID, MAGIC, VERSION,
 };
 use sub_depthpack_wgpu::{
     prepare_pfor_frame, prepare_pfor_sequence, readback_f32_buffer, readback_points_buffer,
-    readback_u16_buffer, readback_u16_buffers, GpuOutputFormat, PinholeIntrinsics, SdpGpuPipeline,
+    readback_u16_buffer, readback_u16_buffers, GpuDecodeError, GpuOutputFormat, PinholeIntrinsics,
+    SdpGpuPipeline,
 };
 
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -695,6 +696,281 @@ fn gpu_depth_to_points_unprojection_asymmetric_landmarks_and_parity() {
         .unwrap();
     let pts_c = readback_points_buffer(&device, &queue, &pts_c_buf, 64 * 48).unwrap();
     assert_points_match_cpu(&pts_c, &custom_px, 64, 48, &intr_custom, 1e-5, "64x48 custom");
+
+    // 3. Non-finite (`+Inf`, `-Inf`, `NaN`) and non-positive (`-1.5`, `-0.0`, `0.0`) MetricF32
+    //    parity check: GPU must emit exact `(0, 0, 0, 0)` matching CPU `unproject_f32_pixel`.
+    let special_f32: [f32; 8] = [
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -1.5,
+        -0.0,
+        0.0,
+        2.5,
+        4.0,
+    ];
+    let intr_sp = PinholeIntrinsics {
+        fx: 10.0,
+        fy: 20.0,
+        cx: 2.0,
+        cy: 1.0,
+        unit_scale_num: 1,
+        unit_scale_den: 1000,
+        unit_offset: 0,
+        zero_value: 0,
+    };
+    let sp_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-test-nonfinite-f32"),
+        size: (special_f32.len() * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    {
+        let mut view = sp_buf.slice(..).get_mapped_range_mut();
+        for (i, &val) in special_f32.iter().enumerate() {
+            view[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    sp_buf.unmap();
+    let sp_pts_buf = pipeline
+        .unproject_to_points(
+            &device,
+            &queue,
+            &sp_buf,
+            GpuOutputFormat::MetricF32,
+            4,
+            2,
+            &intr_sp,
+        )
+        .unwrap();
+    let sp_pts = readback_points_buffer(&device, &queue, &sp_pts_buf, 8).unwrap();
+    for (idx, &z) in special_f32.iter().enumerate() {
+        let col = (idx % 4) as u32;
+        let row = (idx / 4) as u32;
+        let exp = intr_sp.unproject_f32_pixel(col, row, z);
+        if exp[3] == 0.0 {
+            assert_eq!(
+                sp_pts[idx].map(f32::to_bits),
+                [0u32; 4],
+                "non-finite/non-positive f32 pixel {idx} (z={z}) expected exact (0,0,0,0), got {:?}",
+                sp_pts[idx]
+            );
+        } else {
+            assert_eq!(sp_pts[idx][3], 1.0);
+            for axis in 0..3 {
+                assert!(
+                    (sp_pts[idx][axis] - exp[axis]).abs() < 1e-6,
+                    "special f32 pixel {idx} axis {axis}: gpu={} exp={}",
+                    sp_pts[idx][axis],
+                    exp[axis]
+                );
+            }
+        }
+    }
+}
+
+fn build_raw_i_frame_sdp(width: u32, height: u32, residual_payload: &[u8]) -> Vec<u8> {
+    let valid_count = width * height;
+    let mut frame = Vec::with_capacity(17 + residual_payload.len());
+    frame.push(FLAG_ALL_VALID);
+    frame.extend_from_slice(&valid_count.to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes()); // mask_len = 0
+    frame.extend_from_slice(&0u32.to_le_bytes()); // row_mode_len = 0
+    frame.extend_from_slice(&(residual_payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(residual_payload);
+
+    let mut sdp = Vec::with_capacity(48 + 12 + frame.len());
+    sdp.extend_from_slice(MAGIC);
+    sdp.push(VERSION);
+    sdp.push(ChannelKind::DepthMm as u8);
+    sdp.push(Predictor::HorizDelta as u8);
+    sdp.push(EntropyBackend::SimdPfor as u8);
+    sdp.extend_from_slice(&width.to_le_bytes());
+    sdp.extend_from_slice(&height.to_le_bytes());
+    sdp.extend_from_slice(&1u32.to_le_bytes()); // frame_count = 1
+    sdp.extend_from_slice(&1u16.to_le_bytes()); // quant_step = 1
+    sdp.extend_from_slice(&0u16.to_le_bytes()); // zero_value = 0
+    sdp.extend_from_slice(&1u32.to_le_bytes());
+    sdp.extend_from_slice(&1000u32.to_le_bytes());
+    sdp.extend_from_slice(&0i32.to_le_bytes());
+    sdp.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+    let crc = crc32c(&sdp[0..44]);
+    sdp.extend_from_slice(&crc.to_le_bytes());
+    sdp.extend_from_slice(&0u64.to_le_bytes());
+    sdp.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    sdp.extend_from_slice(&frame);
+    sdp
+}
+
+#[test]
+fn gpu_detects_oor_samples_mismatched_quant_step_and_unproject_limits() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping GPU validation/OOR test.");
+        return;
+    };
+    let pipeline = SdpGpuPipeline::new(&device);
+
+    // 1. F10: Adversarial 1x1 horizontal I-frame with residual `-1` (ZigZag = 1, b = 1, byte = 0x01).
+    let sdp_neg1 = build_raw_i_frame_sdp(1, 1, &[1u8, 0x01]);
+    assert!(matches!(
+        decode_all(&sdp_neg1),
+        Err(DepthError::CorruptStream(_))
+    ));
+    let prep_neg1 = prepare_pfor_frame(&sdp_neg1, 0).unwrap();
+    let err_single = pipeline.decode_to_u16_checked(&device, &queue, &prep_neg1);
+    assert_eq!(
+        err_single,
+        Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+            "reconstructed sample out of u16 range"
+        )))
+    );
+    let uploaded_neg1 = pipeline
+        .upload_sequence(&device, std::slice::from_ref(&prep_neg1), GpuOutputFormat::PackedU16)
+        .unwrap();
+    pipeline.dispatch_uploaded_sequence(&device, &queue, &uploaded_neg1);
+    assert_eq!(
+        uploaded_neg1.check_status(&device, &queue),
+        Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+            "reconstructed sample out of u16 range"
+        )))
+    );
+
+    // Positive overflow: 2x1 frame with residuals [+40000, +30000] -> raw = 70000 > 65535.
+    // ZigZag(+40000) = 80000 (0x13880), ZigZag(+30000) = 60000 (0x0EA60), b = 17 (5 bytes LSB-first).
+    let bits: u64 = 80_000u64 | (60_000u64 << 17);
+    let mut res_over = vec![17u8];
+    res_over.extend_from_slice(&bits.to_le_bytes()[..5]);
+    let sdp_over = build_raw_i_frame_sdp(2, 1, &res_over);
+    let prep_over = prepare_pfor_frame(&sdp_over, 0).unwrap();
+    assert_eq!(
+        pipeline.decode_sequence_to_u16_checked(&device, &queue, &[prep_over]),
+        Err(GpuDecodeError::Depth(DepthError::CorruptStream(
+            "reconstructed sample out of u16 range"
+        )))
+    );
+
+    // Valid 1x1 frame (`[65535]`) must pass checked decode cleanly.
+    let sdp_ok = encode_frame(
+        &DepthSpec::new(1, 1),
+        &[65_535],
+        &EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        },
+    )
+    .unwrap();
+    let prep_ok = prepare_pfor_frame(&sdp_ok, 0).unwrap();
+    assert_eq!(
+        pipeline.decode_to_u16_checked(&device, &queue, &prep_ok).unwrap(),
+        vec![65_535]
+    );
+
+    // 2. F12: Mismatched or zero `quant_step` rejected cleanly.
+    let mut frame0 = prep_ok.clone();
+    let mut frame1 = prep_ok.clone();
+    frame1.quant_step = 2;
+    assert!(matches!(
+        pipeline.upload_sequence(&device, &[frame0.clone(), frame1], GpuOutputFormat::PackedU16),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    frame0.quant_step = 0;
+    assert!(matches!(
+        pipeline.decode_to_buffer(&device, &queue, &frame0, GpuOutputFormat::PackedU16),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        pipeline.upload_sequence(&device, &[frame0], GpuOutputFormat::PackedU16),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+
+    // 3. F11 + Grok #1: Unproject dimensions, overflow, buffer size, and usage validation.
+    let intr = PinholeIntrinsics::from_depth_spec(&DepthSpec::new(4, 4), 10.0, 10.0, 2.0, 2.0);
+    let tiny_storage = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-tiny-storage"),
+        size: 8,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let non_storage = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-non-storage"),
+        size: 256,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // Dimensions exceeding MAX_PIXELS_PER_FRAME or overflowing u32/u64.
+    assert!(matches!(
+        pipeline.unproject_to_points(
+            &device,
+            &queue,
+            &tiny_storage,
+            GpuOutputFormat::PackedU16,
+            1_048_576,
+            65,
+            &intr,
+        ),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        pipeline.unproject_to_points(
+            &device,
+            &queue,
+            &tiny_storage,
+            GpuOutputFormat::PackedU16,
+            u32::MAX,
+            2,
+            &intr,
+        ),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    // Undersized depth_buffer and missing STORAGE usage in encode_unproject_to_points.
+    let pts_ok = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-pts-4x4"),
+        size: 16 * 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    assert!(matches!(
+        pipeline.encode_unproject_to_points(
+            &device,
+            &mut enc,
+            &tiny_storage,
+            GpuOutputFormat::PackedU16,
+            4,
+            4,
+            &intr,
+            &pts_ok,
+        ),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        pipeline.encode_unproject_to_points(
+            &device,
+            &mut enc,
+            &non_storage,
+            GpuOutputFormat::PackedU16,
+            4,
+            4,
+            &intr,
+            &pts_ok,
+        ),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        pipeline.encode_unproject_to_points(
+            &device,
+            &mut enc,
+            &pts_ok,
+            GpuOutputFormat::PackedU16,
+            4,
+            4,
+            &intr,
+            &tiny_storage,
+        ),
+        Err(GpuDecodeError::InvalidInput(_))
+    ));
 }
 
 #[test]

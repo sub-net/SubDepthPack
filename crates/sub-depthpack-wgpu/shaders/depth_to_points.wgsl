@@ -13,7 +13,8 @@
 //       X = ((f32(col) - cx) * Z) / fx
 //       Y = ((f32(row) - cy) * Z) / fy
 //       W = 1.0  (valid)
-//   - Invalid pixels (`raw == zero_value` or `Z <= 0.0`) emit `vec4<f32>(0.0, 0.0, 0.0, 0.0)`.
+//   - Invalid pixels (`raw == zero_value`, `Z <= 0.0`, `NaN`, or `+/-Inf`) emit
+//     `vec4<f32>(0.0, 0.0, 0.0, 0.0)`.
 //
 // Uses 100% baseline WebGPU 1.0 WGSL (`naga::Capabilities::empty()`).
 
@@ -39,28 +40,37 @@ struct DepthToPointsParams {
 @group(0) @binding(2) var<storage, read> in_f32: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out_points: array<vec4<f32>>;
 
-@compute @workgroup_size(16, 16, 1)
-fn depth_to_points(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let col = gid.x;
-    let row = gid.y;
-    if (col >= params.width || row >= params.height) {
+// Baseline WebGPU 1.0 finite positive depth check (`Z > 0.0` and exponent != all-ones).
+fn is_finite_positive(z: f32) -> bool {
+    return z > 0.0 && (bitcast<u32>(z) & 0x7f800000u) != 0x7f800000u;
+}
+
+@compute @workgroup_size(256)
+fn depth_to_points(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let pixel_count = params.width * params.height;
+    let idx = gid.y * (num_wg.x * 256u) + gid.x;
+    if (idx >= pixel_count) {
         return;
     }
 
-    let idx = row * params.width + col;
+    let row = idx / params.width;
+    let col = idx - row * params.width;
     let input_is_f32 = (params.flags & 1u) != 0u;
 
     var z: f32 = 0.0;
     var valid: bool = false;
     if (input_is_f32) {
         z = in_f32[idx];
-        valid = z > 0.0;
+        valid = is_finite_positive(z);
     } else {
         let word = in_u16_packed[idx >> 1u];
         let raw = (word >> ((idx & 1u) * 16u)) & 0xffffu;
         if (raw != params.zero_value) {
             z = (f32(raw) * params.unit_scale_num) / params.unit_scale_den + params.unit_offset;
-            valid = z > 0.0;
+            valid = is_finite_positive(z);
         }
     }
 

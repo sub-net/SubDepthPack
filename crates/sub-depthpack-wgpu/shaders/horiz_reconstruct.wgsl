@@ -57,6 +57,7 @@ struct RowMeta {
 @group(0) @binding(5) var<storage, read_write> row_meta: array<RowMeta>;
 @group(0) @binding(6) var<storage, read_write> out_u16_packed: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> out_f32: array<f32>;
+@group(0) @binding(8) var<storage, read_write> status_flags: array<atomic<u32>>;
 
 var<workgroup> wg_reset_a: array<u32, 256>;
 var<workgroup> wg_val_a: array<i32, 256>;
@@ -485,7 +486,17 @@ fn reconstruct_rows(
             carry_val = select(carry_val + last_v, last_v, last_r != 0u);
         }
 
-        // Stage 3: Clamp, optional dequantization, and race-free packed `u16` + `f32` stores.
+        // Stage 3: Detect out-of-range samples (`< 0` or `> 65535`), apply optional dequantization,
+        // and write race-free packed `u16` + `f32` outputs.
+        var oor: bool = false;
+        if (v0 && (raw0 < 0 || raw0 > 65535)) { oor = true; }
+        if (v1 && (raw1 < 0 || raw1 > 65535)) { oor = true; }
+        if (v2 && (raw2 < 0 || raw2 > 65535)) { oor = true; }
+        if (v3 && (raw3 < 0 || raw3 > 65535)) { oor = true; }
+        if (oor) {
+            atomicOr(&status_flags[0], 1u);
+        }
+
         let u16_0 = select(zero_val, apply_dequant(u32(clamp(raw0, 0, 65535)), quant_step), v0);
         let u16_1 = select(zero_val, apply_dequant(u32(clamp(raw1, 0, 65535)), quant_step), v1);
         let u16_2 = select(zero_val, apply_dequant(u32(clamp(raw2, 0, 65535)), quant_step), v2);
