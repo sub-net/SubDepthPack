@@ -5,8 +5,8 @@ use sub_depthpack_core::{
     EntropyBackend, Predictor,
 };
 use sub_depthpack_wgpu::{
-    prepare_pfor_frame, prepare_pfor_sequence, readback_f32_buffer, readback_u16_buffer,
-    GpuOutputFormat, SdpGpuPipeline,
+    prepare_pfor_frame, prepare_pfor_sequence, readback_f32_buffer, readback_points_buffer,
+    readback_u16_buffer, readback_u16_buffers, GpuOutputFormat, PinholeIntrinsics, SdpGpuPipeline,
 };
 
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -433,5 +433,520 @@ fn gpu_odd_widths_custom_zero_quantized_and_spatial_orientation_landmarks() {
         assert_eq!(readback_u16_buffer(&device, &queue, &bu, px.len()).unwrap(), *px);
         let got_f = readback_f32_buffer(&device, &queue, &bf, px.len()).unwrap();
         assert_metric_f32_matches(&got_f, px, &spec, &format!("edge {w1}x{h1}"));
+    }
+
+    // 5. Multi-tile wide frames (> 1024 px/row): odd width 1301x9 (masked I+P) and even 2048x8
+    //    (all-valid I+P), verifying carry_val and tile_res_off handoff across 1024-pixel tiles.
+    {
+        let spec_wide_odd = DepthSpec::new(1301, 9);
+        let n_wo = (spec_wide_odd.width * spec_wide_odd.height) as usize;
+        let mut wo0 = vec![0u16; n_wo];
+        let mut wo1 = vec![0u16; n_wo];
+        for r in 0..spec_wide_odd.height {
+            for c in 0..spec_wide_odd.width {
+                let idx = (r * spec_wide_odd.width + c) as usize;
+                // Deliberately put holes right on the 1023/1024 tile boundary and at row edges.
+                if r == 4 || c == 1023 || c == 1024 || (r + c) % 23 == 0 {
+                    wo0[idx] = 0;
+                    wo1[idx] = 0;
+                } else {
+                    let v0 = (2500 + r * 70 + (c % 257) * 5) as u16;
+                    wo0[idx] = v0;
+                    wo1[idx] = if (r & 1) == 0 {
+                        (v0 as i32 + ((c % 5) as i32 - 2)).clamp(1, 65535) as u16
+                    } else {
+                        (5000 + r * 50 + (c % 193) * 7) as u16
+                    };
+                }
+            }
+        }
+        let sdp_wo = encode_sequence(
+            &spec_wide_odd,
+            &[&wo0, &wo1],
+            &EncodeOptions {
+                predictor: Predictor::HorizDelta,
+                backend: EntropyBackend::SimdPfor,
+                quant_step: 1,
+                keyframe_interval: 10,
+            },
+        )
+        .unwrap();
+        let cpu_wo = decode_all(&sdp_wo).unwrap();
+        let gpu_wo = pipeline
+            .decode_sdp_sequence_to_buffers(&device, &queue, &sdp_wo, GpuOutputFormat::PackedU16)
+            .unwrap();
+        for i in 0..2 {
+            let got = readback_u16_buffer(&device, &queue, &gpu_wo[i], n_wo).unwrap();
+            assert_eq!(got, cpu_wo[i].pixels, "wide odd 1301x9 mismatch frame {i}");
+        }
+
+        let spec_wide_even = DepthSpec::new(2048, 8);
+        let n_we = (spec_wide_even.width * spec_wide_even.height) as usize;
+        let mut we0 = vec![0u16; n_we];
+        let mut we1 = vec![0u16; n_we];
+        for r in 0..spec_wide_even.height {
+            for c in 0..spec_wide_even.width {
+                let idx = (r * spec_wide_even.width + c) as usize;
+                let v0 = (3000 + r * 120 + (c % 512) * 3) as u16;
+                we0[idx] = v0;
+                we1[idx] = (v0 as i32 + ((c % 3) as i32 - 1)).clamp(1, 65535) as u16;
+            }
+        }
+        let sdp_we = encode_sequence(
+            &spec_wide_even,
+            &[&we0, &we1],
+            &EncodeOptions {
+                predictor: Predictor::HorizDelta,
+                backend: EntropyBackend::SimdPfor,
+                quant_step: 1,
+                keyframe_interval: 10,
+            },
+        )
+        .unwrap();
+        let cpu_we = decode_all(&sdp_we).unwrap();
+        let gpu_we_u16 = pipeline
+            .decode_sdp_sequence_to_buffers(&device, &queue, &sdp_we, GpuOutputFormat::PackedU16)
+            .unwrap();
+        let gpu_we_f32 = pipeline
+            .decode_sdp_sequence_to_buffers(&device, &queue, &sdp_we, GpuOutputFormat::MetricF32)
+            .unwrap();
+        for i in 0..2 {
+            let got_u = readback_u16_buffer(&device, &queue, &gpu_we_u16[i], n_we).unwrap();
+            assert_eq!(got_u, cpu_we[i].pixels, "wide even 2048x8 u16 mismatch frame {i}");
+            let got_f = readback_f32_buffer(&device, &queue, &gpu_we_f32[i], n_we).unwrap();
+            assert_metric_f32_matches(&got_f, &cpu_we[i].pixels, &spec_wide_even, &format!("wide even 2048x8 frame {i}"));
+        }
+    }
+}
+
+fn assert_points_match_cpu(
+    gpu_pts: &[[f32; 4]],
+    cpu_u16: &[u16],
+    width: u32,
+    height: u32,
+    intrinsics: &PinholeIntrinsics,
+    tol_m: f32,
+    ctx: &str,
+) {
+    assert_eq!(gpu_pts.len(), (width * height) as usize, "{ctx}: length mismatch");
+    for r in 0..height {
+        for c in 0..width {
+            let idx = (r * width + c) as usize;
+            let got = gpu_pts[idx];
+            let exp = intrinsics.unproject_u16_pixel(c, r, cpu_u16[idx]);
+            if exp[3] == 0.0 {
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    [0u32; 4],
+                    "{ctx}: invalid pixel ({c},{r}) expected exact (0,0,0,0), got {got:?}"
+                );
+            } else {
+                assert_eq!(got[3], 1.0, "{ctx}: valid pixel ({c},{r}) expected w=1.0, got {}", got[3]);
+                for axis in 0..3 {
+                    let diff = (got[axis] - exp[axis]).abs();
+                    assert!(
+                        diff <= tol_m,
+                        "{ctx}: pixel ({c},{r}) axis {axis} gpu={} exp={} diff={diff}",
+                        got[axis],
+                        exp[axis]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gpu_depth_to_points_unprojection_asymmetric_landmarks_and_parity() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping 3D point-cloud GPU test.");
+        return;
+    };
+    let pipeline = SdpGpuPipeline::new(&device);
+
+    // 1. Asymmetric landmark orientation check on odd-width 17x13 depth image:
+    //    top-left, top-right, bottom-left, center, plus invalid zero pixels.
+    let w = 17u32;
+    let h = 13u32;
+    let cx = 8.0f32;
+    let cy = 6.0f32;
+    let fx = 10.0f32;
+    let fy = 20.0f32;
+    let spec = DepthSpec::new(w, h);
+    let intr = PinholeIntrinsics::from_depth_spec(&spec, fx, fy, cx, cy);
+
+    let mut depth = vec![0u16; (w * h) as usize];
+    depth[0] = 2000; // top-left (0, 0), Z = 2.0 m -> X = -1.6 m, Y = -0.6 m
+    depth[(w - 1) as usize] = 3000; // top-right (16, 0), Z = 3.0 m -> X = +2.4 m, Y = -0.9 m
+    depth[((h - 1) * w) as usize] = 4000; // bottom-left (0, 12), Z = 4.0 m -> X = -3.2 m, Y = +1.2 m
+    depth[(6 * w + 8) as usize] = 5000; // center (8, 6), Z = 5.0 m -> X = 0.0 m, Y = 0.0 m
+    depth[(9 * w + 12) as usize] = 2500; // asymmetric off-center (12, 9) -> X = +1.0 m, Y = +0.375 m
+
+    let sdp = encode_frame(
+        &spec,
+        &depth,
+        &EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        },
+    )
+    .unwrap();
+    let prep = prepare_pfor_frame(&sdp, 0).unwrap();
+
+    // Unproject directly from decoded GPU PackedU16 buffer.
+    let buf_u16 = pipeline
+        .decode_to_buffer(&device, &queue, &prep, GpuOutputFormat::PackedU16)
+        .unwrap();
+    let pts_from_u16_buf = pipeline
+        .unproject_to_points(
+            &device,
+            &queue,
+            &buf_u16,
+            GpuOutputFormat::PackedU16,
+            w,
+            h,
+            &intr,
+        )
+        .unwrap();
+    let pts_u16 = readback_points_buffer(&device, &queue, &pts_from_u16_buf, (w * h) as usize).unwrap();
+    assert_points_match_cpu(&pts_u16, &depth, w, h, &intr, 1e-6, "17x13 from PackedU16");
+
+    // Verify explicit sign/quadrant orientation landmarks (+X right, +Y down, +Z forward):
+    let p_tl = pts_u16[0];
+    let p_tr = pts_u16[(w - 1) as usize];
+    let p_bl = pts_u16[((h - 1) * w) as usize];
+    let p_center = pts_u16[(6 * w + 8) as usize];
+    let p_invalid = pts_u16[(12 * w + 16) as usize];
+    assert!(p_tl[0] < 0.0 && p_tl[1] < 0.0 && (p_tl[2] - 2.0).abs() < 1e-6 && p_tl[3] == 1.0);
+    assert!(p_tr[0] > 0.0 && p_tr[1] < 0.0 && (p_tr[2] - 3.0).abs() < 1e-6 && p_tr[3] == 1.0);
+    assert!(p_bl[0] < 0.0 && p_bl[1] > 0.0 && (p_bl[2] - 4.0).abs() < 1e-6 && p_bl[3] == 1.0);
+    assert!(
+        p_center[0].abs() < 1e-6
+            && p_center[1].abs() < 1e-6
+            && (p_center[2] - 5.0).abs() < 1e-6
+            && p_center[3] == 1.0
+    );
+    assert_eq!(p_invalid.map(f32::to_bits), [0u32; 4]);
+
+    // Unproject directly from decoded GPU MetricF32 buffer.
+    let buf_f32 = pipeline
+        .decode_to_buffer(&device, &queue, &prep, GpuOutputFormat::MetricF32)
+        .unwrap();
+    let pts_from_f32_buf = pipeline
+        .unproject_to_points(
+            &device,
+            &queue,
+            &buf_f32,
+            GpuOutputFormat::MetricF32,
+            w,
+            h,
+            &intr,
+        )
+        .unwrap();
+    let pts_f32 = readback_points_buffer(&device, &queue, &pts_from_f32_buf, (w * h) as usize).unwrap();
+    assert_points_match_cpu(&pts_f32, &depth, w, h, &intr, 1e-5, "17x13 from MetricF32");
+
+    // 2. Custom zero_value (65535) + unit scale (1/100) + offset (+1 m) on 64x48 masked frame.
+    let spec_custom = DepthSpec {
+        width: 64,
+        height: 48,
+        channel_kind: ChannelKind::DepthMm,
+        zero_value: 65_535,
+        unit_scale_num: 1,
+        unit_scale_den: 100,
+        unit_offset: 1,
+    };
+    let intr_custom = PinholeIntrinsics::from_depth_spec(&spec_custom, 60.0, 55.0, 32.0, 24.0);
+    let mut custom_px = vec![65_535u16; 64 * 48];
+    for r in 0..48u32 {
+        for c in 0..64u32 {
+            if (r + c) % 5 != 0 {
+                custom_px[(r * 64 + c) as usize] = (100 + r * 10 + c * 3) as u16;
+            }
+        }
+    }
+    let sdp_c = encode_frame(
+        &spec_custom,
+        &custom_px,
+        &EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        },
+    )
+    .unwrap();
+    let prep_c = prepare_pfor_frame(&sdp_c, 0).unwrap();
+    let bu_c = pipeline
+        .decode_to_buffer(&device, &queue, &prep_c, GpuOutputFormat::PackedU16)
+        .unwrap();
+    let pts_c_buf = pipeline
+        .unproject_to_points(
+            &device,
+            &queue,
+            &bu_c,
+            GpuOutputFormat::PackedU16,
+            64,
+            48,
+            &intr_custom,
+        )
+        .unwrap();
+    let pts_c = readback_points_buffer(&device, &queue, &pts_c_buf, 64 * 48).unwrap();
+    assert_points_match_cpu(&pts_c, &custom_px, 64, 48, &intr_custom, 1e-5, "64x48 custom");
+}
+
+#[test]
+#[allow(clippy::manual_is_multiple_of)]
+fn gpu_warmed_30_frame_128x1024_lidar_throughput_and_parity() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping warmed 30-frame LiDAR benchmark.");
+        return;
+    };
+    let pipeline = SdpGpuPipeline::new(&device);
+
+    const NUM_FRAMES: usize = 30;
+    let spec = DepthSpec {
+        width: 1024,
+        height: 128,
+        channel_kind: ChannelKind::LidarRangeMm,
+        zero_value: 0,
+        unit_scale_num: 1,
+        unit_scale_den: 1000,
+        unit_offset: 0,
+    };
+    let n_px = (spec.width * spec.height) as usize;
+    let total_px = (n_px * NUM_FRAMES) as f64;
+    let total_gpx = total_px / 1e9;
+    let intr = PinholeIntrinsics::from_depth_spec(&spec, 512.0, 256.0, 512.0, 64.0);
+
+    for &(label, masked) in &[("masked_sky_lidar", true), ("dense_all_valid_lidar", false)] {
+        let mut seed = 0x1234_9876_CAFE_BEEFu64;
+        let mut frames = Vec::with_capacity(NUM_FRAMES);
+        for t in 0..NUM_FRAMES as u32 {
+            let mut f = vec![0u16; n_px];
+            for r in 0..spec.height {
+                for c in 0..spec.width {
+                    let idx = (r * spec.width + c) as usize;
+                    if masked && (r < 18 || (r < 32 && (c + t * 7) % 13 == 0)) {
+                        f[idx] = 0;
+                    } else {
+                        let ring_range = 3500 + (128 - r) * 180;
+                        let az_wave = ((c.wrapping_add(t * 2) & 63) as i32 - 32).unsigned_abs() * 8;
+                        let jitter = (lcg(&mut seed) % 9) as i32 - 4;
+                        let v = (ring_range + az_wave) as i32 + jitter;
+                        f[idx] = v.clamp(1, 65535) as u16;
+                    }
+                }
+            }
+            frames.push(f);
+        }
+        let refs: Vec<&[u16]> = frames.iter().map(|v| v.as_slice()).collect();
+        let sdp = encode_sequence(
+            &spec,
+            &refs,
+            &EncodeOptions {
+                predictor: Predictor::HorizDelta,
+                backend: EntropyBackend::SimdPfor,
+                quant_step: 1,
+                keyframe_interval: 10,
+            },
+        )
+        .unwrap();
+        let cpu = decode_all(&sdp).unwrap();
+        let prep = prepare_pfor_sequence(&sdp).unwrap();
+
+        // 1. Pre-upload 30-frame sequence into VRAM, warm up, then measure pure warmed GPU
+        //    compute dispatch throughput (single submission, zero staging readback).
+        let uploaded_u16 = pipeline
+            .upload_sequence(&device, &prep, GpuOutputFormat::PackedU16)
+            .unwrap();
+        let uploaded_f32 = pipeline
+            .upload_sequence(&device, &prep, GpuOutputFormat::MetricF32)
+            .unwrap();
+
+        // Warmup runs so Vulkan pipeline caches and GPU clocks settle.
+        for _ in 0..3 {
+            pipeline.dispatch_uploaded_sequence(&device, &queue, &uploaded_u16);
+            pipeline.dispatch_uploaded_sequence(&device, &queue, &uploaded_f32);
+            device.poll(wgpu::Maintain::Wait);
+        }
+
+        const ITERS: usize = 10;
+        let mut best_compute_u16 = f64::INFINITY;
+        let mut sum_compute_u16 = 0.0;
+        for _ in 0..ITERS {
+            let t0 = Instant::now();
+            pipeline.dispatch_uploaded_sequence(&device, &queue, &uploaded_u16);
+            device.poll(wgpu::Maintain::Wait);
+            let dt = t0.elapsed().as_secs_f64();
+            best_compute_u16 = best_compute_u16.min(dt);
+            sum_compute_u16 += dt;
+        }
+        let mean_compute_u16 = sum_compute_u16 / ITERS as f64;
+
+        let mut best_compute_f32 = f64::INFINITY;
+        let mut sum_compute_f32 = 0.0;
+        for _ in 0..ITERS {
+            let t0 = Instant::now();
+            pipeline.dispatch_uploaded_sequence(&device, &queue, &uploaded_f32);
+            device.poll(wgpu::Maintain::Wait);
+            let dt = t0.elapsed().as_secs_f64();
+            best_compute_f32 = best_compute_f32.min(dt);
+            sum_compute_f32 += dt;
+        }
+        let mean_compute_f32 = sum_compute_f32 / ITERS as f64;
+
+        // 2. Verify bit-exact u16 + f32 + 3D point-cloud parity against CPU reference.
+        for (i, cpu_frame) in cpu.iter().enumerate().take(NUM_FRAMES) {
+            let got_u16 =
+                readback_u16_buffer(&device, &queue, &uploaded_u16.output_buffers()[i], n_px)
+                    .unwrap();
+            assert_eq!(
+                got_u16, cpu_frame.pixels,
+                "{label} 30-frame u16 mismatch on frame {i}"
+            );
+            let got_f32 =
+                readback_f32_buffer(&device, &queue, &uploaded_f32.output_buffers()[i], n_px)
+                    .unwrap();
+            assert_metric_f32_matches(
+                &got_f32,
+                &cpu_frame.pixels,
+                &spec,
+                &format!("{label} 30-frame f32 frame {i}"),
+            );
+        }
+        // Verify 3D point-cloud unprojection on frame 0 (I-frame) and frame 29 (last P-frame).
+        for &fi in &[0usize, NUM_FRAMES - 1] {
+            let pts_buf = pipeline
+                .unproject_to_points(
+                    &device,
+                    &queue,
+                    &uploaded_u16.output_buffers()[fi],
+                    GpuOutputFormat::PackedU16,
+                    spec.width,
+                    spec.height,
+                    &intr,
+                )
+                .unwrap();
+            let pts = readback_points_buffer(&device, &queue, &pts_buf, n_px).unwrap();
+            assert_points_match_cpu(
+                &pts,
+                &cpu[fi].pixels,
+                spec.width,
+                spec.height,
+                &intr,
+                1e-4,
+                &format!("{label} 3D points frame {fi}"),
+            );
+        }
+
+        // 3. Warmed upload + compute (zero readback) and end-to-end (upload + compute + batched
+        //    staging readback).
+        let t_up_comp = Instant::now();
+        let e2e_bufs = pipeline
+            .decode_sequence_to_buffers(&device, &queue, &prep, GpuOutputFormat::PackedU16)
+            .unwrap();
+        device.poll(wgpu::Maintain::Wait);
+        let dt_up_comp = t_up_comp.elapsed().as_secs_f64();
+
+        let t_e2e = Instant::now();
+        let e2e_bufs2 = pipeline
+            .decode_sequence_to_buffers(&device, &queue, &prep, GpuOutputFormat::PackedU16)
+            .unwrap();
+        let readback_frames = readback_u16_buffers(&device, &queue, &e2e_bufs2, n_px).unwrap();
+        let dt_e2e = t_e2e.elapsed().as_secs_f64();
+        assert_eq!(e2e_bufs.len(), NUM_FRAMES);
+        assert_eq!(readback_frames.len(), NUM_FRAMES);
+        assert_eq!(readback_frames[0], cpu[0].pixels);
+        assert_eq!(readback_frames[NUM_FRAMES - 1], cpu[NUM_FRAMES - 1].pixels);
+
+        // 4. Direct-to-VRAM 3D point-cloud unprojection throughput (30 frames chained in one submit).
+        let pts_out: Vec<wgpu::Buffer> = (0..NUM_FRAMES)
+            .map(|i| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("sdp-bench-pts-{i}")),
+                    size: (n_px * 16) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        // Warmup unproject
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdp-bench-unproject-warm"),
+            });
+            for (i, dst) in pts_out.iter().enumerate() {
+                pipeline
+                    .encode_unproject_to_points(
+                        &device,
+                        &mut enc,
+                        &uploaded_u16.output_buffers()[i],
+                        GpuOutputFormat::PackedU16,
+                        spec.width,
+                        spec.height,
+                        &intr,
+                        dst,
+                    )
+                    .unwrap();
+            }
+            queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Wait);
+        }
+        let t_pts = Instant::now();
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdp-bench-unproject"),
+            });
+            for (i, dst) in pts_out.iter().enumerate() {
+                pipeline
+                    .encode_unproject_to_points(
+                        &device,
+                        &mut enc,
+                        &uploaded_u16.output_buffers()[i],
+                        GpuOutputFormat::PackedU16,
+                        spec.width,
+                        spec.height,
+                        &intr,
+                        dst,
+                    )
+                    .unwrap();
+            }
+            queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Wait);
+        }
+        let dt_pts = t_pts.elapsed().as_secs_f64();
+
+        eprintln!(
+            "[30x 128x1024 {label}] Pure warmed GPU compute (VRAM, 0 readback):\n  \
+             PackedU16: mean={:.3} ms ({:.0} scans/s, {:.2} Gpx/s) | best={:.3} ms ({:.0} scans/s, {:.2} Gpx/s)\n  \
+             MetricF32: mean={:.3} ms ({:.0} scans/s, {:.2} Gpx/s) | best={:.3} ms ({:.0} scans/s, {:.2} Gpx/s)\n  \
+             3D Point-Cloud Unproject (VRAM): {:.3} ms ({:.0} scans/s, {:.2} Gpx/s)\n  \
+             Upload+Compute (0 readback): {:.3} ms ({:.0} scans/s, {:.2} Gpx/s)\n  \
+             End-to-end (upload+compute+batched readback): {:.3} ms ({:.0} scans/s, {:.2} Gpx/s)",
+            mean_compute_u16 * 1000.0,
+            NUM_FRAMES as f64 / mean_compute_u16,
+            total_gpx / mean_compute_u16,
+            best_compute_u16 * 1000.0,
+            NUM_FRAMES as f64 / best_compute_u16,
+            total_gpx / best_compute_u16,
+            mean_compute_f32 * 1000.0,
+            NUM_FRAMES as f64 / mean_compute_f32,
+            total_gpx / mean_compute_f32,
+            best_compute_f32 * 1000.0,
+            NUM_FRAMES as f64 / best_compute_f32,
+            total_gpx / best_compute_f32,
+            dt_pts * 1000.0,
+            NUM_FRAMES as f64 / dt_pts,
+            total_gpx / dt_pts,
+            dt_up_comp * 1000.0,
+            NUM_FRAMES as f64 / dt_up_comp,
+            total_gpx / dt_up_comp,
+            dt_e2e * 1000.0,
+            NUM_FRAMES as f64 / dt_e2e,
+            total_gpx / dt_e2e,
+        );
     }
 }

@@ -10,15 +10,22 @@
 //!    blocks and trailing partial blocks in parallel, patch high-bit exceptions, and ZigZag-decode
 //!    directly into signed `i32` residuals in VRAM.
 //! 3. **GPU Stage 2 (`horiz_reconstruct.wgsl`)**: computes per-scanline `prev_row_first` seeds
-//!    via a tiled segmented prefix scan (`compute_row_seeds`) and reconstructs all scanlines in
-//!    parallel (`reconstruct_rows`) for both I-frames and adaptive I/P-scan P-frames, writing
-//!    packed `u16` pairs and/or metric `f32` depth directly to GPU storage buffers.
+//!    via a tiled segmented prefix scan (`compute_row_seeds`) and reconstructs all scanlines with
+//!    workgroup-parallel per-row prefix scans (`reconstruct_rows`, 256 threads/row, 1024 px/tile)
+//!    for both I-frames and adaptive I/P-scan P-frames, writing packed `u16` pairs and/or metric
+//!    `f32` depth directly to GPU storage buffers.
+//! 4. **Optional GPU Stage 3 (`depth_to_points.wgsl`)**: unprojects a GPU-resident packed `u16`
+//!    or metric `f32` depth buffer directly into a packed `array<vec4<f32>>` XYZ+valid 3D point
+//!    cloud in VRAM using pinhole camera intrinsics.
 //!
 //! # Spatial Orientation Contract
 //! - Buffers are row-major with top-left origin (`row = 0` top scanline, `col = 0` leftmost column).
 //! - Packed `u16` buffers store `(pixels[2*k] | (pixels[2*k + 1] << 16))` in `u32` word `k`.
 //! - Metric `f32` buffers store `(raw * unit_scale_num) / unit_scale_den + unit_offset` at
 //!   `row * width + col`, mapping invalid / `zero_value` samples to `0.0`.
+//! - Unprojected 3D point-cloud buffers store `vec4<f32>(x, y, z, valid)` in SI metres with
+//!   optical-center origin, `+X` right, `+Y` down, `+Z` forward, and `(0, 0, 0, 0)` for invalid
+//!   samples.
 
 #![forbid(unsafe_code)]
 
@@ -39,13 +46,17 @@ use mask::{build_row_meta, decompress_zero_mask, pack_bytes_to_u32_words};
 /// WGSL compute shader source: workgroup-parallel SDP1 SIMD-PFOR BP128 + exception unpacker.
 pub const BP128_UNPACK_WGSL: &str = include_str!("../shaders/bp128_unpack.wgsl");
 
-/// WGSL compute shader source: parallel per-scanline HORIZ_DELTA I/P-frame reconstructor.
+/// WGSL compute shader source: workgroup-parallel per-scanline HORIZ_DELTA I/P-frame reconstructor.
 pub const HORIZ_RECONSTRUCT_WGSL: &str = include_str!("../shaders/horiz_reconstruct.wgsl");
+
+/// WGSL compute shader source: direct-to-VRAM pinhole 3D point-cloud unprojector (`vec4<f32>`).
+pub const DEPTH_TO_POINTS_WGSL: &str = include_str!("../shaders/depth_to_points.wgsl");
 
 /// All WGSL shader modules bundled in this crate (`(filename, source)`).
 pub const SHADER_MODULES: &[(&str, &str)] = &[
     ("bp128_unpack.wgsl", BP128_UNPACK_WGSL),
     ("horiz_reconstruct.wgsl", HORIZ_RECONSTRUCT_WGSL),
+    ("depth_to_points.wgsl", DEPTH_TO_POINTS_WGSL),
 ];
 
 const BLOCK_LEN: usize = 128;
@@ -54,14 +65,17 @@ const HDR_HAS_EXC: u8 = 0x20;
 const FRAME_FLAGS_MASK: u8 =
     FLAG_IS_P_FRAME | FLAG_ALL_VALID | FLAG_USES_MED_2D | FLAG_USES_RECOIL_RANS;
 const MAX_WG_PER_DIM: u32 = 65_535;
-const RECONSTRUCT_WG_SIZE: u32 = 64;
 const DEQUANT_WG_SIZE: u32 = 256;
+const POINTS_WG_XY: u32 = 16;
 
 const HORIZ_FLAG_IS_P_FRAME: u32 = 1 << 0;
 const HORIZ_FLAG_ALL_VALID: u32 = 1 << 1;
 const HORIZ_FLAG_PREV_ALL_VALID: u32 = 1 << 2;
 const HORIZ_FLAG_WRITE_F32: u32 = 1 << 3;
 const HORIZ_FLAG_WRITE_U16: u32 = 1 << 4;
+const HORIZ_FLAG_ALL_TEMPORAL: u32 = 1 << 5;
+
+const POINTS_FLAG_INPUT_F32: u32 = 1 << 0;
 
 /// Error returned by GPU pipeline dispatch or staging readback operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +118,103 @@ pub enum GpuOutputFormat {
     PackedU16,
     /// Metric `f32` depth buffer (`width * height` floats) with invalid / `zero_value` mapped to `0.0`.
     MetricF32,
+}
+
+/// Pinhole camera intrinsics and physical depth scaling for direct-to-VRAM 3D point-cloud
+/// unprojection (`depth_to_points.wgsl`).
+///
+/// # Spatial Orientation Contract
+/// - **Source 2D image frame**: row-major `pixels[row * width + col]`, top-left origin
+///   (`row = 0` top, `col = 0` left, `+col` right, `+row` down).
+/// - **Destination 3D camera frame** (SI metres): origin at optical center `(0, 0, 0)`,
+///   `+X` right, `+Y` down, `+Z` forward:
+///   - `Z = (raw * unit_scale_num) / unit_scale_den + unit_offset` (or metric `f32` depth directly)
+///   - `X = ((col - cx) * Z) / fx`
+///   - `Y = ((row - cy) * Z) / fy`
+///   - `W = 1.0` for valid samples; invalid samples (`raw == zero_value` or `Z <= 0.0`) emit
+///     `[0.0, 0.0, 0.0, 0.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinholeIntrinsics {
+    /// Horizontal focal length in pixels (must be finite and `> 0.0`).
+    pub fx: f32,
+    /// Vertical focal length in pixels (must be finite and `> 0.0`).
+    pub fy: f32,
+    /// Principal point X coordinate in pixels (must be finite).
+    pub cx: f32,
+    /// Principal point Y coordinate in pixels (must be finite).
+    pub cy: f32,
+    /// Physical depth unit scale numerator (`unit_scale_num / unit_scale_den`, metres per tick).
+    pub unit_scale_num: u32,
+    /// Physical depth unit scale denominator (must be nonzero).
+    pub unit_scale_den: u32,
+    /// Additive physical depth offset in metres.
+    pub unit_offset: i32,
+    /// Raw `u16` sentinel value indicating an invalid / missing depth sample.
+    pub zero_value: u16,
+}
+
+impl PinholeIntrinsics {
+    /// Build pinhole intrinsics inheriting unit scaling and `zero_value` from a [`DepthSpec`].
+    #[inline]
+    pub const fn from_depth_spec(
+        spec: &DepthSpec,
+        fx: f32,
+        fy: f32,
+        cx: f32,
+        cy: f32,
+    ) -> Self {
+        Self {
+            fx,
+            fy,
+            cx,
+            cy,
+            unit_scale_num: spec.unit_scale_num,
+            unit_scale_den: spec.unit_scale_den,
+            unit_offset: spec.unit_offset,
+            zero_value: spec.zero_value,
+        }
+    }
+
+    /// Validate focal lengths, principal point, and scale denominator.
+    pub fn validate(&self) -> Result<(), GpuDecodeError> {
+        if !self.fx.is_finite() || self.fx <= 0.0 {
+            return Err(GpuDecodeError::InvalidInput("fx must be finite and > 0"));
+        }
+        if !self.fy.is_finite() || self.fy <= 0.0 {
+            return Err(GpuDecodeError::InvalidInput("fy must be finite and > 0"));
+        }
+        if !self.cx.is_finite() || !self.cy.is_finite() {
+            return Err(GpuDecodeError::InvalidInput("cx and cy must be finite"));
+        }
+        if self.unit_scale_den == 0 {
+            return Err(GpuDecodeError::InvalidInput(
+                "unit_scale_den must be nonzero",
+            ));
+        }
+        Ok(())
+    }
+
+    /// CPU reference unprojection for a single raw `u16` depth pixel at `(col, row)`.
+    #[inline]
+    pub fn unproject_u16_pixel(&self, col: u32, row: u32, raw: u16) -> [f32; 4] {
+        if raw == self.zero_value {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let z = (raw as f32 * self.unit_scale_num as f32) / self.unit_scale_den as f32
+            + self.unit_offset as f32;
+        self.unproject_f32_pixel(col, row, z)
+    }
+
+    /// CPU reference unprojection for a single metric `f32` depth pixel (SI metres) at `(col, row)`.
+    #[inline]
+    pub fn unproject_f32_pixel(&self, col: u32, row: u32, z: f32) -> [f32; 4] {
+        if !z.is_finite() || z <= 0.0 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let x = ((col as f32 - self.cx) * z) / self.fx;
+        let y = ((row as f32 - self.cy) * z) / self.fy;
+        [x, y, z, 1.0]
+    }
 }
 
 /// 16-byte GPU descriptor for a single SIMD-PFOR residual block (full BP128 or partial tail).
@@ -207,11 +318,29 @@ struct HorizParams {
     _pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct DepthToPointsParams {
+    width: u32,
+    height: u32,
+    zero_value: u32,
+    flags: u32,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    unit_scale_num: f32,
+    unit_scale_den: f32,
+    unit_offset: f32,
+    _pad0: u32,
+}
+
 const _: () = {
     assert!(size_of::<PforBlockDesc>() == 16);
     assert!(size_of::<GpuRowMeta>() == 16);
     assert!(size_of::<Bp128Params>() == 16);
     assert!(size_of::<HorizParams>() == 32);
+    assert!(size_of::<DepthToPointsParams>() == 48);
 };
 
 /// CPU-framed metadata and compressed payload ready for single-shot GPU upload and decode.
@@ -610,8 +739,112 @@ fn create_empty_buffer(
     })
 }
 
+struct PackedStaging {
+    data: Vec<u8>,
+    align: usize,
+}
+
+impl PackedStaging {
+    fn new(align: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            align: align.max(4),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> (u64, u64) {
+        let mask = self.align - 1;
+        let off = (self.data.len() + mask) & !mask;
+        self.data.resize(off, 0);
+        self.data.extend_from_slice(bytes);
+        let len = (bytes.len() as u64).max(4);
+        let padded_len = (len + 3) & !3;
+        let end = off + padded_len as usize;
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+        }
+        (off as u64, padded_len)
+    }
+
+    fn finish(self, device: &wgpu::Device, label: &str, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        create_init_buffer(device, label, usage, &self.data)
+    }
+}
+
+#[inline]
+fn slice_binding(buffer: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset,
+        size: NonZeroU64::new(size),
+    })
+}
+
+struct UploadedFramePass {
+    bp128_bg: Option<wgpu::BindGroup>,
+    bp128_wg: (u32, u32),
+    horiz_bg: wgpu::BindGroup,
+    reconstruct_wg: (u32, u32),
+    run_seeds: bool,
+    clear_u16_target: Option<usize>,
+    dequant_bg: Option<wgpu::BindGroup>,
+    dequant_wg: (u32, u32),
+}
+
+/// Pre-uploaded VRAM-resident sequence ready for zero-allocation single-submission GPU compute
+/// dispatch via [`SdpGpuPipeline::dispatch_uploaded_sequence`] or
+/// [`SdpGpuPipeline::encode_uploaded_sequence`].
+///
+/// All compressed PFOR payloads, block descriptors, zero-bitmasks, row metadata, and uniforms
+/// are packed into coalesced GPU buffers with pre-built `wgpu::BindGroup`s, and the sequence
+/// can be dispatched repeatedly (e.g., warmup + timed runs) without re-uploading.
+pub struct UploadedGpuSequence {
+    spec: DepthSpec,
+    format: GpuOutputFormat,
+    _uniform_buf: wgpu::Buffer,
+    _ro_storage_buf: wgpu::Buffer,
+    _row_meta_buf: wgpu::Buffer,
+    _residuals_buf: wgpu::Buffer,
+    ref_ping: Option<[wgpu::Buffer; 2]>,
+    out_buffers: Vec<wgpu::Buffer>,
+    frames: Vec<UploadedFramePass>,
+}
+
+impl UploadedGpuSequence {
+    /// Shared [`DepthSpec`] of every frame in this uploaded sequence.
+    #[inline]
+    pub const fn spec(&self) -> DepthSpec {
+        self.spec
+    }
+
+    /// Output storage format of [`Self::output_buffers`].
+    #[inline]
+    pub const fn format(&self) -> GpuOutputFormat {
+        self.format
+    }
+
+    /// Number of frames in this sequence.
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.out_buffers.len()
+    }
+
+    /// Borrow the VRAM-resident decoded output buffers (one per frame).
+    #[inline]
+    pub fn output_buffers(&self) -> &[wgpu::Buffer] {
+        &self.out_buffers
+    }
+
+    /// Consume the uploaded sequence handle and return the decoded output buffers.
+    #[inline]
+    pub fn into_output_buffers(self) -> Vec<wgpu::Buffer> {
+        self.out_buffers
+    }
+}
+
 /// Reusable `wgpu` compute pipeline for decoding `SDP1` `SIMD_PFOR + HORIZ_DELTA` frames
-/// directly into GPU-resident VRAM storage buffers.
+/// directly into GPU-resident VRAM storage buffers and optionally unprojecting them into
+/// 3D point clouds.
 pub struct SdpGpuPipeline {
     bp128_bgl: wgpu::BindGroupLayout,
     bp128_pipeline: wgpu::ComputePipeline,
@@ -619,7 +852,10 @@ pub struct SdpGpuPipeline {
     seeds_pipeline: wgpu::ComputePipeline,
     reconstruct_pipeline: wgpu::ComputePipeline,
     dequant_pipeline: wgpu::ComputePipeline,
+    points_bgl: wgpu::BindGroupLayout,
+    points_pipeline: wgpu::ComputePipeline,
     dummy_ro_u32_buf: wgpu::Buffer,
+    dummy_ro_f32_buf: wgpu::Buffer,
     dummy_rw_meta_buf: wgpu::Buffer,
     dummy_rw_u32_buf: wgpu::Buffer,
     dummy_rw_f32_buf: wgpu::Buffer,
@@ -813,11 +1049,80 @@ impl SdpGpuPipeline {
             cache: None,
         });
 
+        let points_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sdp-depth-to-points-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(size_of::<DepthToPointsParams>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let points_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sdp-depth-to-points-layout"),
+            bind_group_layouts: &[&points_bgl],
+            push_constant_ranges: &[],
+        });
+        let points_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sdp-depth-to-points-shader"),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_TO_POINTS_WGSL.into()),
+        });
+        let points_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sdp-depth-to-points"),
+            layout: Some(&points_layout),
+            module: &points_module,
+            entry_point: Some("depth_to_points"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         let dummy_ro_u32_buf = create_init_buffer(
             device,
             "sdp-dummy-ro-u32",
             wgpu::BufferUsages::STORAGE,
             &0u32.to_le_bytes(),
+        );
+        let dummy_ro_f32_buf = create_init_buffer(
+            device,
+            "sdp-dummy-ro-f32",
+            wgpu::BufferUsages::STORAGE,
+            &0f32.to_le_bytes(),
         );
         let dummy_rw_meta_buf = create_init_buffer(
             device,
@@ -845,7 +1150,10 @@ impl SdpGpuPipeline {
             seeds_pipeline,
             reconstruct_pipeline,
             dequant_pipeline,
+            points_bgl,
+            points_pipeline,
             dummy_ro_u32_buf,
+            dummy_ro_f32_buf,
             dummy_rw_meta_buf,
             dummy_rw_u32_buf,
             dummy_rw_f32_buf,
@@ -931,6 +1239,13 @@ impl SdpGpuPipeline {
             encoder.clear_buffer(out_u16_buf, 0, None);
         }
 
+        let all_temporal = frame.is_p_frame
+            && prev_all_valid
+            && frame
+                .row_meta
+                .iter()
+                .all(|rm| rm.is_temporal() || rm.valid_count() == 0);
+
         let mut flags = HORIZ_FLAG_WRITE_U16;
         if frame.is_p_frame {
             flags |= HORIZ_FLAG_IS_P_FRAME;
@@ -943,6 +1258,9 @@ impl SdpGpuPipeline {
         }
         if write_f32 {
             flags |= HORIZ_FLAG_WRITE_F32;
+        }
+        if all_temporal {
+            flags |= HORIZ_FLAG_ALL_TEMPORAL;
         }
 
         let h_params = HorizParams {
@@ -1012,8 +1330,8 @@ impl SdpGpuPipeline {
             ],
         });
 
-        // Pass 1: resolve per-scanline incoming `prev_row_first` seeds.
-        {
+        // Pass 1: resolve per-scanline incoming `prev_row_first` seeds (skipped when all_temporal).
+        if !all_temporal {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sdp-horiz-seeds-pass"),
                 timestamp_writes: None,
@@ -1023,108 +1341,625 @@ impl SdpGpuPipeline {
             pass.dispatch_workgroups(1, 1, 1);
         }
 
-        // Pass 2: parallel per-scanline reconstruction.
+        // Pass 2: workgroup-parallel per-scanline reconstruction (1 workgroup per scanline).
         {
-            let row_wgs = frame.spec.height.div_ceil(RECONSTRUCT_WG_SIZE).max(1);
+            let (row_wg_x, row_wg_y) = compute_dispatch_2d(frame.spec.height);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sdp-horiz-reconstruct-pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.reconstruct_pipeline);
             pass.set_bind_group(0, &horiz_bg, &[]);
-            pass.dispatch_workgroups(row_wgs, 1, 1);
+            pass.dispatch_workgroups(row_wg_x, row_wg_y, 1);
         }
     }
 
+    /// Upload a prepared I+P frame sequence into coalesced VRAM buffers and pre-build all
+    /// `wgpu::BindGroup`s for zero-allocation single-submission GPU compute dispatch.
+    pub fn upload_sequence(
+        &self,
+        device: &wgpu::Device,
+        frames: &[PreparedGpuFrame],
+        format: GpuOutputFormat,
+    ) -> Result<UploadedGpuSequence, GpuDecodeError> {
+        if frames.is_empty() {
+            return Err(GpuDecodeError::InvalidInput(
+                "cannot upload an empty frame sequence",
+            ));
+        }
+        let first_spec = frames[0].spec;
+        first_spec.validate()?;
+        if frames[0].is_p_frame {
+            return Err(GpuDecodeError::MissingReferenceFrame);
+        }
+
+        let mut max_valid = 0u32;
+        for f in frames {
+            if f.spec != first_spec {
+                return Err(GpuDecodeError::InvalidInput(
+                    "all frames in a sequence must share identical DepthSpec",
+                ));
+            }
+            if f.row_meta.len() != first_spec.height as usize {
+                return Err(GpuDecodeError::InvalidInput(
+                    "row_meta length does not match frame height",
+                ));
+            }
+            max_valid = max_valid.max(f.valid_count);
+        }
+
+        let limits = device.limits();
+        let align = (limits.min_uniform_buffer_offset_alignment as usize)
+            .max(limits.min_storage_buffer_offset_alignment as usize)
+            .max(256);
+
+        let u16_bytes = (frames[0].packed_u16_words() * 4) as u64;
+        let f32_bytes = (frames[0].pixel_count() * 4) as u64;
+        let res_bytes = (max_valid as u64 * 4).max(4);
+        let out_usage =
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+
+        let residuals_buf = create_empty_buffer(
+            device,
+            "sdp-seq-residuals",
+            wgpu::BufferUsages::STORAGE,
+            res_bytes,
+        );
+        let needs_ref_pingpong =
+            matches!(format, GpuOutputFormat::MetricF32) || frames.iter().any(|f| f.quant_step > 1);
+        let ref_ping = if needs_ref_pingpong {
+            Some([
+                create_empty_buffer(device, "sdp-seq-ref-0", out_usage, u16_bytes),
+                create_empty_buffer(device, "sdp-seq-ref-1", out_usage, u16_bytes),
+            ])
+        } else {
+            None
+        };
+
+        let mut out_buffers: Vec<wgpu::Buffer> = Vec::with_capacity(frames.len());
+        for i in 0..frames.len() {
+            let out_buf = match format {
+                GpuOutputFormat::PackedU16 => {
+                    create_empty_buffer(device, &format!("sdp-seq-u16-{i}"), out_usage, u16_bytes)
+                }
+                GpuOutputFormat::MetricF32 => {
+                    create_empty_buffer(device, &format!("sdp-seq-f32-{i}"), out_usage, f32_bytes)
+                }
+            };
+            out_buffers.push(out_buf);
+        }
+
+        // Pack all per-frame inputs into three coalesced VRAM buffers (uniforms, RO storage,
+        // RW row metadata) instead of allocating ~6 GPU buffers per frame.
+        let mut uniform_stage = PackedStaging::new(align);
+        let mut ro_stage = PackedStaging::new(align);
+        let mut meta_stage = PackedStaging::new(align);
+
+        struct FrameSlices {
+            bp_params: Option<(u64, u64)>,
+            bp_blocks: Option<(u64, u64)>,
+            bp_payload: Option<(u64, u64)>,
+            bp_wg: (u32, u32),
+            cur_mask: Option<(u64, u64)>,
+            row_meta: (u64, u64),
+            horiz_params: (u64, u64),
+            dequant_params: Option<(u64, u64)>,
+            all_temporal: bool,
+        }
+
+        let mut slices = Vec::with_capacity(frames.len());
+        let unit_scale =
+            (first_spec.unit_scale_num as f64 / first_spec.unit_scale_den as f64) as f32;
+        let unit_offset = first_spec.unit_offset as f32;
+
+        for (i, f) in frames.iter().enumerate() {
+            let block_count = f.blocks.len() as u32;
+            let (bp_params, bp_blocks, bp_payload, bp_wg) = if block_count > 0 {
+                let (wg_x, wg_y) = compute_dispatch_2d(block_count);
+                let p = Bp128Params {
+                    block_count,
+                    dispatch_wg_x: wg_x,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                (
+                    Some(uniform_stage.push_bytes(bytemuck::bytes_of(&p))),
+                    Some(ro_stage.push_bytes(bytemuck::cast_slice(&f.blocks))),
+                    Some(ro_stage.push_bytes(bytemuck::cast_slice(&f.payload_words))),
+                    (wg_x, wg_y),
+                )
+            } else {
+                (None, None, None, (0, 0))
+            };
+
+            let cur_mask = if f.all_valid {
+                None
+            } else {
+                Some(ro_stage.push_bytes(bytemuck::cast_slice(&f.mask_words)))
+            };
+            let row_meta = meta_stage.push_bytes(bytemuck::cast_slice(&f.row_meta));
+
+            let prev_all_valid = if i > 0 && f.is_p_frame {
+                frames[i - 1].all_valid
+            } else {
+                true
+            };
+            let all_temporal = f.is_p_frame
+                && prev_all_valid
+                && f.row_meta
+                    .iter()
+                    .all(|rm| rm.is_temporal() || rm.valid_count() == 0);
+            let write_f32_direct = matches!(format, GpuOutputFormat::MetricF32) && f.quant_step <= 1;
+
+            let mut h_flags = HORIZ_FLAG_WRITE_U16;
+            if f.is_p_frame {
+                h_flags |= HORIZ_FLAG_IS_P_FRAME;
+            }
+            if f.all_valid {
+                h_flags |= HORIZ_FLAG_ALL_VALID;
+            }
+            if prev_all_valid {
+                h_flags |= HORIZ_FLAG_PREV_ALL_VALID;
+            }
+            if write_f32_direct {
+                h_flags |= HORIZ_FLAG_WRITE_F32;
+            }
+            if all_temporal {
+                h_flags |= HORIZ_FLAG_ALL_TEMPORAL;
+            }
+            let h_params = HorizParams {
+                width: f.spec.width,
+                height: f.spec.height,
+                zero_value: f.spec.zero_value as u32,
+                flags: h_flags,
+                quant_step: 1,
+                unit_scale,
+                unit_offset,
+                _pad0: 0,
+            };
+            let horiz_params = uniform_stage.push_bytes(bytemuck::bytes_of(&h_params));
+
+            let dequant_params = if f.quant_step > 1 {
+                let mut dq_flags = 0u32;
+                if f.all_valid {
+                    dq_flags |= HORIZ_FLAG_ALL_VALID;
+                }
+                match format {
+                    GpuOutputFormat::PackedU16 => dq_flags |= HORIZ_FLAG_WRITE_U16,
+                    GpuOutputFormat::MetricF32 => dq_flags |= HORIZ_FLAG_WRITE_F32,
+                }
+                let dq = HorizParams {
+                    width: f.spec.width,
+                    height: f.spec.height,
+                    zero_value: f.spec.zero_value as u32,
+                    flags: dq_flags,
+                    quant_step: f.quant_step as u32,
+                    unit_scale,
+                    unit_offset,
+                    _pad0: 0,
+                };
+                Some(uniform_stage.push_bytes(bytemuck::bytes_of(&dq)))
+            } else {
+                None
+            };
+
+            slices.push(FrameSlices {
+                bp_params,
+                bp_blocks,
+                bp_payload,
+                bp_wg,
+                cur_mask,
+                row_meta,
+                horiz_params,
+                dequant_params,
+                all_temporal,
+            });
+        }
+
+        let max_buf = limits.max_buffer_size;
+        if uniform_stage.data.len() as u64 > max_buf
+            || ro_stage.data.len() as u64 > max_buf
+            || meta_stage.data.len() as u64 > max_buf
+        {
+            return Err(GpuDecodeError::InvalidInput(
+                "sequence staging payload exceeds device max_buffer_size",
+            ));
+        }
+
+        let uniform_buf = uniform_stage.finish(device, "sdp-seq-uniforms", wgpu::BufferUsages::UNIFORM);
+        let ro_storage_buf = ro_stage.finish(device, "sdp-seq-ro-storage", wgpu::BufferUsages::STORAGE);
+        let row_meta_buf = meta_stage.finish(device, "sdp-seq-row-meta", wgpu::BufferUsages::STORAGE);
+
+        let reconstruct_wg = compute_dispatch_2d(first_spec.height);
+        let dequant_wg = compute_dispatch_2d(
+            (frames[0].packed_u16_words() as u32)
+                .div_ceil(DEQUANT_WG_SIZE)
+                .max(1),
+        );
+        let odd_width = (first_spec.width & 1) != 0;
+
+        let mut uploaded_frames = Vec::with_capacity(frames.len());
+        for (i, (f, sl)) in frames.iter().zip(slices.iter()).enumerate() {
+            let bp128_bg = match (sl.bp_params, sl.bp_blocks, sl.bp_payload) {
+                (Some((po, ps)), Some((bo, bs)), Some((lo, ls))) => {
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("sdp-seq-bp128-bg"),
+                        layout: &self.bp128_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slice_binding(&uniform_buf, po, ps),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: slice_binding(&ro_storage_buf, bo, bs),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: slice_binding(&ro_storage_buf, lo, ls),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: residuals_buf.as_entire_binding(),
+                            },
+                        ],
+                    }))
+                }
+                _ => None,
+            };
+
+            let cur_mask_res = match sl.cur_mask {
+                Some((mo, ms)) => slice_binding(&ro_storage_buf, mo, ms),
+                None => self.dummy_ro_u32_buf.as_entire_binding(),
+            };
+            let (prev_u16_buf, prev_mask_res) = if i > 0 && f.is_p_frame {
+                let prev_u16 = match &ref_ping {
+                    Some(ping) => &ping[(i - 1) & 1],
+                    None => &out_buffers[i - 1],
+                };
+                let prev_m = match slices[i - 1].cur_mask {
+                    Some((mo, ms)) => slice_binding(&ro_storage_buf, mo, ms),
+                    None => self.dummy_ro_u32_buf.as_entire_binding(),
+                };
+                (prev_u16, prev_m)
+            } else {
+                (&self.dummy_ro_u32_buf, self.dummy_ro_u32_buf.as_entire_binding())
+            };
+
+            let (horiz_out_u16, horiz_out_f32, clear_u16_target) = match (format, f.quant_step > 1) {
+                (GpuOutputFormat::PackedU16, false) => (
+                    &out_buffers[i],
+                    &self.dummy_rw_f32_buf,
+                    odd_width.then_some(i),
+                ),
+                (GpuOutputFormat::MetricF32, false) => (
+                    &ref_ping.as_ref().unwrap()[i & 1],
+                    &out_buffers[i],
+                    odd_width.then_some(usize::MAX - (i & 1)),
+                ),
+                (_, true) => (
+                    &ref_ping.as_ref().unwrap()[i & 1],
+                    &self.dummy_rw_f32_buf,
+                    odd_width.then_some(usize::MAX - (i & 1)),
+                ),
+            };
+
+            let horiz_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sdp-seq-horiz-bg"),
+                layout: &self.horiz_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: slice_binding(&uniform_buf, sl.horiz_params.0, sl.horiz_params.1),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: residuals_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cur_mask_res,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: prev_u16_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: prev_mask_res,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: slice_binding(&row_meta_buf, sl.row_meta.0, sl.row_meta.1),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: horiz_out_u16.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: horiz_out_f32.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let dequant_bg = sl.dequant_params.map(|(dqo, dqs)| {
+                let dq_mask_res = match sl.cur_mask {
+                    Some((mo, ms)) => slice_binding(&ro_storage_buf, mo, ms),
+                    None => self.dummy_ro_u32_buf.as_entire_binding(),
+                };
+                let cur_ref = &ref_ping.as_ref().unwrap()[i & 1];
+                let (dq_u16, dq_f32) = match format {
+                    GpuOutputFormat::PackedU16 => (&out_buffers[i], &self.dummy_rw_f32_buf),
+                    GpuOutputFormat::MetricF32 => (&self.dummy_rw_u32_buf, &out_buffers[i]),
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sdp-seq-dequant-bg"),
+                    layout: &self.horiz_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: slice_binding(&uniform_buf, dqo, dqs),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.dummy_ro_u32_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: dq_mask_res,
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: cur_ref.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: self.dummy_ro_u32_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.dummy_rw_meta_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: dq_u16.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: dq_f32.as_entire_binding(),
+                        },
+                    ],
+                })
+            });
+
+            uploaded_frames.push(UploadedFramePass {
+                bp128_bg,
+                bp128_wg: sl.bp_wg,
+                horiz_bg,
+                reconstruct_wg,
+                run_seeds: !sl.all_temporal,
+                clear_u16_target,
+                dequant_bg,
+                dequant_wg,
+            });
+        }
+
+        Ok(UploadedGpuSequence {
+            spec: first_spec,
+            format,
+            _uniform_buf: uniform_buf,
+            _ro_storage_buf: ro_storage_buf,
+            _row_meta_buf: row_meta_buf,
+            _residuals_buf: residuals_buf,
+            ref_ping,
+            out_buffers,
+            frames: uploaded_frames,
+        })
+    }
+
+    /// Encode all chained I+P compute passes for an [`UploadedGpuSequence`] into `encoder`
+    /// with zero buffer allocations or host-to-device uploads.
+    pub fn encode_uploaded_sequence(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        seq: &UploadedGpuSequence,
+    ) {
+        for frame in &seq.frames {
+            if let Some(bp_bg) = &frame.bp128_bg {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdp-bp128-unpack-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.bp128_pipeline);
+                pass.set_bind_group(0, bp_bg, &[]);
+                pass.dispatch_workgroups(frame.bp128_wg.0, frame.bp128_wg.1, 1);
+            }
+
+            if let Some(target) = frame.clear_u16_target {
+                let buf = if target >= usize::MAX - 1 {
+                    let slot = usize::MAX - target;
+                    &seq.ref_ping.as_ref().unwrap()[slot]
+                } else {
+                    &seq.out_buffers[target]
+                };
+                encoder.clear_buffer(buf, 0, None);
+            }
+
+            if frame.run_seeds {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdp-horiz-seeds-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.seeds_pipeline);
+                pass.set_bind_group(0, &frame.horiz_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdp-horiz-reconstruct-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.reconstruct_pipeline);
+                pass.set_bind_group(0, &frame.horiz_bg, &[]);
+                pass.dispatch_workgroups(frame.reconstruct_wg.0, frame.reconstruct_wg.1, 1);
+            }
+
+            if let Some(dq_bg) = &frame.dequant_bg {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdp-dequant-convert-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.dequant_pipeline);
+                pass.set_bind_group(0, dq_bg, &[]);
+                pass.dispatch_workgroups(frame.dequant_wg.0, frame.dequant_wg.1, 1);
+            }
+        }
+    }
+
+    /// Submit a single GPU command buffer executing every chained I+P frame of an
+    /// [`UploadedGpuSequence`] in VRAM with zero host allocations or staging readbacks.
+    pub fn dispatch_uploaded_sequence(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        seq: &UploadedGpuSequence,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdp-dispatch-uploaded-sequence"),
+        });
+        self.encode_uploaded_sequence(&mut encoder, seq);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// Encode a direct-to-VRAM 3D point-cloud unprojection pass (`depth_to_points.wgsl`) into
+    /// `encoder`, writing `width * height` packed `vec4<f32>` XYZ+valid points into `out_points`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_dequant_pass(
+    pub fn encode_unproject_to_points(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        frame: &PreparedGpuFrame,
-        quant_u16_buf: &wgpu::Buffer,
-        cur_mask_buf: &wgpu::Buffer,
-        out_u16_buf: &wgpu::Buffer,
-        out_f32_buf: &wgpu::Buffer,
-        write_u16: bool,
-        write_f32: bool,
-    ) {
-        let mut flags = 0u32;
-        if frame.all_valid {
-            flags |= HORIZ_FLAG_ALL_VALID;
+        depth_buffer: &wgpu::Buffer,
+        input_format: GpuOutputFormat,
+        width: u32,
+        height: u32,
+        intrinsics: &PinholeIntrinsics,
+        out_points: &wgpu::Buffer,
+    ) -> Result<(), GpuDecodeError> {
+        if width == 0 || height == 0 {
+            return Err(GpuDecodeError::InvalidInput("zero width or height"));
         }
-        if write_f32 {
-            flags |= HORIZ_FLAG_WRITE_F32;
-        }
-        if write_u16 {
-            flags |= HORIZ_FLAG_WRITE_U16;
-        }
-        let h_params = HorizParams {
-            width: frame.spec.width,
-            height: frame.spec.height,
-            zero_value: frame.spec.zero_value as u32,
+        intrinsics.validate()?;
+
+        let flags = match input_format {
+            GpuOutputFormat::PackedU16 => 0u32,
+            GpuOutputFormat::MetricF32 => POINTS_FLAG_INPUT_F32,
+        };
+        let params = DepthToPointsParams {
+            width,
+            height,
+            zero_value: intrinsics.zero_value as u32,
             flags,
-            quant_step: frame.quant_step as u32,
-            unit_scale: (frame.spec.unit_scale_num as f64 / frame.spec.unit_scale_den as f64)
-                as f32,
-            unit_offset: frame.spec.unit_offset as f32,
+            fx: intrinsics.fx,
+            fy: intrinsics.fy,
+            cx: intrinsics.cx,
+            cy: intrinsics.cy,
+            unit_scale_num: intrinsics.unit_scale_num as f32,
+            unit_scale_den: intrinsics.unit_scale_den as f32,
+            unit_offset: intrinsics.unit_offset as f32,
             _pad0: 0,
         };
-        let h_params_buf = create_init_buffer(
+        let params_buf = create_init_buffer(
             device,
-            "sdp-dequant-params",
+            "sdp-depth-to-points-params",
             wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&h_params),
+            bytemuck::bytes_of(&params),
         );
+        let (u16_buf, f32_buf) = match input_format {
+            GpuOutputFormat::PackedU16 => (depth_buffer, &self.dummy_ro_f32_buf),
+            GpuOutputFormat::MetricF32 => (&self.dummy_ro_u32_buf, depth_buffer),
+        };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sdp-dequant-bg"),
-            layout: &self.horiz_bgl,
+            label: Some("sdp-depth-to-points-bg"),
+            layout: &self.points_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: h_params_buf.as_entire_binding(),
+                    resource: params_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.dummy_ro_u32_buf.as_entire_binding(),
+                    resource: u16_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: cur_mask_buf.as_entire_binding(),
+                    resource: f32_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: quant_u16_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.dummy_ro_u32_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.dummy_rw_meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: out_u16_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: out_f32_buf.as_entire_binding(),
+                    resource: out_points.as_entire_binding(),
                 },
             ],
         });
 
-        let word_count = frame.packed_u16_words() as u32;
-        let total_wg = word_count.div_ceil(DEQUANT_WG_SIZE).max(1);
-        let (wg_x, wg_y) = compute_dispatch_2d(total_wg);
+        let wg_x = width.div_ceil(POINTS_WG_XY).max(1);
+        let wg_y = height.div_ceil(POINTS_WG_XY).max(1);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("sdp-dequant-convert-pass"),
+            label: Some("sdp-depth-to-points-pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.dequant_pipeline);
+        pass.set_pipeline(&self.points_pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
+        Ok(())
+    }
+
+    /// Unproject a GPU-resident decoded depth buffer (`PackedU16` or `MetricF32`) directly into
+    /// a VRAM `array<vec4<f32>>` XYZ+valid point-cloud buffer (`width * height * 16` bytes)
+    /// with zero CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unproject_to_points(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        depth_buffer: &wgpu::Buffer,
+        input_format: GpuOutputFormat,
+        width: u32,
+        height: u32,
+        intrinsics: &PinholeIntrinsics,
+    ) -> Result<wgpu::Buffer, GpuDecodeError> {
+        if width == 0 || height == 0 {
+            return Err(GpuDecodeError::InvalidInput("zero width or height"));
+        }
+        intrinsics.validate()?;
+        let pixel_count = (width as u64)
+            .checked_mul(height as u64)
+            .ok_or(GpuDecodeError::InvalidInput("frame dimensions overflow"))?;
+        let out_bytes = pixel_count
+            .checked_mul(16)
+            .ok_or(GpuDecodeError::InvalidInput("point buffer size overflow"))?;
+        let out_points = create_empty_buffer(
+            device,
+            "sdp-out-points-vec4",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            out_bytes,
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdp-unproject-to-points"),
+        });
+        self.encode_unproject_to_points(
+            device,
+            &mut encoder,
+            depth_buffer,
+            input_format,
+            width,
+            height,
+            intrinsics,
+            &out_points,
+        )?;
+        queue.submit(Some(encoder.finish()));
+        Ok(out_points)
     }
 
     /// Decode a single prepared I-frame directly into a GPU storage `wgpu::Buffer` with zero CPU
@@ -1216,197 +2051,9 @@ impl SdpGpuPipeline {
         if frames.is_empty() {
             return Ok(Vec::new());
         }
-        let first_spec = frames[0].spec;
-        first_spec.validate()?;
-        if frames[0].is_p_frame {
-            return Err(GpuDecodeError::MissingReferenceFrame);
-        }
-
-        let mut max_valid = 0u32;
-        for f in frames {
-            if f.spec != first_spec {
-                return Err(GpuDecodeError::InvalidInput(
-                    "all frames in a sequence must share identical DepthSpec",
-                ));
-            }
-            if f.row_meta.len() != first_spec.height as usize {
-                return Err(GpuDecodeError::InvalidInput(
-                    "row_meta length does not match frame height",
-                ));
-            }
-            max_valid = max_valid.max(f.valid_count);
-        }
-
-        let u16_bytes = (frames[0].packed_u16_words() * 4) as u64;
-        let f32_bytes = (frames[0].pixel_count() * 4) as u64;
-        let res_bytes = (max_valid as u64 * 4).max(4);
-        let out_usage =
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-
-        let residuals_buf = create_empty_buffer(
-            device,
-            "sdp-seq-residuals",
-            wgpu::BufferUsages::STORAGE,
-            res_bytes,
-        );
-
-        let needs_ref_pingpong =
-            matches!(format, GpuOutputFormat::MetricF32) || frames.iter().any(|f| f.quant_step > 1);
-        let ref_ping = if needs_ref_pingpong {
-            Some([
-                create_empty_buffer(device, "sdp-seq-ref-0", out_usage, u16_bytes),
-                create_empty_buffer(device, "sdp-seq-ref-1", out_usage, u16_bytes),
-            ])
-        } else {
-            None
-        };
-
-        let mut mask_bufs: Vec<Option<wgpu::Buffer>> = Vec::with_capacity(frames.len());
-        let mut out_buffers: Vec<wgpu::Buffer> = Vec::with_capacity(frames.len());
-        for (i, f) in frames.iter().enumerate() {
-            let mb = if f.all_valid {
-                None
-            } else {
-                Some(create_init_buffer(
-                    device,
-                    &format!("sdp-seq-mask-{i}"),
-                    wgpu::BufferUsages::STORAGE,
-                    bytemuck::cast_slice(&f.mask_words),
-                ))
-            };
-            mask_bufs.push(mb);
-
-            let out_buf = match format {
-                GpuOutputFormat::PackedU16 => {
-                    create_empty_buffer(device, &format!("sdp-seq-u16-{i}"), out_usage, u16_bytes)
-                }
-                GpuOutputFormat::MetricF32 => {
-                    create_empty_buffer(device, &format!("sdp-seq-f32-{i}"), out_usage, f32_bytes)
-                }
-            };
-            out_buffers.push(out_buf);
-        }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sdp-decode-sequence"),
-        });
-
-        for (i, f) in frames.iter().enumerate() {
-            let cur_mask_ref = mask_bufs[i].as_ref().unwrap_or(&self.dummy_ro_u32_buf);
-            let (prev_u16_ref, prev_mask_ref, prev_all_valid) = if i > 0 && f.is_p_frame {
-                let prev_u16 = match &ref_ping {
-                    Some(ping) => &ping[(i - 1) & 1],
-                    None => &out_buffers[i - 1],
-                };
-                let prev_m = mask_bufs[i - 1].as_ref().unwrap_or(&self.dummy_ro_u32_buf);
-                (Some(prev_u16), Some(prev_m), frames[i - 1].all_valid)
-            } else {
-                (None, None, true)
-            };
-
-            match (format, f.quant_step > 1) {
-                (GpuOutputFormat::PackedU16, false) => {
-                    // Lossless packed u16: write directly into `out_buffers[i]`, which also serves
-                    // as the reference buffer for frame `i + 1`.
-                    self.encode_frame_passes(
-                        device,
-                        &mut encoder,
-                        f,
-                        prev_u16_ref,
-                        prev_mask_ref,
-                        prev_all_valid,
-                        cur_mask_ref,
-                        &residuals_buf,
-                        &out_buffers[i],
-                        &self.dummy_rw_f32_buf,
-                        1,
-                        false,
-                    );
-                }
-                (GpuOutputFormat::MetricF32, false) => {
-                    // Lossless metric f32: reconstruct into ping-pong u16 reference buffer while
-                    // emitting metric f32 directly into `out_buffers[i]`.
-                    let cur_ref = &ref_ping.as_ref().unwrap()[i & 1];
-                    self.encode_frame_passes(
-                        device,
-                        &mut encoder,
-                        f,
-                        prev_u16_ref,
-                        prev_mask_ref,
-                        prev_all_valid,
-                        cur_mask_ref,
-                        &residuals_buf,
-                        cur_ref,
-                        &out_buffers[i],
-                        1,
-                        true,
-                    );
-                }
-                (GpuOutputFormat::PackedU16, true) => {
-                    // Quantized packed u16: keep quantized reference in ping-pong buffer, then
-                    // dequantize into `out_buffers[i]`.
-                    let cur_ref = &ref_ping.as_ref().unwrap()[i & 1];
-                    self.encode_frame_passes(
-                        device,
-                        &mut encoder,
-                        f,
-                        prev_u16_ref,
-                        prev_mask_ref,
-                        prev_all_valid,
-                        cur_mask_ref,
-                        &residuals_buf,
-                        cur_ref,
-                        &self.dummy_rw_f32_buf,
-                        1,
-                        false,
-                    );
-                    self.encode_dequant_pass(
-                        device,
-                        &mut encoder,
-                        f,
-                        cur_ref,
-                        cur_mask_ref,
-                        &out_buffers[i],
-                        &self.dummy_rw_f32_buf,
-                        true,
-                        false,
-                    );
-                }
-                (GpuOutputFormat::MetricF32, true) => {
-                    // Quantized metric f32: keep quantized reference in ping-pong buffer, then
-                    // dequantize + scale directly into `out_buffers[i]`.
-                    let cur_ref = &ref_ping.as_ref().unwrap()[i & 1];
-                    self.encode_frame_passes(
-                        device,
-                        &mut encoder,
-                        f,
-                        prev_u16_ref,
-                        prev_mask_ref,
-                        prev_all_valid,
-                        cur_mask_ref,
-                        &residuals_buf,
-                        cur_ref,
-                        &self.dummy_rw_f32_buf,
-                        1,
-                        false,
-                    );
-                    self.encode_dequant_pass(
-                        device,
-                        &mut encoder,
-                        f,
-                        cur_ref,
-                        cur_mask_ref,
-                        &self.dummy_rw_u32_buf,
-                        &out_buffers[i],
-                        false,
-                        true,
-                    );
-                }
-            }
-        }
-
-        queue.submit(Some(encoder.finish()));
-        Ok(out_buffers)
+        let uploaded = self.upload_sequence(device, frames, format)?;
+        self.dispatch_uploaded_sequence(device, queue, &uploaded);
+        Ok(uploaded.into_output_buffers())
     }
 
     /// Convenience helper: parse `sdp` via [`prepare_pfor_sequence`] and decode every frame
@@ -1468,6 +2115,66 @@ pub fn readback_u16_buffer(
     Ok(out)
 }
 
+/// Synchronously read back a batch of packed `u16` GPU buffers in a single copy submission and
+/// a single staging map (avoiding per-frame GPU sync fence overhead).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn readback_u16_buffers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffers: &[wgpu::Buffer],
+    pixel_count_per_frame: usize,
+) -> Result<Vec<Vec<u16>>, GpuDecodeError> {
+    if buffers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let words = pixel_count_per_frame.div_ceil(2);
+    let frame_bytes = (words * 4) as u64;
+    if frame_bytes == 0 {
+        return Ok(vec![Vec::new(); buffers.len()]);
+    }
+    let total_bytes = frame_bytes
+        .checked_mul(buffers.len() as u64)
+        .ok_or(GpuDecodeError::InvalidInput("batched readback size overflow"))?;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-readback-u16-batch"),
+        size: total_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("sdp-copy-u16-batch-readback"),
+    });
+    for (i, buf) in buffers.iter().enumerate() {
+        encoder.copy_buffer_to_buffer(buf, 0, &staging, i as u64 * frame_bytes, frame_bytes);
+    }
+    queue.submit(Some(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|_| GpuDecodeError::ReadbackFailed("staging map callback dropped"))?
+        .map_err(|_| GpuDecodeError::ReadbackFailed("staging buffer map failed"))?;
+
+    let data = slice.get_mapped_range();
+    let stride = frame_bytes as usize;
+    let mut frames = Vec::with_capacity(buffers.len());
+    for i in 0..buffers.len() {
+        let slice_bytes = &data[i * stride..(i + 1) * stride];
+        let mut out = Vec::with_capacity(pixel_count_per_frame);
+        for chunk in slice_bytes.chunks_exact(2).take(pixel_count_per_frame) {
+            out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        frames.push(out);
+    }
+    drop(data);
+    staging.unmap();
+    Ok(frames)
+}
+
 /// Synchronously read back a metric `f32` GPU buffer (`array<f32>`) into a host `Vec<f32>`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn readback_f32_buffer(
@@ -1510,4 +2217,104 @@ pub fn readback_f32_buffer(
     drop(data);
     staging.unmap();
     Ok(out)
+}
+
+/// Synchronously read back a 3D point-cloud GPU buffer (`array<vec4<f32>>`, XYZ+valid)
+/// into a host `Vec<[f32; 4]>`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn readback_points_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    pixel_count: usize,
+) -> Result<Vec<[f32; 4]>, GpuDecodeError> {
+    let byte_len = (pixel_count * 16) as u64;
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdp-readback-points"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("sdp-copy-points-readback"),
+    });
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, byte_len);
+    queue.submit(Some(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|_| GpuDecodeError::ReadbackFailed("staging map callback dropped"))?
+        .map_err(|_| GpuDecodeError::ReadbackFailed("staging buffer map failed"))?;
+
+    let data = slice.get_mapped_range();
+    let mut out = Vec::with_capacity(pixel_count);
+    for chunk in data.chunks_exact(16).take(pixel_count) {
+        out.push([
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+            f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+        ]);
+    }
+    drop(data);
+    staging.unmap();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinhole_intrinsics_orientation_landmarks_and_validation() {
+        let spec = DepthSpec::new(640, 480);
+        let intr = PinholeIntrinsics::from_depth_spec(&spec, 500.0, 500.0, 320.0, 240.0);
+        assert!(intr.validate().is_ok());
+
+        // Asymmetric orientation landmarks (+X right, +Y down, +Z forward, SI metres):
+        let tl = intr.unproject_u16_pixel(0, 0, 2000);
+        assert_eq!(tl, [-1.28, -0.96, 2.0, 1.0]);
+
+        let tr = intr.unproject_u16_pixel(639, 0, 3000);
+        assert!((tr[0] - 1.914).abs() < 1e-6 && tr[0] > 0.0);
+        assert!((tr[1] + 1.44).abs() < 1e-6 && tr[1] < 0.0);
+        assert_eq!(tr[2], 3.0);
+        assert_eq!(tr[3], 1.0);
+
+        let bl = intr.unproject_u16_pixel(0, 479, 4000);
+        assert!((bl[0] + 2.56).abs() < 1e-6 && bl[0] < 0.0);
+        assert!((bl[1] - 1.912).abs() < 1e-6 && bl[1] > 0.0);
+        assert_eq!(bl[2], 4.0);
+        assert_eq!(bl[3], 1.0);
+
+        let center = intr.unproject_u16_pixel(320, 240, 5000);
+        assert_eq!(center, [0.0, 0.0, 5.0, 1.0]);
+
+        // Invalid / zero pixel emits exact (0, 0, 0, 0).
+        assert_eq!(intr.unproject_u16_pixel(100, 100, 0), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(intr.unproject_f32_pixel(100, 100, 0.0), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(intr.unproject_f32_pixel(100, 100, f32::NAN), [0.0, 0.0, 0.0, 0.0]);
+
+        // Validation catches degenerate intrinsics.
+        let mut bad = intr;
+        bad.fx = 0.0;
+        assert!(bad.validate().is_err());
+        bad = intr;
+        bad.fy = -1.0;
+        assert!(bad.validate().is_err());
+        bad = intr;
+        bad.cx = f32::NAN;
+        assert!(bad.validate().is_err());
+        bad = intr;
+        bad.unit_scale_den = 0;
+        assert!(bad.validate().is_err());
+    }
 }

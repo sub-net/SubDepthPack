@@ -14,10 +14,14 @@
 //   1. `compute_row_seeds`: Single-workgroup tiled segmented prefix scan resolving each
 //      scanline's incoming `prev_row_first` seed across I-frame chains and P-frame temporal
 //      resets.
-//   2. `reconstruct_rows`: Parallel per-scanline reconstruction (1 thread per scanline)
-//      writing packed `u16` pairs and optionally metric `f32` depth.
+//   2. `reconstruct_rows`: Workgroup-parallel per-scanline reconstruction (`@workgroup_size(256)`,
+//      1 workgroup per scanline, 1024-pixel tiles = 4 pixels/thread) using shared-memory bitmask
+//      compaction + Hillis-Steele (segmented) prefix scan for intra/mixed rows and zero-scan
+//      coalesced parallel reconstruction for all-temporal P-frame rows.
 //   3. `dequant_convert`: Parallel per-pair post-pass for `quant_step > 1` sequences that
 //      transforms quantized reference `u16` pairs into dequantized `u16` and/or metric `f32`.
+//
+// Uses 100% baseline WebGPU 1.0 WGSL (`naga::Capabilities::empty()`).
 
 struct HorizParams {
     width: u32,
@@ -29,6 +33,7 @@ struct HorizParams {
     //   bit 2 (4u) : prev_all_valid
     //   bit 3 (8u) : write_f32
     //   bit 4 (16u): write_u16
+    //   bit 5 (32u): all_temporal (is_p_frame && prev_all_valid && every non-empty row temporal)
     flags: u32,
     quant_step: u32,
     unit_scale: f32,
@@ -58,6 +63,10 @@ var<workgroup> wg_val_a: array<i32, 256>;
 var<workgroup> wg_reset_b: array<u32, 256>;
 var<workgroup> wg_val_b: array<i32, 256>;
 var<workgroup> wg_carry_val: i32;
+var<workgroup> wg_mask_words: array<u32, 32>;
+var<workgroup> wg_prev_mask_words: array<u32, 32>;
+var<workgroup> wg_chunk_pop: array<u32, 32>;
+var<workgroup> wg_chunk_off: array<u32, 33>;
 
 fn mask_bit_cur(idx: u32) -> bool {
     return ((cur_mask[idx >> 5u] >> (idx & 31u)) & 1u) != 0u;
@@ -129,43 +138,33 @@ fn compute_row_seeds(@builtin(local_invocation_id) local_id: vec3<u32>) {
         wg_val_a[lid] = my_val;
         workgroupBarrier();
 
-        // 8-step double-buffered Hillis-Steele inclusive segmented scan (log2(256) = 8).
-        for (var step: u32 = 0u; step < 8u; step = step + 1u) {
-            let offset = 1u << step;
-            let use_a_as_src = (step & 1u) == 0u;
-            var r_cur: u32;
-            var v_cur: i32;
-            if (use_a_as_src) {
-                r_cur = wg_reset_a[lid];
-                v_cur = wg_val_a[lid];
-            } else {
-                r_cur = wg_reset_b[lid];
-                v_cur = wg_val_b[lid];
+        // 8-step double-buffered Hillis-Steele inclusive segmented scan (log2(256) = 8),
+        // unrolled in pairs (`a -> b`, `b -> a`) to eliminate per-step buffer-select branches.
+        for (var step: u32 = 0u; step < 8u; step = step + 2u) {
+            let off0 = 1u << step;
+            let r_a = wg_reset_a[lid];
+            let v_a = wg_val_a[lid];
+            var out_r0 = r_a;
+            var out_v0 = v_a;
+            if (lid >= off0 && r_a == 0u) {
+                out_r0 = wg_reset_a[lid - off0];
+                out_v0 = wg_val_a[lid - off0] + v_a;
             }
+            wg_reset_b[lid] = out_r0;
+            wg_val_b[lid] = out_v0;
+            workgroupBarrier();
 
-            var out_r = r_cur;
-            var out_v = v_cur;
-            if (lid >= offset && r_cur == 0u) {
-                var r_prev: u32;
-                var v_prev: i32;
-                if (use_a_as_src) {
-                    r_prev = wg_reset_a[lid - offset];
-                    v_prev = wg_val_a[lid - offset];
-                } else {
-                    r_prev = wg_reset_b[lid - offset];
-                    v_prev = wg_val_b[lid - offset];
-                }
-                out_r = r_prev;
-                out_v = v_prev + v_cur;
+            let off1 = 1u << (step + 1u);
+            let r_b = wg_reset_b[lid];
+            let v_b = wg_val_b[lid];
+            var out_r1 = r_b;
+            var out_v1 = v_b;
+            if (lid >= off1 && r_b == 0u) {
+                out_r1 = wg_reset_b[lid - off1];
+                out_v1 = wg_val_b[lid - off1] + v_b;
             }
-
-            if (use_a_as_src) {
-                wg_reset_b[lid] = out_r;
-                wg_val_b[lid] = out_v;
-            } else {
-                wg_reset_a[lid] = out_r;
-                wg_val_a[lid] = out_v;
-            }
+            wg_reset_a[lid] = out_r1;
+            wg_val_a[lid] = out_v1;
             workgroupBarrier();
         }
 
@@ -191,143 +190,357 @@ fn compute_row_seeds(@builtin(local_invocation_id) local_id: vec3<u32>) {
     }
 }
 
-// Pass 2: Parallel per-scanline reconstruction (1 invocation per scanline).
-@compute @workgroup_size(64)
-fn reconstruct_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let r = gid.x;
+// Pass 2: Workgroup-parallel per-scanline reconstruction (1 workgroup of 256 threads per row,
+// processing 1024 pixels per tile = 4 pixels per thread).
+@compute @workgroup_size(256)
+fn reconstruct_rows(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let r = wg_id.y * num_wg.x + wg_id.x;
     if (r >= params.height) {
         return;
     }
 
+    let lid = local_id.x;
     let width = params.width;
     let zero_val = params.zero_value;
     let is_p_frame = (params.flags & 1u) != 0u;
     let all_valid = (params.flags & 2u) != 0u;
     let prev_all_valid = (params.flags & 4u) != 0u;
     let write_f32 = (params.flags & 8u) != 0u;
+    let all_temporal = (params.flags & 32u) != 0u;
     let quant_step = params.quant_step;
+    let even_width = (width & 1u) == 0u;
 
     let rm = row_meta[r];
-    let valid_cnt = rm.valid_and_mode & 0x7fffffffu;
     let is_temporal = (rm.valid_and_mode >> 31u) != 0u;
-    var res_pos = rm.res_offset;
-    var last_valid = rm.seed;
     let row_off = r * width;
 
-    // Fast path for completely empty (all-invalid) scanlines.
-    if (valid_cnt == 0u) {
-        let zero_pair = zero_val | (zero_val << 16u);
-        var c: u32 = 0u;
-        if ((row_off & 1u) != 0u) {
-            atomicOr(&out_u16_packed[row_off >> 1u], zero_val << 16u);
-            if (write_f32) {
-                out_f32[row_off] = 0.0;
-            }
-            c = 1u;
-        }
-        while (c + 1u < width) {
-            let idx = row_off + c;
-            atomicStore(&out_u16_packed[idx >> 1u], zero_pair);
-            if (write_f32) {
-                out_f32[idx] = 0.0;
-                out_f32[idx + 1u] = 0.0;
-            }
-            c = c + 2u;
-        }
-        if (c < width) {
-            let idx = row_off + c;
-            atomicOr(&out_u16_packed[idx >> 1u], zero_val);
-            if (write_f32) {
-                out_f32[idx] = 0.0;
-            }
-        }
-        return;
-    }
+    var tile_res_off = rm.res_offset;
+    var carry_val = rm.seed;
+    let num_tiles = (width + 1023u) >> 10u;
 
-    var c: u32 = 0u;
+    let cur_mask_len = arrayLength(&cur_mask);
+    let prev_mask_len = arrayLength(&prev_mask);
 
-    // Leading odd-aligned pixel (only when `width` is odd and `r` is odd).
-    if ((row_off & 1u) != 0u) {
-        let idx = row_off;
-        let cur_valid = all_valid || mask_bit_cur(idx);
-        var out_u16 = zero_val;
-        if (cur_valid) {
-            let d = residuals[res_pos];
-            res_pos = res_pos + 1u;
-            var pred = last_valid;
-            if (is_p_frame && is_temporal && (prev_all_valid || mask_bit_prev(idx))) {
-                pred = i32(read_prev_u16(idx));
+    for (var tile: u32 = 0u; tile < num_tiles; tile = tile + 1u) {
+        let base = tile << 10u;
+        let c0 = base + (lid << 2u);
+        let c1 = c0 + 1u;
+        let c2 = c0 + 2u;
+        let c3 = c0 + 3u;
+
+        // Stage 1: Gather valid mask bits & per-thread residual offsets for this 1024-pixel tile.
+        var v0 = c0 < width;
+        var v1 = c1 < width;
+        var v2 = c2 < width;
+        var v3 = c3 < width;
+        var r0 = tile_res_off + (lid << 2u);
+        var prev_nib: u32 = 0xfu;
+
+        if (!all_valid || (is_p_frame && !prev_all_valid)) {
+            if (lid < 32u) {
+                let col_start = base + (lid << 5u);
+                if (col_start < width) {
+                    let bit_start = row_off + col_start;
+                    let w_idx = bit_start >> 5u;
+                    let bit_rem = bit_start & 31u;
+                    let rem_cols = width - col_start;
+
+                    if (!all_valid) {
+                        var bits = cur_mask[w_idx] >> bit_rem;
+                        if (bit_rem != 0u && (w_idx + 1u) < cur_mask_len) {
+                            bits = bits | (cur_mask[w_idx + 1u] << (32u - bit_rem));
+                        }
+                        if (rem_cols < 32u) {
+                            bits = bits & ((1u << rem_cols) - 1u);
+                        }
+                        wg_mask_words[lid] = bits;
+                        wg_chunk_pop[lid] = countOneBits(bits);
+                    }
+                    if (is_p_frame && !prev_all_valid) {
+                        var pbits = prev_mask[w_idx] >> bit_rem;
+                        if (bit_rem != 0u && (w_idx + 1u) < prev_mask_len) {
+                            pbits = pbits | (prev_mask[w_idx + 1u] << (32u - bit_rem));
+                        }
+                        if (rem_cols < 32u) {
+                            pbits = pbits & ((1u << rem_cols) - 1u);
+                        }
+                        wg_prev_mask_words[lid] = pbits;
+                    }
+                } else {
+                    if (!all_valid) {
+                        wg_mask_words[lid] = 0u;
+                        wg_chunk_pop[lid] = 0u;
+                    }
+                    if (is_p_frame && !prev_all_valid) {
+                        wg_prev_mask_words[lid] = 0u;
+                    }
+                }
             }
-            let raw_val = pred + d;
-            last_valid = raw_val;
-            out_u16 = apply_dequant(u32(clamp(raw_val, 0, 65535)), quant_step);
-        }
-        atomicOr(&out_u16_packed[idx >> 1u], out_u16 << 16u);
-        if (write_f32) {
-            out_f32[idx] = to_metric_f32(out_u16, cur_valid);
-        }
-        c = 1u;
-    }
+            workgroupBarrier();
 
-    // Interior aligned pairs: `(row_off + c)` is guaranteed even, owning the full `u32` word.
-    while (c + 1u < width) {
-        let idx0 = row_off + c;
-        let valid0 = all_valid || mask_bit_cur(idx0);
-        var u16_0 = zero_val;
-        if (valid0) {
-            let d0 = residuals[res_pos];
-            res_pos = res_pos + 1u;
-            var pred0 = last_valid;
-            if (is_p_frame && is_temporal && (prev_all_valid || mask_bit_prev(idx0))) {
-                pred0 = i32(read_prev_u16(idx0));
+            if (!all_valid) {
+                if (lid == 0u) {
+                    var acc: u32 = 0u;
+                    for (var ch: u32 = 0u; ch < 32u; ch = ch + 1u) {
+                        wg_chunk_off[ch] = acc;
+                        acc = acc + wg_chunk_pop[ch];
+                    }
+                    wg_chunk_off[32u] = acc;
+                }
+                workgroupBarrier();
+
+                let ch = lid >> 3u;
+                let bit0 = (lid & 7u) << 2u;
+                let mword = wg_mask_words[ch];
+                let nib = (mword >> bit0) & 0xfu;
+                v0 = (nib & 1u) != 0u;
+                v1 = (nib & 2u) != 0u;
+                v2 = (nib & 4u) != 0u;
+                v3 = (nib & 8u) != 0u;
+                let intra = countOneBits(mword & ((1u << bit0) - 1u));
+                r0 = tile_res_off + wg_chunk_off[ch] + intra;
+                tile_res_off = tile_res_off + wg_chunk_off[32u];
+            } else {
+                tile_res_off = tile_res_off + min(1024u, width - base);
             }
-            let raw0 = pred0 + d0;
-            last_valid = raw0;
-            u16_0 = apply_dequant(u32(clamp(raw0, 0, 65535)), quant_step);
-        }
 
-        let idx1 = idx0 + 1u;
-        let valid1 = all_valid || mask_bit_cur(idx1);
-        var u16_1 = zero_val;
-        if (valid1) {
-            let d1 = residuals[res_pos];
-            res_pos = res_pos + 1u;
-            var pred1 = last_valid;
-            if (is_p_frame && is_temporal && (prev_all_valid || mask_bit_prev(idx1))) {
-                pred1 = i32(read_prev_u16(idx1));
+            if (is_p_frame && !prev_all_valid) {
+                let ch = lid >> 3u;
+                let bit0 = (lid & 7u) << 2u;
+                prev_nib = (wg_prev_mask_words[ch] >> bit0) & 0xfu;
             }
-            let raw1 = pred1 + d1;
-            last_valid = raw1;
-            u16_1 = apply_dequant(u32(clamp(raw1, 0, 65535)), quant_step);
+        } else {
+            tile_res_off = tile_res_off + min(1024u, width - base);
         }
 
-        atomicStore(&out_u16_packed[idx0 >> 1u], u16_0 | (u16_1 << 16u));
-        if (write_f32) {
-            out_f32[idx0] = to_metric_f32(u16_0, valid0);
-            out_f32[idx1] = to_metric_f32(u16_1, valid1);
-        }
-        c = c + 2u;
-    }
+        let r1 = r0 + select(0u, 1u, v0);
+        let r2 = r1 + select(0u, 1u, v1);
+        let r3 = r2 + select(0u, 1u, v2);
 
-    // Trailing even-aligned single pixel (only when `width` is odd and `r` is even).
-    if (c < width) {
-        let idx = row_off + c;
-        let cur_valid = all_valid || mask_bit_cur(idx);
-        var out_u16 = zero_val;
-        if (cur_valid) {
-            let d = residuals[res_pos];
-            res_pos = res_pos + 1u;
-            var pred = last_valid;
-            if (is_p_frame && is_temporal && (prev_all_valid || mask_bit_prev(idx))) {
-                pred = i32(read_prev_u16(idx));
+        // Stage 2: Reconstruct raw signed `i32` values for the 4 pixels owned by thread `lid`.
+        var raw0: i32 = 0;
+        var raw1: i32 = 0;
+        var raw2: i32 = 0;
+        var raw3: i32 = 0;
+
+        if (all_temporal) {
+            // Zero-scan coalesced path: every valid pixel predicts directly from `prev_u16_packed`.
+            if (v0) { raw0 = i32(read_prev_u16(row_off + c0)) + residuals[r0]; }
+            if (v1) { raw1 = i32(read_prev_u16(row_off + c1)) + residuals[r1]; }
+            if (v2) { raw2 = i32(read_prev_u16(row_off + c2)) + residuals[r2]; }
+            if (v3) { raw3 = i32(read_prev_u16(row_off + c3)) + residuals[r3]; }
+        } else if (!is_p_frame) {
+            // Pure intra-frame path: 4-wide local prefix sum + 256-lane Hillis-Steele scan.
+            var d0: i32 = 0;
+            var d1: i32 = 0;
+            var d2: i32 = 0;
+            var d3: i32 = 0;
+            if (v0) { d0 = residuals[r0]; }
+            if (v1) { d1 = residuals[r1]; }
+            if (v2) { d2 = residuals[r2]; }
+            if (v3) { d3 = residuals[r3]; }
+
+            let p0_v = d0;
+            let p1_v = p0_v + d1;
+            let p2_v = p1_v + d2;
+            let p3_v = p2_v + d3;
+
+            wg_val_a[lid] = p3_v;
+            workgroupBarrier();
+
+            for (var step: u32 = 0u; step < 8u; step = step + 2u) {
+                let off0 = 1u << step;
+                let va = wg_val_a[lid];
+                var out0 = va;
+                if (lid >= off0) {
+                    out0 = wg_val_a[lid - off0] + va;
+                }
+                wg_val_b[lid] = out0;
+                workgroupBarrier();
+
+                let off1 = 1u << (step + 1u);
+                let vb = wg_val_b[lid];
+                var out1 = vb;
+                if (lid >= off1) {
+                    out1 = wg_val_b[lid - off1] + vb;
+                }
+                wg_val_a[lid] = out1;
+                workgroupBarrier();
             }
-            let raw_val = pred + d;
-            last_valid = raw_val;
-            out_u16 = apply_dequant(u32(clamp(raw_val, 0, 65535)), quant_step);
+
+            var thread_in = carry_val;
+            if (lid > 0u) {
+                thread_in = carry_val + wg_val_a[lid - 1u];
+            }
+            raw0 = thread_in + p0_v;
+            raw1 = thread_in + p1_v;
+            raw2 = thread_in + p2_v;
+            raw3 = thread_in + p3_v;
+            carry_val = carry_val + wg_val_a[255u];
+        } else {
+            // Adaptive P-frame path: 4-wide local segmented scan + 256-lane segmented Hillis-Steele.
+            var rst0: u32 = 0u;
+            var val0: i32 = 0;
+            var rst1: u32 = 0u;
+            var val1: i32 = 0;
+            var rst2: u32 = 0u;
+            var val2: i32 = 0;
+            var rst3: u32 = 0u;
+            var val3: i32 = 0;
+
+            if (v0) {
+                let d = residuals[r0];
+                if (is_temporal && (prev_all_valid || ((prev_nib & 1u) != 0u))) {
+                    rst0 = 1u;
+                    val0 = i32(read_prev_u16(row_off + c0)) + d;
+                } else {
+                    val0 = d;
+                }
+            }
+            if (v1) {
+                let d = residuals[r1];
+                if (is_temporal && (prev_all_valid || ((prev_nib & 2u) != 0u))) {
+                    rst1 = 1u;
+                    val1 = i32(read_prev_u16(row_off + c1)) + d;
+                } else {
+                    val1 = d;
+                }
+            }
+            if (v2) {
+                let d = residuals[r2];
+                if (is_temporal && (prev_all_valid || ((prev_nib & 4u) != 0u))) {
+                    rst2 = 1u;
+                    val2 = i32(read_prev_u16(row_off + c2)) + d;
+                } else {
+                    val2 = d;
+                }
+            }
+            if (v3) {
+                let d = residuals[r3];
+                if (is_temporal && (prev_all_valid || ((prev_nib & 8u) != 0u))) {
+                    rst3 = 1u;
+                    val3 = i32(read_prev_u16(row_off + c3)) + d;
+                } else {
+                    val3 = d;
+                }
+            }
+
+            let p0_r = rst0;
+            let p0_v = val0;
+            let p1_r = select(p0_r, 1u, rst1 != 0u);
+            let p1_v = select(p0_v + val1, val1, rst1 != 0u);
+            let p2_r = select(p1_r, 1u, rst2 != 0u);
+            let p2_v = select(p1_v + val2, val2, rst2 != 0u);
+            let p3_r = select(p2_r, 1u, rst3 != 0u);
+            let p3_v = select(p2_v + val3, val3, rst3 != 0u);
+
+            wg_reset_a[lid] = p3_r;
+            wg_val_a[lid] = p3_v;
+            workgroupBarrier();
+
+            for (var step: u32 = 0u; step < 8u; step = step + 2u) {
+                let off0 = 1u << step;
+                let r_a = wg_reset_a[lid];
+                let v_a = wg_val_a[lid];
+                var out_r0 = r_a;
+                var out_v0 = v_a;
+                if (lid >= off0 && r_a == 0u) {
+                    out_r0 = wg_reset_a[lid - off0];
+                    out_v0 = wg_val_a[lid - off0] + v_a;
+                }
+                wg_reset_b[lid] = out_r0;
+                wg_val_b[lid] = out_v0;
+                workgroupBarrier();
+
+                let off1 = 1u << (step + 1u);
+                let r_b = wg_reset_b[lid];
+                let v_b = wg_val_b[lid];
+                var out_r1 = r_b;
+                var out_v1 = v_b;
+                if (lid >= off1 && r_b == 0u) {
+                    out_r1 = wg_reset_b[lid - off1];
+                    out_v1 = wg_val_b[lid - off1] + v_b;
+                }
+                wg_reset_a[lid] = out_r1;
+                wg_val_a[lid] = out_v1;
+                workgroupBarrier();
+            }
+
+            var thread_in = carry_val;
+            if (lid > 0u) {
+                let pr = wg_reset_a[lid - 1u];
+                let pv = wg_val_a[lid - 1u];
+                thread_in = select(carry_val + pv, pv, pr != 0u);
+            }
+            raw0 = select(thread_in + p0_v, p0_v, p0_r != 0u);
+            raw1 = select(thread_in + p1_v, p1_v, p1_r != 0u);
+            raw2 = select(thread_in + p2_v, p2_v, p2_r != 0u);
+            raw3 = select(thread_in + p3_v, p3_v, p3_r != 0u);
+            let last_r = wg_reset_a[255u];
+            let last_v = wg_val_a[255u];
+            carry_val = select(carry_val + last_v, last_v, last_r != 0u);
         }
-        atomicOr(&out_u16_packed[idx >> 1u], out_u16);
-        if (write_f32) {
-            out_f32[idx] = to_metric_f32(out_u16, cur_valid);
+
+        // Stage 3: Clamp, optional dequantization, and race-free packed `u16` + `f32` stores.
+        let u16_0 = select(zero_val, apply_dequant(u32(clamp(raw0, 0, 65535)), quant_step), v0);
+        let u16_1 = select(zero_val, apply_dequant(u32(clamp(raw1, 0, 65535)), quant_step), v1);
+        let u16_2 = select(zero_val, apply_dequant(u32(clamp(raw2, 0, 65535)), quant_step), v2);
+        let u16_3 = select(zero_val, apply_dequant(u32(clamp(raw3, 0, 65535)), quant_step), v3);
+
+        if (even_width) {
+            if (c0 < width) {
+                let idx0 = row_off + c0;
+                atomicStore(&out_u16_packed[idx0 >> 1u], u16_0 | (u16_1 << 16u));
+                if (write_f32) {
+                    out_f32[idx0] = to_metric_f32(u16_0, v0);
+                    out_f32[idx0 + 1u] = to_metric_f32(u16_1, v1);
+                }
+            }
+            if (c2 < width) {
+                let idx2 = row_off + c2;
+                atomicStore(&out_u16_packed[idx2 >> 1u], u16_2 | (u16_3 << 16u));
+                if (write_f32) {
+                    out_f32[idx2] = to_metric_f32(u16_2, v2);
+                    out_f32[idx2 + 1u] = to_metric_f32(u16_3, v3);
+                }
+            }
+        } else {
+            if (c0 < width) {
+                let idx0 = row_off + c0;
+                atomicOr(&out_u16_packed[idx0 >> 1u], u16_0 << ((idx0 & 1u) * 16u));
+                if (write_f32) {
+                    out_f32[idx0] = to_metric_f32(u16_0, v0);
+                }
+            }
+            if (c1 < width) {
+                let idx1 = row_off + c1;
+                atomicOr(&out_u16_packed[idx1 >> 1u], u16_1 << ((idx1 & 1u) * 16u));
+                if (write_f32) {
+                    out_f32[idx1] = to_metric_f32(u16_1, v1);
+                }
+            }
+            if (c2 < width) {
+                let idx2 = row_off + c2;
+                atomicOr(&out_u16_packed[idx2 >> 1u], u16_2 << ((idx2 & 1u) * 16u));
+                if (write_f32) {
+                    out_f32[idx2] = to_metric_f32(u16_2, v2);
+                }
+            }
+            if (c3 < width) {
+                let idx3 = row_off + c3;
+                atomicOr(&out_u16_packed[idx3 >> 1u], u16_3 << ((idx3 & 1u) * 16u));
+                if (write_f32) {
+                    out_f32[idx3] = to_metric_f32(u16_3, v3);
+                }
+            }
+        }
+
+        if (tile + 1u < num_tiles) {
+            workgroupBarrier();
         }
     }
 }

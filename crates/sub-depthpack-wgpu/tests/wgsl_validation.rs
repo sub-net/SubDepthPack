@@ -1,9 +1,11 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use sub_depthpack_wgpu::{BP128_UNPACK_WGSL, HORIZ_RECONSTRUCT_WGSL, SHADER_MODULES};
+use sub_depthpack_wgpu::{
+    BP128_UNPACK_WGSL, DEPTH_TO_POINTS_WGSL, HORIZ_RECONSTRUCT_WGSL, SHADER_MODULES,
+};
 
 #[test]
 fn all_wgsl_modules_parse_and_validate_with_full_and_baseline_capabilities() {
-    assert_eq!(SHADER_MODULES.len(), 2);
+    assert_eq!(SHADER_MODULES.len(), 3);
     assert!(
         SHADER_MODULES
             .iter()
@@ -15,6 +17,12 @@ fn all_wgsl_modules_parse_and_validate_with_full_and_baseline_capabilities() {
             .iter()
             .any(|&(name, src)| name == "horiz_reconstruct.wgsl" && src == HORIZ_RECONSTRUCT_WGSL),
         "SHADER_MODULES must include horiz_reconstruct.wgsl"
+    );
+    assert!(
+        SHADER_MODULES
+            .iter()
+            .any(|&(name, src)| name == "depth_to_points.wgsl" && src == DEPTH_TO_POINTS_WGSL),
+        "SHADER_MODULES must include depth_to_points.wgsl"
     );
 
     for &(cap_label, caps) in &[
