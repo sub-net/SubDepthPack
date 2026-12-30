@@ -84,7 +84,18 @@ int32_t sub_depthpack_error_code(void);
  * Encode `frame_count` contiguous row-major u16 frames (`width * height * frame_count`
  * samples) into a newly allocated SDP1 byte buffer.
  * Pass `opts == NULL` for default options (DEPTH_MM, MED_2D, RECOIL_RANS, lossless).
- * Caller must release `*out` with sub_depthpack_free(*out, *out_len).
+ *
+ * Preconditions:
+ * - `pixels` must be non-NULL, aligned to alignof(uint16_t), and point to
+ *   `width * height * frame_count` initialized uint16_t samples.
+ * - `opts`, if non-NULL, must be properly aligned and initialized.
+ * - `out` and `out_len` must be non-NULL, properly aligned, writable, and mutually
+ *   non-aliasing with each other and all input buffers.
+ *
+ * Ownership:
+ * - On SUB_DEPTHPACK_OK, caller owns `*out` (`*out_len` bytes) and must release it
+ *   exactly once via sub_depthpack_free(*out, *out_len) (never free() or
+ *   sub_depthpack_free_u16()).
  */
 int32_t sub_depthpack_encode_u16(
     const uint16_t *pixels,
@@ -99,7 +110,17 @@ int32_t sub_depthpack_encode_u16(
 /*
  * Decode frame `frame_idx` from an SDP1 stream into a newly allocated row-major
  * u16 buffer. `out_width` and `out_height` are optional (may be NULL).
- * Caller must release `*out_pixels` with sub_depthpack_free_u16(*out_pixels, *out_count).
+ *
+ * Preconditions:
+ * - `sdp` must be non-NULL and point to `sdp_len` initialized bytes (sdp_len >= 1).
+ * - `out_pixels` and `out_count` must be non-NULL, properly aligned, and writable.
+ * - `out_width` and `out_height`, if non-NULL, must be properly aligned and writable.
+ * - All non-NULL output pointers must be mutually non-aliasing and disjoint from `sdp`.
+ *
+ * Ownership:
+ * - On SUB_DEPTHPACK_OK, caller owns `*out_pixels` (`*out_count` uint16_t samples) and
+ *   must release it exactly once via sub_depthpack_free_u16(*out_pixels, *out_count)
+ *   (never free() or sub_depthpack_free()).
  */
 int32_t sub_depthpack_decode_u16(
     const uint8_t *sdp,
@@ -111,17 +132,31 @@ int32_t sub_depthpack_decode_u16(
     uint32_t *out_height
 );
 
-/* Parse and validate the 48-byte SDP1 header into `*out_info`. */
+/*
+ * Parse and validate the 48-byte SDP1 header into `*out_info`.
+ *
+ * Preconditions:
+ * - `sdp` must be non-NULL and point to `sdp_len` initialized bytes (sdp_len >= 1).
+ * - `out_info` must be non-NULL, properly aligned, writable, and disjoint from `sdp`.
+ */
 int32_t sub_depthpack_info(
     const uint8_t *sdp,
     size_t sdp_len,
     sub_depthpack_info_t *out_info
 );
 
-/* Release a byte buffer returned by sub_depthpack_encode_u16(). NULL is ignored. */
+/*
+ * Release a byte buffer returned by sub_depthpack_encode_u16(). NULL is a no-op.
+ * If non-NULL, `buf` and `len` must match the exact values returned by
+ * sub_depthpack_encode_u16(), and each buffer must be freed at most once.
+ */
 void sub_depthpack_free(uint8_t *buf, size_t len);
 
-/* Release a u16 pixel buffer returned by sub_depthpack_decode_u16(). NULL is ignored. */
+/*
+ * Release a u16 pixel buffer returned by sub_depthpack_decode_u16(). NULL is a no-op.
+ * If non-NULL, `buf` and `count` must match the exact values returned by
+ * sub_depthpack_decode_u16(), and each buffer must be freed at most once.
+ */
 void sub_depthpack_free_u16(uint16_t *buf, size_t count);
 
 #ifdef __cplusplus

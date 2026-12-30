@@ -14,7 +14,7 @@ const MASK_RAW: u8 = 1;
 const MASK_BIT_RLE: u8 = 2;
 const MASK_RANS_BYTES: u8 = 3;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86_caps {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     use core::sync::atomic::{AtomicU8, Ordering};
@@ -33,9 +33,13 @@ mod x86_caps {
     #[cold]
     fn detect() -> u8 {
         let mut caps = INIT_BIT;
-        let max_leaf = __cpuid(0).eax;
+        // SAFETY: CPUID is always available on x86_64 (`unsafe` kept for Rust 1.87–1.89 MSRV).
+        #[allow(unused_unsafe)]
+        let max_leaf = unsafe { __cpuid(0) }.eax;
         if max_leaf >= 1 {
-            let leaf1 = __cpuid(1);
+            // SAFETY: `max_leaf >= 1` verified above.
+            #[allow(unused_unsafe)]
+            let leaf1 = unsafe { __cpuid(1) };
             // ECX bit 23 = POPCNT
             if (leaf1.ecx & (1 << 23)) != 0 {
                 caps |= POPCNT_BIT;
@@ -48,7 +52,9 @@ mod x86_caps {
                 let xcr0 = unsafe { read_xcr0() };
                 // XCR0[2:1] == 0b11 verifies OS saves both XMM and YMM state.
                 if (xcr0 & 0x6) == 0x6 {
-                    let leaf7 = __cpuid_count(7, 0);
+                    // SAFETY: `max_leaf >= 7` verified above.
+                    #[allow(unused_unsafe)]
+                    let leaf7 = unsafe { __cpuid_count(7, 0) };
                     // EBX bit 5 = AVX2
                     if (leaf7.ebx & (1 << 5)) != 0 {
                         caps |= AVX2_BIT;
@@ -89,8 +95,8 @@ mod x86_caps {
 ///
 /// On return, every byte in `(start_px >> 3)..pixels.len().div_ceil(8)` has been initialized.
 #[cfg(any(
-    all(feature = "simd", target_arch = "x86_64"),
-    all(feature = "simd", target_arch = "aarch64"),
+    all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+    all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
     all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[inline]
@@ -138,8 +144,8 @@ unsafe fn extract_zero_mask_tail_ptr(
 #[cfg(any(
     test,
     not(any(
-        all(feature = "simd", target_arch = "x86_64"),
-        all(feature = "simd", target_arch = "aarch64"),
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"),
     ))
 ))]
@@ -189,7 +195,7 @@ fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
     (mask, valid_count)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "sse2")]
 unsafe fn extract_zero_mask_sse2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
     use core::arch::x86_64::{
@@ -249,7 +255,7 @@ unsafe fn extract_zero_mask_sse2(pixels: &[u16], zero_value: u16, out_ptr: *mut 
     valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2,popcnt")]
 unsafe fn extract_zero_mask_avx2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
     use core::arch::x86_64::{
@@ -299,7 +305,7 @@ unsafe fn extract_zero_mask_avx2(pixels: &[u16], zero_value: u16, out_ptr: *mut 
     valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn extract_zero_mask_neon(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
     use core::arch::aarch64::{
@@ -432,7 +438,7 @@ unsafe fn extract_zero_mask_wasm128(pixels: &[u16], zero_value: u16, out_ptr: *m
 /// Extract the LSB-first validity bitmask from `pixels` into a reusable buffer `mask`,
 /// returning `valid_count`.
 pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut Vec<u8>) -> u32 {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         let byte_len = pixels.len().div_ceil(8);
         mask.clear();
@@ -443,7 +449,7 @@ pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut
             // `out_ptr` has capacity >= `byte_len` and every byte `0..byte_len` is initialized.
             unsafe { extract_zero_mask_avx2(pixels, zero_value, out_ptr) }
         } else {
-            // SAFETY: SSE2 is guaranteed on all x86_64 targets;
+            // SAFETY: SSE2 is enabled via `target_feature`;
             // `out_ptr` has capacity >= `byte_len` and every byte `0..byte_len` is initialized.
             unsafe { extract_zero_mask_sse2(pixels, zero_value, out_ptr) }
         };
@@ -451,14 +457,14 @@ pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut
         unsafe { mask.set_len(byte_len) };
         valid_count
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         let byte_len = pixels.len().div_ceil(8);
         mask.clear();
         mask.reserve(byte_len);
         let out_ptr = mask.as_mut_ptr();
-        // SAFETY: NEON is mandatory on aarch64; `out_ptr` has capacity >= `byte_len` and every byte
-        // `0..byte_len` is initialized by the SIMD loop + tail helper.
+        // SAFETY: NEON is enabled via `target_feature`; `out_ptr` has capacity >= `byte_len` and
+        // every byte `0..byte_len` is initialized by the SIMD loop + tail helper.
         let valid_count = unsafe { extract_zero_mask_neon(pixels, zero_value, out_ptr) };
         // SAFETY: Every byte in `0..byte_len` was written above.
         unsafe { mask.set_len(byte_len) };
@@ -478,8 +484,8 @@ pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut
         valid_count
     }
     #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64"),
-        all(feature = "simd", target_arch = "aarch64"),
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"),
     )))]
     {
@@ -1138,7 +1144,10 @@ pub(crate) fn decompress_zero_mask(
     Ok(mask)
 }
 
-#[cfg(any(test, not(all(feature = "simd", target_arch = "aarch64"))))]
+#[cfg(any(
+    test,
+    not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))
+))]
 fn count_mask_ones_scalar(mask: &[u8]) -> u32 {
     let mut valid = 0u32;
     let mut chunks = mask.chunks_exact(8);
@@ -1151,7 +1160,7 @@ fn count_mask_ones_scalar(mask: &[u8]) -> u32 {
     valid
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "popcnt")]
 unsafe fn count_mask_ones_popcnt(mask: &[u8]) -> u32 {
     let mut chunks32 = mask.chunks_exact(32);
@@ -1173,7 +1182,7 @@ unsafe fn count_mask_ones_popcnt(mask: &[u8]) -> u32 {
     total
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn count_mask_ones_neon(mask: &[u8]) -> u32 {
     use core::arch::aarch64::{vaddlvq_u8, vaddq_u8, vcntq_u8, vdupq_n_u8, vld1q_u8};
@@ -1224,7 +1233,7 @@ unsafe fn count_mask_ones_neon(mask: &[u8]) -> u32 {
 
 #[inline]
 fn count_mask_ones(mask: &[u8]) -> u32 {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if x86_caps::has_popcnt() {
             // SAFETY: POPCNT verified via CPUID.1:ECX[23].
@@ -1232,14 +1241,14 @@ fn count_mask_ones(mask: &[u8]) -> u32 {
         }
         count_mask_ones_scalar(mask)
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: NEON is mandatory on aarch64.
+        // SAFETY: NEON is enabled via `target_feature`.
         unsafe { count_mask_ones_neon(mask) }
     }
     #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64"),
-        all(feature = "simd", target_arch = "aarch64"),
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
     )))]
     {
         count_mask_ones_scalar(mask)
@@ -1338,7 +1347,7 @@ mod tests {
                     "popcnt mismatch len={len} zv={zero_value}"
                 );
 
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
                 {
                     let byte_len = len.div_ceil(8);
                     let mut sse_mask = Vec::with_capacity(byte_len);

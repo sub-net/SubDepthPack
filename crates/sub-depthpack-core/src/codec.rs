@@ -15,7 +15,7 @@ use crate::types::{
     ChannelKind, DecodedFrame, DepthError, DepthSpec, EncodeOptions, EntropyBackend,
     FrameIndexEntry, Predictor, SdpHeader, FLAG_ALL_VALID, FLAG_IS_P_FRAME, FLAG_USES_MED_2D,
     FLAG_USES_RECOIL_RANS, FRAME_FLAGS_MASK, FRAME_HEADER_LEN, FRAME_INDEX_ENTRY_LEN, HEADER_LEN,
-    MAGIC, VERSION,
+    MAGIC, MAX_TOTAL_DECODE_PIXELS, VERSION,
 };
 
 /// Parse and validate the 48-byte `SDP1` header (including CRC32C and dimensions).
@@ -108,15 +108,21 @@ fn parse_index_entry(sdp: &[u8], idx: usize) -> FrameIndexEntry {
 }
 
 /// Validate header, container length, and every frame index entry directly on `sdp` without
-/// allocating a `Vec<FrameIndexEntry>`.
+/// allocating a `Vec<FrameIndexEntry>`. Rejects overlapping or non-monotonic frame ranges.
 fn validate_container_and_index(sdp: &[u8]) -> Result<(SdpHeader, usize), DepthError> {
     let hdr = read_header(sdp)?;
     let payload_start = validate_container_bounds(sdp, &hdr)?;
+    let mut prev_end = 0u64;
     for chunk in sdp[HEADER_LEN..payload_start].chunks_exact(FRAME_INDEX_ENTRY_LEN) {
         let frame_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let frame_len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
         if (frame_len as usize) < FRAME_HEADER_LEN {
             return Err(DepthError::CorruptStream("frame_len smaller than frame header"));
+        }
+        if frame_offset < prev_end {
+            return Err(DepthError::CorruptStream(
+                "overlapping or non-monotonic frame index entry",
+            ));
         }
         let end = frame_offset
             .checked_add(frame_len as u64)
@@ -124,8 +130,23 @@ fn validate_container_and_index(sdp: &[u8]) -> Result<(SdpHeader, usize), DepthE
         if end > hdr.total_payload {
             return Err(DepthError::CorruptStream("frame exceeds total_payload"));
         }
+        prev_end = end;
     }
     Ok((hdr, payload_start))
+}
+
+/// Enforce the aggregate multi-frame pixel cap (`MAX_TOTAL_DECODE_PIXELS`) for `decode_all*`.
+fn check_aggregate_decode_budget(hdr: &SdpHeader) -> Result<(), DepthError> {
+    let per_frame = (hdr.width as u64) * (hdr.height as u64);
+    let total = per_frame
+        .checked_mul(hdr.frame_count as u64)
+        .ok_or(DepthError::CorruptStream("total decoded pixel count overflow"))?;
+    if total > MAX_TOTAL_DECODE_PIXELS {
+        return Err(DepthError::CorruptStream(
+            "sequence exceeds MAX_TOTAL_DECODE_PIXELS",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse the header and validate the complete frame index table and total container size.
@@ -133,12 +154,21 @@ pub fn read_frame_index(sdp: &[u8]) -> Result<(SdpHeader, Vec<FrameIndexEntry>),
     let hdr = read_header(sdp)?;
     let payload_start = validate_container_bounds(sdp, &hdr)?;
 
-    let mut entries = Vec::with_capacity(hdr.frame_count as usize);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(hdr.frame_count as usize)
+        .map_err(|_| DepthError::CorruptStream("frame index allocation failed"))?;
+    let mut prev_end = 0u64;
     for chunk in sdp[HEADER_LEN..payload_start].chunks_exact(FRAME_INDEX_ENTRY_LEN) {
         let frame_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let frame_len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
         if (frame_len as usize) < FRAME_HEADER_LEN {
             return Err(DepthError::CorruptStream("frame_len smaller than frame header"));
+        }
+        if frame_offset < prev_end {
+            return Err(DepthError::CorruptStream(
+                "overlapping or non-monotonic frame index entry",
+            ));
         }
         let end = frame_offset
             .checked_add(frame_len as u64)
@@ -146,6 +176,7 @@ pub fn read_frame_index(sdp: &[u8]) -> Result<(SdpHeader, Vec<FrameIndexEntry>),
         if end > hdr.total_payload {
             return Err(DepthError::CorruptStream("frame exceeds total_payload"));
         }
+        prev_end = end;
         entries.push(FrameIndexEntry {
             frame_offset,
             frame_len,
@@ -754,20 +785,34 @@ fn store_frame_pixels(dst_frames: &mut Vec<Vec<u16>>, idx: usize, pixels: Vec<u1
 /// is sufficient.
 ///
 /// On success, `dst_frames.len()` equals `hdr.frame_count` and the returned metadata vector
-/// matches `dst_frames` 1:1. If container header or index validation fails, `dst_frames` is
-/// left unmodified.
+/// matches `dst_frames` 1:1.
+///
+/// Error guarantees:
+/// - If container header, index, or aggregate pixel budget (`MAX_TOTAL_DECODE_PIXELS`)
+///   validation fails, `dst_frames` is left completely unmodified.
+/// - If a later frame fails mid-decode after prefix frames have been written in place, any
+///   newly pushed slots are truncated back to the original length and all inner frame buffers
+///   are cleared (preserving their capacities for subsequent calls while ensuring no partial
+///   or mixed pixel data remains readable).
 pub fn decode_all_into(
     sdp: &[u8],
     dst_frames: &mut Vec<Vec<u16>>,
 ) -> Result<Vec<DecodedFrameMeta>, DepthError> {
     let (hdr, payload_start) = validate_container_and_index(sdp)?;
+    check_aggregate_decode_budget(&hdr)?;
     let frame_count = hdr.frame_count as usize;
     let lossless = hdr.quant_step <= 1;
     let spec = hdr.spec();
 
-    let mut metas = Vec::with_capacity(frame_count);
-    if frame_count > dst_frames.len() {
-        dst_frames.reserve(frame_count - dst_frames.len());
+    let mut metas = Vec::new();
+    metas
+        .try_reserve_exact(frame_count)
+        .map_err(|_| DepthError::CorruptStream("metadata allocation failed"))?;
+    let orig_len = dst_frames.len();
+    if frame_count > orig_len {
+        dst_frames
+            .try_reserve(frame_count - orig_len)
+            .map_err(|_| DepthError::CorruptStream("frame buffer vector allocation failed"))?;
     }
 
     let mut prev_quant: Vec<u16> = Vec::new();
@@ -776,50 +821,36 @@ pub fn decode_all_into(
     let mut prev_has_mask = false;
     let mut chunk_storage = [0i32; STREAM_CHUNK];
 
-    for idx in 0..frame_count {
-        let entry = parse_index_entry(sdp, idx);
-        let slice = frame_slice(sdp, payload_start, entry)?;
-        let prev_ref = if idx == 0 {
-            None
-        } else {
-            let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
-            if lossless {
-                Some((dst_frames[idx - 1].as_slice(), prev_mask))
+    let decode_res: Result<(), DepthError> = (|| {
+        for idx in 0..frame_count {
+            let entry = parse_index_entry(sdp, idx);
+            let slice = frame_slice(sdp, payload_start, entry)?;
+            let prev_ref = if idx == 0 {
+                None
             } else {
-                Some((prev_quant.as_slice(), prev_mask))
-            }
-        };
-        let raw = decode_single_raw(&hdr, slice, prev_ref, &mut cur_mask_buf, &mut chunk_storage)?;
-
-        if lossless {
-            store_frame_pixels(dst_frames, idx, raw.quant_pixels);
-            if idx + 1 < frame_count {
-                core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
-                prev_has_mask = raw.has_mask;
-            }
-        } else {
-            let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
-            let next_is_p_frame = idx + 1 < frame_count
-                && frame_slice(sdp, payload_start, parse_index_entry(sdp, idx + 1))
-                    .is_ok_and(|s| !s.is_empty() && (s[0] & FLAG_IS_P_FRAME) != 0);
-            if !next_is_p_frame {
-                let mut frame_pixels = raw.quant_pixels;
-                dequantize_frame_in_place(
-                    &mut frame_pixels,
-                    cur_mask_opt,
-                    hdr.zero_value,
-                    hdr.quant_step,
-                );
-                store_frame_pixels(dst_frames, idx, frame_pixels);
-                prev_has_mask = false;
-            } else {
-                if idx < dst_frames.len() && dst_frames[idx].capacity() >= raw.quant_pixels.len() {
-                    let slot = &mut dst_frames[idx];
-                    slot.clear();
-                    slot.extend_from_slice(&raw.quant_pixels);
-                    dequantize_frame_in_place(slot, cur_mask_opt, hdr.zero_value, hdr.quant_step);
+                let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
+                if lossless {
+                    Some((dst_frames[idx - 1].as_slice(), prev_mask))
                 } else {
-                    let mut frame_pixels = raw.quant_pixels.clone();
+                    Some((prev_quant.as_slice(), prev_mask))
+                }
+            };
+            let raw =
+                decode_single_raw(&hdr, slice, prev_ref, &mut cur_mask_buf, &mut chunk_storage)?;
+
+            if lossless {
+                store_frame_pixels(dst_frames, idx, raw.quant_pixels);
+                if idx + 1 < frame_count {
+                    core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
+                    prev_has_mask = raw.has_mask;
+                }
+            } else {
+                let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
+                let next_is_p_frame = idx + 1 < frame_count
+                    && frame_slice(sdp, payload_start, parse_index_entry(sdp, idx + 1))
+                        .is_ok_and(|s| !s.is_empty() && (s[0] & FLAG_IS_P_FRAME) != 0);
+                if !next_is_p_frame {
+                    let mut frame_pixels = raw.quant_pixels;
                     dequantize_frame_in_place(
                         &mut frame_pixels,
                         cur_mask_opt,
@@ -827,22 +858,54 @@ pub fn decode_all_into(
                         hdr.quant_step,
                     );
                     store_frame_pixels(dst_frames, idx, frame_pixels);
+                    prev_has_mask = false;
+                } else {
+                    if idx < dst_frames.len() && dst_frames[idx].capacity() >= raw.quant_pixels.len()
+                    {
+                        let slot = &mut dst_frames[idx];
+                        slot.clear();
+                        slot.extend_from_slice(&raw.quant_pixels);
+                        dequantize_frame_in_place(
+                            slot,
+                            cur_mask_opt,
+                            hdr.zero_value,
+                            hdr.quant_step,
+                        );
+                    } else {
+                        let mut frame_pixels = raw.quant_pixels.clone();
+                        dequantize_frame_in_place(
+                            &mut frame_pixels,
+                            cur_mask_opt,
+                            hdr.zero_value,
+                            hdr.quant_step,
+                        );
+                        store_frame_pixels(dst_frames, idx, frame_pixels);
+                    }
+                    prev_quant = raw.quant_pixels;
+                    core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
+                    prev_has_mask = raw.has_mask;
                 }
-                prev_quant = raw.quant_pixels;
-                core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
-                prev_has_mask = raw.has_mask;
             }
-        }
 
-        metas.push(DecodedFrameMeta {
-            spec,
-            frame_idx: idx as u32,
-            is_p_frame: raw.is_p_frame,
-            uses_med_2d: raw.uses_med_2d,
-            uses_recoil_rans: raw.uses_recoil_rans,
-            valid_count: raw.valid_count,
-            quant_step: hdr.quant_step,
-        });
+            metas.push(DecodedFrameMeta {
+                spec,
+                frame_idx: idx as u32,
+                is_p_frame: raw.is_p_frame,
+                uses_med_2d: raw.uses_med_2d,
+                uses_recoil_rans: raw.uses_recoil_rans,
+                valid_count: raw.valid_count,
+                quant_step: hdr.quant_step,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = decode_res {
+        dst_frames.truncate(orig_len);
+        for slot in dst_frames.iter_mut() {
+            slot.clear();
+        }
+        return Err(err);
     }
 
     dst_frames.truncate(frame_count);
@@ -852,11 +915,14 @@ pub fn decode_all_into(
 /// Decode all frames in an `SDP1` container sequentially.
 pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     let (hdr, payload_start) = validate_container_and_index(sdp)?;
+    check_aggregate_decode_budget(&hdr)?;
     let frame_count = hdr.frame_count as usize;
     let lossless = hdr.quant_step <= 1;
     let spec = hdr.spec();
 
-    let mut out: Vec<DecodedFrame> = Vec::with_capacity(frame_count);
+    let mut out: Vec<DecodedFrame> = Vec::new();
+    out.try_reserve_exact(frame_count)
+        .map_err(|_| DepthError::CorruptStream("decode_all frame list allocation failed"))?;
     let mut prev_quant: Vec<u16> = Vec::new();
     let mut cur_mask_buf: Vec<u8> = Vec::new();
     let mut prev_mask_buf: Vec<u8> = Vec::new();
@@ -927,4 +993,154 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn patch_header_crc(sdp: &mut [u8]) {
+        let crc = crc32c(&sdp[0..44]);
+        sdp[44..48].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn rejects_overlapping_and_non_monotonic_frame_index() {
+        let spec = DepthSpec::new(16, 8);
+        let f0 = vec![1000u16; 128];
+        let f1 = vec![1005u16; 128];
+        let opts = EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        };
+        let valid = encode_sequence(&spec, &[&f0, &f1], &opts).unwrap();
+
+        // 1. Overlapping index: point frame 1 at frame 0's exact offset (0).
+        let mut overlap = valid.clone();
+        let entry1 = HEADER_LEN + FRAME_INDEX_ENTRY_LEN;
+        let f0_len = u32::from_le_bytes(overlap[HEADER_LEN + 8..HEADER_LEN + 12].try_into().unwrap());
+        overlap[entry1..entry1 + 8].copy_from_slice(&0u64.to_le_bytes());
+        overlap[entry1 + 8..entry1 + 12].copy_from_slice(&f0_len.to_le_bytes());
+        assert!(matches!(
+            read_frame_index(&overlap),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(matches!(
+            decode_all(&overlap),
+            Err(DepthError::CorruptStream(_))
+        ));
+        let mut dst = Vec::new();
+        assert!(matches!(
+            decode_all_into(&overlap, &mut dst),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(matches!(
+            decode_frame(&overlap, 0),
+            Err(DepthError::CorruptStream(_))
+        ));
+
+        // 2. Non-monotonic index: swap frame 0 and frame 1 entries.
+        let mut swapped = valid.clone();
+        let e0 = swapped[HEADER_LEN..HEADER_LEN + FRAME_INDEX_ENTRY_LEN].to_vec();
+        let e1 = swapped[entry1..entry1 + FRAME_INDEX_ENTRY_LEN].to_vec();
+        swapped[HEADER_LEN..HEADER_LEN + FRAME_INDEX_ENTRY_LEN].copy_from_slice(&e1);
+        swapped[entry1..entry1 + FRAME_INDEX_ENTRY_LEN].copy_from_slice(&e0);
+        assert!(matches!(
+            read_frame_index(&swapped),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(matches!(
+            decode_all(&swapped),
+            Err(DepthError::CorruptStream(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_aggregate_decode_budget_overflow() {
+        // Craft a tiny 5-frame 8192x8192 container header + minimal valid-looking index entries
+        // (5 * 67,108,864 = 335,544,320 > MAX_TOTAL_DECODE_PIXELS = 268,435,456).
+        let frame_count = 5u32;
+        let payload_len = (frame_count as usize) * FRAME_HEADER_LEN;
+        let mut sdp = vec![0u8; HEADER_LEN + (frame_count as usize) * FRAME_INDEX_ENTRY_LEN + payload_len];
+        sdp[0..4].copy_from_slice(MAGIC);
+        sdp[4] = VERSION;
+        sdp[5] = ChannelKind::DepthMm as u8;
+        sdp[6] = Predictor::HorizDelta as u8;
+        sdp[7] = EntropyBackend::RecoilRans as u8;
+        sdp[8..12].copy_from_slice(&8192u32.to_le_bytes());
+        sdp[12..16].copy_from_slice(&8192u32.to_le_bytes());
+        sdp[16..20].copy_from_slice(&frame_count.to_le_bytes());
+        sdp[20..22].copy_from_slice(&1u16.to_le_bytes());
+        sdp[22..24].copy_from_slice(&0u16.to_le_bytes());
+        sdp[24..28].copy_from_slice(&1u32.to_le_bytes());
+        sdp[28..32].copy_from_slice(&1000u32.to_le_bytes());
+        sdp[32..36].copy_from_slice(&0i32.to_le_bytes());
+        sdp[36..44].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        patch_header_crc(&mut sdp);
+
+        for i in 0..frame_count as usize {
+            let pos = HEADER_LEN + i * FRAME_INDEX_ENTRY_LEN;
+            let off = (i * FRAME_HEADER_LEN) as u64;
+            sdp[pos..pos + 8].copy_from_slice(&off.to_le_bytes());
+            sdp[pos + 8..pos + 12].copy_from_slice(&(FRAME_HEADER_LEN as u32).to_le_bytes());
+        }
+
+        // Index parses cleanly, but decode_all / decode_all_into reject before allocating frames.
+        assert!(read_frame_index(&sdp).is_ok());
+        assert!(matches!(
+            decode_all(&sdp),
+            Err(DepthError::CorruptStream(_))
+        ));
+        let mut dst = vec![vec![7u16; 4]];
+        let snap = dst.clone();
+        assert!(matches!(
+            decode_all_into(&sdp, &mut dst),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert_eq!(dst, snap, "budget error must leave dst_frames untouched");
+    }
+
+    #[test]
+    fn decode_all_into_clears_partial_output_on_mid_stream_error() {
+        let spec = DepthSpec::new(16, 8);
+        let f0 = vec![1234u16; 128];
+        let f1 = vec![2345u16; 128];
+        let opts = EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        };
+        let mut sdp = encode_sequence(&spec, &[&f0, &f1], &opts).unwrap();
+        let (_, entries) = read_frame_index(&sdp).unwrap();
+        let payload_start = HEADER_LEN + 2 * FRAME_INDEX_ENTRY_LEN;
+        // Corrupt frame 1's flag bits so frame 0 succeeds and frame 1 fails mid-decode.
+        let f1_start = payload_start + entries[1].frame_offset as usize;
+        sdp[f1_start] = 0xFF;
+
+        // Pre-populated dst: preserves buffer capacities but leaves no partial pixels readable.
+        let mut dst = vec![vec![99u16; 128], vec![88u16; 128]];
+        let p0 = dst[0].as_ptr();
+        let p1 = dst[1].as_ptr();
+        assert!(matches!(
+            decode_all_into(&sdp, &mut dst),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert_eq!(dst.len(), 2);
+        assert!(dst[0].is_empty() && dst[1].is_empty());
+        assert_eq!(dst[0].as_ptr(), p0);
+        assert_eq!(dst[1].as_ptr(), p1);
+
+        // Cold empty dst: truncates newly pushed frame 0 back to empty.
+        let mut empty = Vec::new();
+        assert!(matches!(
+            decode_all_into(&sdp, &mut empty),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(empty.is_empty());
+    }
 }

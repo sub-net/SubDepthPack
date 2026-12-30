@@ -163,8 +163,16 @@ pub extern "C" fn sub_depthpack_error_code() -> i32 {
 }
 
 /// # Safety
-/// `pixels` must be readable for `width * height * frame_count` `u16` elements.
-/// `opts` may be NULL. `out` and `out_len` must be writable.
+/// - `pixels` must be non-null, properly aligned for `u16`, and point to
+///   `width * height * frame_count` initialized `u16` samples valid for reads for the
+///   duration of the call.
+/// - `opts` may be NULL; if non-null, it must be properly aligned and point to an
+///   initialized `SubDepthpackEncodeOpts` valid for reads for the duration of the call.
+/// - `out` and `out_len` must be non-null, properly aligned, writable pointers that do
+///   not alias each other or any input buffer (`pixels`, `opts`).
+/// - On `SUB_DEPTHPACK_OK`, ownership of the `*out_len`-byte buffer written to `*out`
+///   transfers to the caller, who must release it exactly once with
+///   [`sub_depthpack_free`]`(*out, *out_len)`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_encode_u16(
     pixels: *const u16,
@@ -276,8 +284,15 @@ pub unsafe extern "C" fn sub_depthpack_encode_u16(
 }
 
 /// # Safety
-/// `sdp` must be readable for `sdp_len` bytes. `out_pixels` and `out_count` must be writable.
-/// `out_width` and `out_height` may be NULL.
+/// - `sdp` must be non-null and point to `sdp_len` initialized bytes (`1 <= sdp_len <= isize::MAX`)
+///   valid for reads for the duration of the call.
+/// - `out_pixels` and `out_count` must be non-null, properly aligned, writable pointers.
+/// - `out_width` and `out_height` may be NULL; if non-null, each must be properly aligned
+///   and writable.
+/// - All non-null output pointers must be mutually non-aliasing and must not overlap `sdp`.
+/// - On `SUB_DEPTHPACK_OK`, ownership of the `*out_count`-element `u16` buffer written to
+///   `*out_pixels` transfers to the caller, who must release it exactly once with
+///   [`sub_depthpack_free_u16`]`(*out_pixels, *out_count)`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_decode_u16(
     sdp: *const u8,
@@ -337,7 +352,9 @@ pub unsafe extern "C" fn sub_depthpack_decode_u16(
 }
 
 /// # Safety
-/// `sdp` must be readable for `sdp_len` bytes. `out_info` must be writable.
+/// - `sdp` must be non-null and point to `sdp_len` initialized bytes (`1 <= sdp_len <= isize::MAX`)
+///   valid for reads for the duration of the call.
+/// - `out_info` must be non-null, properly aligned, writable, and must not overlap `sdp`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_info(
     sdp: *const u8,
@@ -396,8 +413,12 @@ pub unsafe extern "C" fn sub_depthpack_info(
 }
 
 /// # Safety
-/// If `buf` is non-null, it must be a buffer previously returned by
-/// `sub_depthpack_encode_u16` with the same `len`.
+/// - `buf` may be NULL (in which case this function is a no-op).
+/// - If non-null, `buf` must be the exact pointer returned via `*out` by
+///   [`sub_depthpack_encode_u16`] with the exact matching `len` (`*out_len`).
+/// - Each returned buffer must be freed at most once (no double-free, interior pointer,
+///   use-after-free, or foreign allocator pointer), and must never be passed to C `free()`
+///   or [`sub_depthpack_free_u16`].
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_free(buf: *mut u8, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -411,8 +432,12 @@ pub unsafe extern "C" fn sub_depthpack_free(buf: *mut u8, len: usize) {
 }
 
 /// # Safety
-/// If `buf` is non-null, it must be a buffer previously returned by
-/// `sub_depthpack_decode_u16` with the same `count`.
+/// - `buf` may be NULL (in which case this function is a no-op).
+/// - If non-null, `buf` must be the exact pointer returned via `*out_pixels` by
+///   [`sub_depthpack_decode_u16`] with the exact matching `count` (`*out_count`).
+/// - Each returned buffer must be freed at most once (no double-free, interior pointer,
+///   use-after-free, or foreign allocator pointer), and must never be passed to C `free()`
+///   or [`sub_depthpack_free`].
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_free_u16(buf: *mut u16, count: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {

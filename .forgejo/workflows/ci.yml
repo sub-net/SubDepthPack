@@ -26,6 +26,7 @@ jobs:
           if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-depthpack-wasm --target wasm32-unknown-unknown
             cargo check --locked -p sub-depthpack-wgpu --target wasm32-unknown-unknown
           fi

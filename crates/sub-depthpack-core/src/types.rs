@@ -14,6 +14,9 @@ pub const FRAME_INDEX_ENTRY_LEN: usize = 12;
 pub const FRAME_HEADER_LEN: usize = 17;
 /// Maximum allowed pixels per frame (`8192 x 8192`).
 pub const MAX_PIXELS_PER_FRAME: u32 = 67_108_864;
+/// Maximum aggregate pixels decoded in a single `decode_all` / `decode_all_into` call
+/// (`268_435_456` samples = 512 MiB of `u16` pixel data).
+pub const MAX_TOTAL_DECODE_PIXELS: u64 = 268_435_456;
 
 /// Per-frame flag: frame uses adaptive temporal prediction against `frame[t - 1]`.
 pub const FLAG_IS_P_FRAME: u8 = 1 << 0;
