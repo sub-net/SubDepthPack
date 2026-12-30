@@ -62,4 +62,4 @@ sub-depthpack measure
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT-NC — see [LICENSE](LICENSE).
