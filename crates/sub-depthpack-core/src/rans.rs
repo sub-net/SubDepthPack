@@ -1465,12 +1465,15 @@ fn read_word(words: &[u8], idx: &mut usize) -> Result<u32, DepthError> {
     Ok(v)
 }
 
-/// LSB-first bit reader for residual extra bits.
+/// LSB-first single-peek 64-bit reader for residual extra bits (zero `unsafe`).
+///
+/// Hot path loads one unaligned LE `u64` at `self.pos` whenever `>= 8` bytes remain (all
+/// `CLASS_EXTRA_BITS` widths are `<= 16`, so `bit_off (0..=7) + n (0..=16) <= 23 <= 64`),
+/// eliminating the byte-by-byte refill loop and register-spilling bit buffer.
 struct BitReader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    buf: u64,
-    bits: u32,
+    bit_off: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -1479,45 +1482,59 @@ impl<'a> BitReader<'a> {
         Self {
             bytes,
             pos: 0,
-            buf: 0,
-            bits: 0,
+            bit_off: 0,
         }
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        while self.bits <= 56 && self.pos < self.bytes.len() {
-            self.buf |= (self.bytes[self.pos] as u64) << self.bits;
-            self.pos += 1;
-            self.bits += 8;
+    #[cold]
+    #[inline(never)]
+    fn read_bits_tail(&mut self, n: u8) -> Result<u32, DepthError> {
+        let rem = &self.bytes[self.pos..];
+        let n_usize = n as usize;
+        if rem.is_empty() || rem.len() * 8 - (self.bit_off as usize) < n_usize {
+            return Err(DepthError::Truncated("rANS extra bits"));
         }
+        let mut word = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            word |= (b as u64) << (i * 8);
+        }
+        let mask = (1u64 << n) - 1;
+        let val = ((word >> self.bit_off) & mask) as u32;
+        let nb = self.bit_off + n as u32;
+        self.pos += (nb >> 3) as usize;
+        self.bit_off = nb & 7;
+        Ok(val)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, n: u8) -> Result<u32, DepthError> {
         if n == 0 {
             return Ok(0);
         }
-        let n32 = n as u32;
-        if self.bits < n32 {
-            self.refill();
-            if self.bits < n32 {
-                return Err(DepthError::Truncated("rANS extra bits"));
-            }
+        if let Some(chunk) = self.bytes.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
+            let word = u64::from_le_bytes(*chunk) >> self.bit_off;
+            let val = (word & ((1u64 << n) - 1)) as u32;
+            let nb = self.bit_off + n as u32;
+            self.pos += (nb >> 3) as usize;
+            self.bit_off = nb & 7;
+            Ok(val)
+        } else {
+            self.read_bits_tail(n)
         }
-        let mask = (1u64 << n32) - 1;
-        let val = (self.buf & mask) as u32;
-        self.buf >>= n32;
-        self.bits -= n32;
-        Ok(val)
     }
 
     #[inline]
     fn finish(&self) -> Result<(), DepthError> {
-        if self.pos < self.bytes.len() || self.bits >= 8 {
+        if self.bit_off == 0 {
+            if self.pos < self.bytes.len() {
+                return Err(DepthError::CorruptStream("trailing rANS extra bytes"));
+            }
+            return Ok(());
+        }
+        if self.pos + 1 < self.bytes.len() {
             return Err(DepthError::CorruptStream("trailing rANS extra bytes"));
         }
-        if self.buf != 0 {
+        if (self.bytes[self.pos] >> self.bit_off) != 0 {
             return Err(DepthError::CorruptStream(
                 "nonzero padding in rANS extra bits",
             ));
@@ -5761,5 +5778,89 @@ mod tests {
         assert_eq!(dst_bmi2, &bdata[..full_b]);
         assert_eq!(st_b, st_bs);
         assert_eq!((wpa_b, wpb_b, boa_b, bob_b), (wpa_bs, wpb_bs, boa_bs, bob_bs));
+    }
+
+    #[test]
+    fn bit_reader_single_peek_fast_tail_and_errors() {
+        // Pack mixed widths (0..=16 bits) crossing both the >=8-byte fast path and <8-byte tail.
+        let widths_and_vals: &[(u8, u32)] = &[
+            (0, 0),
+            (5, 0x1A),
+            (16, 0xBEEF),
+            (1, 1),
+            (11, 0x5A3),
+            (7, 0x7F),
+            (16, 0xCAFE),
+            (9, 0x155),
+            (13, 0x1ABC),
+            (6, 0x2D),
+            (15, 0x7001),
+            (3, 5),
+        ];
+        let mut bytes = Vec::new();
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        for &(w, v) in widths_and_vals {
+            acc |= (v as u64) << bits;
+            bits += w as u32;
+            while bits >= 8 {
+                bytes.push((acc & 0xFF) as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits > 0 {
+            bytes.push((acc & 0xFF) as u8);
+        }
+
+        // Exact roundtrip
+        let mut br = BitReader::new(&bytes);
+        for &(w, expected) in widths_and_vals {
+            assert_eq!(br.read_bits(w).unwrap(), expected);
+        }
+        br.finish().unwrap();
+
+        // Nonzero padding bit in final partial byte must fail
+        if bits > 0 {
+            let mut bad_pad = bytes.clone();
+            *bad_pad.last_mut().unwrap() |= 1u8 << bits;
+            let mut br_pad = BitReader::new(&bad_pad);
+            for &(w, expected) in widths_and_vals {
+                assert_eq!(br_pad.read_bits(w).unwrap(), expected);
+            }
+            assert!(matches!(br_pad.finish(), Err(DepthError::CorruptStream(_))));
+        }
+
+        // Trailing zero byte must fail
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let mut br_trail = BitReader::new(&trailing);
+        for &(w, expected) in widths_and_vals {
+            assert_eq!(br_trail.read_bits(w).unwrap(), expected);
+        }
+        assert!(matches!(
+            br_trail.finish(),
+            Err(DepthError::CorruptStream(_))
+        ));
+
+        // Truncated stream must return Truncated on final read
+        let mut br_trunc = BitReader::new(&bytes[..bytes.len() - 1]);
+        let mut saw_trunc = false;
+        for &(w, _) in widths_and_vals {
+            if let Err(DepthError::Truncated(_)) = br_trunc.read_bits(w) {
+                saw_trunc = true;
+                break;
+            }
+        }
+        assert!(saw_trunc, "expected Truncated error on shortened buffer");
+
+        // Empty stream with 0-bit read succeeds; 1-bit read returns Truncated
+        let mut br_empty = BitReader::new(&[]);
+        assert_eq!(br_empty.read_bits(0).unwrap(), 0);
+        br_empty.finish().unwrap();
+        assert!(matches!(
+            br_empty.read_bits(1),
+            Err(DepthError::Truncated(_))
+        ));
     }
 }

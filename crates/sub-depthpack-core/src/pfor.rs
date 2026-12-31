@@ -2280,7 +2280,7 @@ fn patch_i16_slot(slot: &mut i16, hi: u32, b: usize) -> Result<bool, DepthError>
     Ok(true)
 }
 
-/// Patch exceptions directly into a decoded+unzigzagged `i16` block slice.
+/// Patch exceptions directly into a decoded+unzigzagged 128-element `i16` block.
 ///
 /// Returns `Ok(None)` if all exceptions fit in `i16`, or `Ok(Some(k))` if exception `k`
 /// exceeds `i16` range (in which case exceptions `0..k` were already applied into `block_out`
@@ -2292,16 +2292,16 @@ fn apply_exceptions_i16(
     pos: &mut usize,
     b: usize,
     exc_fmt: u8,
-    block_out: &mut [i16],
+    block_out: &mut [i16; BLOCK_LEN],
 ) -> Result<Option<usize>, DepthError> {
-    let (indices, hi_slice) = parse_exception_slices(input, pos, exc_fmt, block_out.len())?;
+    let (indices, hi_slice) = parse_exception_slices(input, pos, exc_fmt, BLOCK_LEN)?;
 
+    // `parse_exception_slices` already verified every `idx < BLOCK_LEN` (128), so `idx & 0x7F`
+    // is an identity that lets LLVM elide bounds checks on `[i16; 128]` with zero `unsafe`.
     match exc_fmt {
         0 => {
             for (k, (&idx_u8, &hi_u8)) in indices.iter().zip(hi_slice.iter()).enumerate() {
-                let slot = block_out
-                    .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                let slot = &mut block_out[(idx_u8 & 0x7F) as usize];
                 if !patch_i16_slot(slot, hi_u8 as u32, b)? {
                     return Ok(Some(k));
                 }
@@ -2311,9 +2311,7 @@ fn apply_exceptions_i16(
             for (k, (&idx_u8, hi_chunk)) in
                 indices.iter().zip(hi_slice.chunks_exact(2)).enumerate()
             {
-                let slot = block_out
-                    .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                let slot = &mut block_out[(idx_u8 & 0x7F) as usize];
                 let hi = u16::from_le_bytes([hi_chunk[0], hi_chunk[1]]) as u32;
                 if !patch_i16_slot(slot, hi, b)? {
                     return Ok(Some(k));
@@ -2324,9 +2322,7 @@ fn apply_exceptions_i16(
             for (k, (&idx_u8, hi_chunk)) in
                 indices.iter().zip(hi_slice.chunks_exact(3)).enumerate()
             {
-                let slot = block_out
-                    .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                let slot = &mut block_out[(idx_u8 & 0x7F) as usize];
                 let hi = u32::from_le_bytes([hi_chunk[0], hi_chunk[1], hi_chunk[2], 0]);
                 if !patch_i16_slot(slot, hi, b)? {
                     return Ok(Some(k));
@@ -2507,7 +2503,8 @@ unsafe fn decode_full_blocks_i32_avx2_ptr(
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
-#[inline]
+#[cold]
+#[inline(never)]
 unsafe fn widen_i16_to_i32_avx2(src: *const i16, dst: *mut i32, count: usize) {
     use core::arch::x86_64::*;
     let mut i = 0usize;
@@ -2616,8 +2613,8 @@ unsafe fn decode_full_blocks_i16_or_i32_avx2(
 
         if has_exc {
             let exc_start_p = p;
-            let block_slice16 = core::slice::from_raw_parts_mut(out_blk16, BLOCK_LEN);
-            match apply_exceptions_i16(input, &mut p, b, exc_fmt, block_slice16) {
+            let block_arr16 = &mut *(out_blk16 as *mut [i16; BLOCK_LEN]);
+            match apply_exceptions_i16(input, &mut p, b, exc_fmt, block_arr16) {
                 Ok(None) => {}
                 Ok(Some(first_wide_k)) => {
                     // Widen all blocks 0..=blk (including exceptions 0..first_wide_k) to i32.
