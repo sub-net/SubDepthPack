@@ -2446,66 +2446,68 @@ mod bmi2_x86 {
         c0: &mut [u32; RESIDUAL_ALPHABET],
         extra_bytes: &mut Vec<u8>,
     ) -> Vec<u8> {
-        let len = zz.len();
-        let mut syms: Vec<u8> = Vec::with_capacity(len);
-        let dst_base = syms.as_mut_ptr();
-        let src_base = zz.as_ptr();
+        unsafe {
+            let len = zz.len();
+            let mut syms: Vec<u8> = Vec::with_capacity(len);
+            let dst_base = syms.as_mut_ptr();
+            let src_base = zz.as_ptr();
 
-        let mut c1 = [0u32; RESIDUAL_ALPHABET];
-        let mut c2 = [0u32; RESIDUAL_ALPHABET];
-        let mut c3 = [0u32; RESIDUAL_ALPHABET];
-        let mut bit_buf = 0u64;
-        let mut bit_cnt = 0u32;
+            let mut c1 = [0u32; RESIDUAL_ALPHABET];
+            let mut c2 = [0u32; RESIDUAL_ALPHABET];
+            let mut c3 = [0u32; RESIDUAL_ALPHABET];
+            let mut bit_buf = 0u64;
+            let mut bit_cnt = 0u32;
 
-        let full4 = len & !3;
-        let mut i = 0usize;
-        while i < full4 {
-            let v0 = *src_base.add(i);
-            let v1 = *src_base.add(i + 1);
-            let v2 = *src_base.add(i + 2);
-            let v3 = *src_base.add(i + 3);
-            if (v0 | v1 | v2 | v3) < 64 {
-                let packed = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
-                (dst_base.add(i) as *mut u32).write_unaligned(packed);
-                *c0.get_unchecked_mut(v0 as usize) += 1;
-                *c1.get_unchecked_mut(v1 as usize) += 1;
-                *c2.get_unchecked_mut(v2 as usize) += 1;
-                *c3.get_unchecked_mut(v3 as usize) += 1;
-            } else {
+            let full4 = len & !3;
+            let mut i = 0usize;
+            while i < full4 {
+                let v0 = *src_base.add(i);
+                let v1 = *src_base.add(i + 1);
+                let v2 = *src_base.add(i + 2);
+                let v3 = *src_base.add(i + 3);
+                if (v0 | v1 | v2 | v3) < 64 {
+                    let packed = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+                    (dst_base.add(i) as *mut u32).write_unaligned(packed);
+                    *c0.get_unchecked_mut(v0 as usize) += 1;
+                    *c1.get_unchecked_mut(v1 as usize) += 1;
+                    *c2.get_unchecked_mut(v2 as usize) += 1;
+                    *c3.get_unchecked_mut(v3 as usize) += 1;
+                } else {
+                    let mut tmp = [0u8; 4];
+                    classify_slow_quad(
+                        &zz[i..i + 4],
+                        &mut tmp,
+                        c0,
+                        &mut bit_buf,
+                        &mut bit_cnt,
+                        extra_bytes,
+                    );
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(i), 4);
+                }
+                i += 4;
+            }
+            if full4 < len {
+                let rem = len - full4;
                 let mut tmp = [0u8; 4];
                 classify_slow_quad(
-                    &zz[i..i + 4],
-                    &mut tmp,
+                    &zz[full4..],
+                    &mut tmp[..rem],
                     c0,
                     &mut bit_buf,
                     &mut bit_cnt,
                     extra_bytes,
                 );
-                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(i), 4);
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(full4), rem);
             }
-            i += 4;
+            if bit_cnt > 0 {
+                extra_bytes.push((bit_buf & 0xFF) as u8);
+            }
+            syms.set_len(len);
+            for s in 0..RESIDUAL_ALPHABET {
+                c0[s] += c1[s] + c2[s] + c3[s];
+            }
+            syms
         }
-        if full4 < len {
-            let rem = len - full4;
-            let mut tmp = [0u8; 4];
-            classify_slow_quad(
-                &zz[full4..],
-                &mut tmp[..rem],
-                c0,
-                &mut bit_buf,
-                &mut bit_cnt,
-                extra_bytes,
-            );
-            core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(full4), rem);
-        }
-        if bit_cnt > 0 {
-            extra_bytes.push((bit_buf & 0xFF) as u8);
-        }
-        syms.set_len(len);
-        for s in 0..RESIDUAL_ALPHABET {
-            c0[s] += c1[s] + c2[s] + c3[s];
-        }
-        syms
     }
 
     /// BMI2 zero-state-spill 4-lane half-stream reverse encoder for `MODE_TANS8`.
@@ -2522,63 +2524,65 @@ mod bmi2_x86 {
         acc_bits: &mut u32,
         mut cur: *mut u8,
     ) -> *mut u8 {
-        let mut s0 = st[0];
-        let mut s1 = st[1];
-        let mut s2 = st[2];
-        let mut s3 = st[3];
-        let mut a = *acc;
-        let mut ab = *acc_bits & 7;
-        let st_ptr = state_table_biased.as_ptr();
-        let tab_ptr = table.as_ptr();
+        unsafe {
+            let mut s0 = st[0];
+            let mut s1 = st[1];
+            let mut s2 = st[2];
+            let mut s3 = st[3];
+            let mut a = *acc;
+            let mut ab = *acc_bits & 7;
+            let st_ptr = state_table_biased.as_ptr();
+            let tab_ptr = table.as_ptr();
 
-        let full = block.len() & !7;
-        let mut ptr = block.as_ptr().add(full);
-        let start = block.as_ptr();
-        while ptr != start {
-            ptr = ptr.sub(8);
+            let full = block.len() & !7;
+            let mut ptr = block.as_ptr().add(full);
+            let start = block.as_ptr();
+            while ptr != start {
+                ptr = ptr.sub(8);
 
-            let e3 = *tab_ptr.add(*ptr.add(OFF + 3) as usize);
-            let nb3 = s3.wrapping_add(e3.delta_nb_bits as u32) >> 12;
-            let q3 = s3.wrapping_shr(nb3);
-            let b3 = _bzhi_u32(s3, nb3);
-            s3 = *st_ptr.add(q3.wrapping_add(e3.delta_find as i32 as u32) as usize) as u32;
-            a = a.wrapping_shl(nb3) | (b3 as u64);
-            ab = ab.wrapping_add(nb3);
+                let e3 = *tab_ptr.add(*ptr.add(OFF + 3) as usize);
+                let nb3 = s3.wrapping_add(e3.delta_nb_bits as u32) >> 12;
+                let q3 = s3.wrapping_shr(nb3);
+                let b3 = _bzhi_u32(s3, nb3);
+                s3 = *st_ptr.add(q3.wrapping_add(e3.delta_find as i32 as u32) as usize) as u32;
+                a = a.wrapping_shl(nb3) | (b3 as u64);
+                ab = ab.wrapping_add(nb3);
 
-            let e2 = *tab_ptr.add(*ptr.add(OFF + 2) as usize);
-            let nb2 = s2.wrapping_add(e2.delta_nb_bits as u32) >> 12;
-            let q2 = s2.wrapping_shr(nb2);
-            let b2 = _bzhi_u32(s2, nb2);
-            s2 = *st_ptr.add(q2.wrapping_add(e2.delta_find as i32 as u32) as usize) as u32;
-            a = a.wrapping_shl(nb2) | (b2 as u64);
-            ab = ab.wrapping_add(nb2);
+                let e2 = *tab_ptr.add(*ptr.add(OFF + 2) as usize);
+                let nb2 = s2.wrapping_add(e2.delta_nb_bits as u32) >> 12;
+                let q2 = s2.wrapping_shr(nb2);
+                let b2 = _bzhi_u32(s2, nb2);
+                s2 = *st_ptr.add(q2.wrapping_add(e2.delta_find as i32 as u32) as usize) as u32;
+                a = a.wrapping_shl(nb2) | (b2 as u64);
+                ab = ab.wrapping_add(nb2);
 
-            let e1 = *tab_ptr.add(*ptr.add(OFF + 1) as usize);
-            let nb1 = s1.wrapping_add(e1.delta_nb_bits as u32) >> 12;
-            let q1 = s1.wrapping_shr(nb1);
-            let b1 = _bzhi_u32(s1, nb1);
-            s1 = *st_ptr.add(q1.wrapping_add(e1.delta_find as i32 as u32) as usize) as u32;
-            a = a.wrapping_shl(nb1) | (b1 as u64);
-            ab = ab.wrapping_add(nb1);
+                let e1 = *tab_ptr.add(*ptr.add(OFF + 1) as usize);
+                let nb1 = s1.wrapping_add(e1.delta_nb_bits as u32) >> 12;
+                let q1 = s1.wrapping_shr(nb1);
+                let b1 = _bzhi_u32(s1, nb1);
+                s1 = *st_ptr.add(q1.wrapping_add(e1.delta_find as i32 as u32) as usize) as u32;
+                a = a.wrapping_shl(nb1) | (b1 as u64);
+                ab = ab.wrapping_add(nb1);
 
-            let e0 = *tab_ptr.add(*ptr.add(OFF) as usize);
-            let nb0 = s0.wrapping_add(e0.delta_nb_bits as u32) >> 12;
-            let q0 = s0.wrapping_shr(nb0);
-            let b0 = _bzhi_u32(s0, nb0);
-            s0 = *st_ptr.add(q0.wrapping_add(e0.delta_find as i32 as u32) as usize) as u32;
-            a = a.wrapping_shl(nb0) | (b0 as u64);
-            ab = ab.wrapping_add(nb0);
+                let e0 = *tab_ptr.add(*ptr.add(OFF) as usize);
+                let nb0 = s0.wrapping_add(e0.delta_nb_bits as u32) >> 12;
+                let q0 = s0.wrapping_shr(nb0);
+                let b0 = _bzhi_u32(s0, nb0);
+                s0 = *st_ptr.add(q0.wrapping_add(e0.delta_find as i32 as u32) as usize) as u32;
+                a = a.wrapping_shl(nb0) | (b0 as u64);
+                ab = ab.wrapping_add(nb0);
 
-            let aligned = a.wrapping_shl(64u32.wrapping_sub(ab)).to_le();
-            (cur.sub(8) as *mut u64).write_unaligned(aligned);
-            cur = cur.sub((ab >> 3) as usize);
-            ab &= 7;
+                let aligned = a.wrapping_shl(64u32.wrapping_sub(ab)).to_le();
+                (cur.sub(8) as *mut u64).write_unaligned(aligned);
+                cur = cur.sub((ab >> 3) as usize);
+                ab &= 7;
+            }
+
+            *st = [s0, s1, s2, s3];
+            *acc = a;
+            *acc_bits = ab;
+            cur
         }
-
-        *st = [s0, s1, s2, s3];
-        *acc = a;
-        *acc_bits = ab;
-        cur
     }
 
     /// Fast SSE2 check for any slow residual (`>= 64`) in an L1-hot `i32` block (len % 16 == 0).
@@ -2586,20 +2590,22 @@ mod bmi2_x86 {
     #[target_feature(enable = "sse2")]
     #[inline]
     unsafe fn has_slow_i32_sse2(ptr: *const i32, len: usize) -> bool {
-        let mut m0 = _mm_set1_epi16(i16::MIN);
-        let mut m1 = m0;
-        let mut m2 = m0;
-        let mut m3 = m0;
-        let mut i = 0usize;
-        while i + 16 <= len {
-            m0 = _mm_max_epi16(m0, _mm_loadu_si128(ptr.add(i) as *const __m128i));
-            m1 = _mm_max_epi16(m1, _mm_loadu_si128(ptr.add(i + 4) as *const __m128i));
-            m2 = _mm_max_epi16(m2, _mm_loadu_si128(ptr.add(i + 8) as *const __m128i));
-            m3 = _mm_max_epi16(m3, _mm_loadu_si128(ptr.add(i + 12) as *const __m128i));
-            i += 16;
+        unsafe {
+            let mut m0 = _mm_set1_epi16(i16::MIN);
+            let mut m1 = m0;
+            let mut m2 = m0;
+            let mut m3 = m0;
+            let mut i = 0usize;
+            while i + 16 <= len {
+                m0 = _mm_max_epi16(m0, _mm_loadu_si128(ptr.add(i) as *const __m128i));
+                m1 = _mm_max_epi16(m1, _mm_loadu_si128(ptr.add(i + 4) as *const __m128i));
+                m2 = _mm_max_epi16(m2, _mm_loadu_si128(ptr.add(i + 8) as *const __m128i));
+                m3 = _mm_max_epi16(m3, _mm_loadu_si128(ptr.add(i + 12) as *const __m128i));
+                i += 16;
+            }
+            let m = _mm_max_epi16(_mm_max_epi16(m0, m1), _mm_max_epi16(m2, m3));
+            _mm_movemask_epi8(_mm_cmpgt_epi16(m, _mm_set1_epi16(63))) != 0
         }
-        let m = _mm_max_epi16(_mm_max_epi16(m0, m1), _mm_max_epi16(m2, m3));
-        _mm_movemask_epi8(_mm_cmpgt_epi16(m, _mm_set1_epi16(63))) != 0
     }
 
     /// BMI2 5-arg interleaved 8-lane (2-stream) decoder for 1024-symbol blocks (`128` octets).
@@ -2615,96 +2621,99 @@ mod bmi2_x86 {
         cur: &mut Tans8Cursor,
         dst: &mut [i32; 1024],
     ) -> bool {
-        let mut s0 = (cur.st[0] & PROB_MASK) as usize;
-        let mut s1 = (cur.st[1] & PROB_MASK) as usize;
-        let mut s2 = (cur.st[2] & PROB_MASK) as usize;
-        let mut s3 = (cur.st[3] & PROB_MASK) as usize;
-        let mut s4 = (cur.st[4] & PROB_MASK) as usize;
-        let mut s5 = (cur.st[5] & PROB_MASK) as usize;
-        let mut s6 = (cur.st[6] & PROB_MASK) as usize;
-        let mut s7 = (cur.st[7] & PROB_MASK) as usize;
-        let mut bpa = cur.bpa;
-        let mut bpb = cur.bpb;
-        let lut_b = lut.as_ptr() as *const u8;
-        let sa_ptr = sa.as_ptr();
-        let sb_ptr = sb.as_ptr();
-        let mut out_ptr = dst.as_mut_ptr();
-        let end_ptr = out_ptr.add(1024);
+        unsafe {
+            let mut s0 = (cur.st[0] & PROB_MASK) as usize;
+            let mut s1 = (cur.st[1] & PROB_MASK) as usize;
+            let mut s2 = (cur.st[2] & PROB_MASK) as usize;
+            let mut s3 = (cur.st[3] & PROB_MASK) as usize;
+            let mut s4 = (cur.st[4] & PROB_MASK) as usize;
+            let mut s5 = (cur.st[5] & PROB_MASK) as usize;
+            let mut s6 = (cur.st[6] & PROB_MASK) as usize;
+            let mut s7 = (cur.st[7] & PROB_MASK) as usize;
+            let mut bpa = cur.bpa;
+            let mut bpb = cur.bpb;
+            let lut_b = lut.as_ptr() as *const u8;
+            let sa_ptr = sa.as_ptr();
+            let sb_ptr = sb.as_ptr();
+            let mut out_ptr = dst.as_mut_ptr();
+            let end_ptr = out_ptr.add(1024);
 
-        while out_ptr != end_ptr {
-            let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
-                .read_unaligned()
-                .to_le()
-                .wrapping_shr((bpa & 7) as u32);
+            while out_ptr != end_ptr {
+                let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
+                    .read_unaligned()
+                    .to_le()
+                    .wrapping_shr((bpa & 7) as u32);
 
-            let p0 = lut_b.add(s0 * 4);
-            *out_ptr = *(p0.add(2) as *const i8) as i32;
-            let nb0 = *p0.add(3) as u32;
-            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
-            ra = ra.wrapping_shr(nb0);
-            bpa += nb0 as usize;
+                let p0 = lut_b.add(s0 * 4);
+                *out_ptr = *(p0.add(2) as *const i8) as i32;
+                let nb0 = *p0.add(3) as u32;
+                s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+                ra = ra.wrapping_shr(nb0);
+                bpa += nb0 as usize;
 
-            let p1 = lut_b.add(s1 * 4);
-            *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
-            let nb1 = *p1.add(3) as u32;
-            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
-            ra = ra.wrapping_shr(nb1);
-            bpa += nb1 as usize;
+                let p1 = lut_b.add(s1 * 4);
+                *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
+                let nb1 = *p1.add(3) as u32;
+                s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+                ra = ra.wrapping_shr(nb1);
+                bpa += nb1 as usize;
 
-            let p2 = lut_b.add(s2 * 4);
-            *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
-            let nb2 = *p2.add(3) as u32;
-            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
-            ra = ra.wrapping_shr(nb2);
-            bpa += nb2 as usize;
+                let p2 = lut_b.add(s2 * 4);
+                *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
+                let nb2 = *p2.add(3) as u32;
+                s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+                ra = ra.wrapping_shr(nb2);
+                bpa += nb2 as usize;
 
-            let p3 = lut_b.add(s3 * 4);
-            *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
-            let nb3 = *p3.add(3) as u32;
-            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
-            bpa += nb3 as usize;
+                let p3 = lut_b.add(s3 * 4);
+                *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
+                let nb3 = *p3.add(3) as u32;
+                s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+                bpa += nb3 as usize;
 
-            let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
-                .read_unaligned()
-                .to_le()
-                .wrapping_shr((bpb & 7) as u32);
+                let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
+                    .read_unaligned()
+                    .to_le()
+                    .wrapping_shr((bpb & 7) as u32);
 
-            let p4 = lut_b.add(s4 * 4);
-            *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
-            let nb4 = *p4.add(3) as u32;
-            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
-            rb = rb.wrapping_shr(nb4);
-            bpb += nb4 as usize;
+                let p4 = lut_b.add(s4 * 4);
+                *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
+                let nb4 = *p4.add(3) as u32;
+                s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+                rb = rb.wrapping_shr(nb4);
+                bpb += nb4 as usize;
 
-            let p5 = lut_b.add(s5 * 4);
-            *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
-            let nb5 = *p5.add(3) as u32;
-            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
-            rb = rb.wrapping_shr(nb5);
-            bpb += nb5 as usize;
+                let p5 = lut_b.add(s5 * 4);
+                *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
+                let nb5 = *p5.add(3) as u32;
+                s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+                rb = rb.wrapping_shr(nb5);
+                bpb += nb5 as usize;
 
-            let p6 = lut_b.add(s6 * 4);
-            *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
-            let nb6 = *p6.add(3) as u32;
-            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
-            rb = rb.wrapping_shr(nb6);
-            bpb += nb6 as usize;
+                let p6 = lut_b.add(s6 * 4);
+                *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
+                let nb6 = *p6.add(3) as u32;
+                s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+                rb = rb.wrapping_shr(nb6);
+                bpb += nb6 as usize;
 
-            let p7 = lut_b.add(s7 * 4);
-            *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
-            let nb7 = *p7.add(3) as u32;
-            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
-            bpb += nb7 as usize;
+                let p7 = lut_b.add(s7 * 4);
+                *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
+                let nb7 = *p7.add(3) as u32;
+                s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+                bpb += nb7 as usize;
 
-            out_ptr = out_ptr.add(8);
+                out_ptr = out_ptr.add(8);
+            }
+
+            cur.st = [
+                s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32,
+                s7 as u32,
+            ];
+            cur.bpa = bpa;
+            cur.bpb = bpb;
+            has_slow_i32_sse2(out_ptr.sub(1024), 1024)
         }
-
-        cur.st = [
-            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-        ];
-        cur.bpa = bpa;
-        cur.bpb = bpb;
-        has_slow_i32_sse2(out_ptr.sub(1024), 1024)
     }
 
     /// BMI2 5-arg interleaved 8-lane (2-stream) decoder for 256-symbol blocks (`32` octets).
@@ -2717,96 +2726,99 @@ mod bmi2_x86 {
         cur: &mut Tans8Cursor,
         dst: &mut [i32; 256],
     ) -> bool {
-        let mut s0 = (cur.st[0] & PROB_MASK) as usize;
-        let mut s1 = (cur.st[1] & PROB_MASK) as usize;
-        let mut s2 = (cur.st[2] & PROB_MASK) as usize;
-        let mut s3 = (cur.st[3] & PROB_MASK) as usize;
-        let mut s4 = (cur.st[4] & PROB_MASK) as usize;
-        let mut s5 = (cur.st[5] & PROB_MASK) as usize;
-        let mut s6 = (cur.st[6] & PROB_MASK) as usize;
-        let mut s7 = (cur.st[7] & PROB_MASK) as usize;
-        let mut bpa = cur.bpa;
-        let mut bpb = cur.bpb;
-        let lut_b = lut.as_ptr() as *const u8;
-        let sa_ptr = sa.as_ptr();
-        let sb_ptr = sb.as_ptr();
-        let mut out_ptr = dst.as_mut_ptr();
-        let end_ptr = out_ptr.add(256);
+        unsafe {
+            let mut s0 = (cur.st[0] & PROB_MASK) as usize;
+            let mut s1 = (cur.st[1] & PROB_MASK) as usize;
+            let mut s2 = (cur.st[2] & PROB_MASK) as usize;
+            let mut s3 = (cur.st[3] & PROB_MASK) as usize;
+            let mut s4 = (cur.st[4] & PROB_MASK) as usize;
+            let mut s5 = (cur.st[5] & PROB_MASK) as usize;
+            let mut s6 = (cur.st[6] & PROB_MASK) as usize;
+            let mut s7 = (cur.st[7] & PROB_MASK) as usize;
+            let mut bpa = cur.bpa;
+            let mut bpb = cur.bpb;
+            let lut_b = lut.as_ptr() as *const u8;
+            let sa_ptr = sa.as_ptr();
+            let sb_ptr = sb.as_ptr();
+            let mut out_ptr = dst.as_mut_ptr();
+            let end_ptr = out_ptr.add(256);
 
-        while out_ptr != end_ptr {
-            let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
-                .read_unaligned()
-                .to_le()
-                .wrapping_shr((bpa & 7) as u32);
+            while out_ptr != end_ptr {
+                let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
+                    .read_unaligned()
+                    .to_le()
+                    .wrapping_shr((bpa & 7) as u32);
 
-            let p0 = lut_b.add(s0 * 4);
-            *out_ptr = *(p0.add(2) as *const i8) as i32;
-            let nb0 = *p0.add(3) as u32;
-            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
-            ra = ra.wrapping_shr(nb0);
-            bpa += nb0 as usize;
+                let p0 = lut_b.add(s0 * 4);
+                *out_ptr = *(p0.add(2) as *const i8) as i32;
+                let nb0 = *p0.add(3) as u32;
+                s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+                ra = ra.wrapping_shr(nb0);
+                bpa += nb0 as usize;
 
-            let p1 = lut_b.add(s1 * 4);
-            *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
-            let nb1 = *p1.add(3) as u32;
-            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
-            ra = ra.wrapping_shr(nb1);
-            bpa += nb1 as usize;
+                let p1 = lut_b.add(s1 * 4);
+                *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
+                let nb1 = *p1.add(3) as u32;
+                s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+                ra = ra.wrapping_shr(nb1);
+                bpa += nb1 as usize;
 
-            let p2 = lut_b.add(s2 * 4);
-            *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
-            let nb2 = *p2.add(3) as u32;
-            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
-            ra = ra.wrapping_shr(nb2);
-            bpa += nb2 as usize;
+                let p2 = lut_b.add(s2 * 4);
+                *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
+                let nb2 = *p2.add(3) as u32;
+                s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+                ra = ra.wrapping_shr(nb2);
+                bpa += nb2 as usize;
 
-            let p3 = lut_b.add(s3 * 4);
-            *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
-            let nb3 = *p3.add(3) as u32;
-            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
-            bpa += nb3 as usize;
+                let p3 = lut_b.add(s3 * 4);
+                *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
+                let nb3 = *p3.add(3) as u32;
+                s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+                bpa += nb3 as usize;
 
-            let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
-                .read_unaligned()
-                .to_le()
-                .wrapping_shr((bpb & 7) as u32);
+                let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
+                    .read_unaligned()
+                    .to_le()
+                    .wrapping_shr((bpb & 7) as u32);
 
-            let p4 = lut_b.add(s4 * 4);
-            *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
-            let nb4 = *p4.add(3) as u32;
-            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
-            rb = rb.wrapping_shr(nb4);
-            bpb += nb4 as usize;
+                let p4 = lut_b.add(s4 * 4);
+                *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
+                let nb4 = *p4.add(3) as u32;
+                s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+                rb = rb.wrapping_shr(nb4);
+                bpb += nb4 as usize;
 
-            let p5 = lut_b.add(s5 * 4);
-            *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
-            let nb5 = *p5.add(3) as u32;
-            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
-            rb = rb.wrapping_shr(nb5);
-            bpb += nb5 as usize;
+                let p5 = lut_b.add(s5 * 4);
+                *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
+                let nb5 = *p5.add(3) as u32;
+                s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+                rb = rb.wrapping_shr(nb5);
+                bpb += nb5 as usize;
 
-            let p6 = lut_b.add(s6 * 4);
-            *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
-            let nb6 = *p6.add(3) as u32;
-            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
-            rb = rb.wrapping_shr(nb6);
-            bpb += nb6 as usize;
+                let p6 = lut_b.add(s6 * 4);
+                *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
+                let nb6 = *p6.add(3) as u32;
+                s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+                rb = rb.wrapping_shr(nb6);
+                bpb += nb6 as usize;
 
-            let p7 = lut_b.add(s7 * 4);
-            *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
-            let nb7 = *p7.add(3) as u32;
-            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
-            bpb += nb7 as usize;
+                let p7 = lut_b.add(s7 * 4);
+                *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
+                let nb7 = *p7.add(3) as u32;
+                s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+                bpb += nb7 as usize;
 
-            out_ptr = out_ptr.add(8);
+                out_ptr = out_ptr.add(8);
+            }
+
+            cur.st = [
+                s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32,
+                s7 as u32,
+            ];
+            cur.bpa = bpa;
+            cur.bpb = bpb;
+            has_slow_i32_sse2(out_ptr.sub(256), 256)
         }
-
-        cur.st = [
-            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-        ];
-        cur.bpa = bpa;
-        cur.bpb = bpb;
-        has_slow_i32_sse2(out_ptr.sub(256), 256)
     }
 
     /// BMI2 variable-length 8-way 2-stream fast loop down to `< 8` bytes remaining in either stream.
@@ -2824,117 +2836,120 @@ mod bmi2_x86 {
         bob: &mut u32,
         dst: &mut [i32],
     ) -> (usize, bool) {
-        let mut s0 = (st[0] & PROB_MASK) as usize;
-        let mut s1 = (st[1] & PROB_MASK) as usize;
-        let mut s2 = (st[2] & PROB_MASK) as usize;
-        let mut s3 = (st[3] & PROB_MASK) as usize;
-        let mut s4 = (st[4] & PROB_MASK) as usize;
-        let mut s5 = (st[5] & PROB_MASK) as usize;
-        let mut s6 = (st[6] & PROB_MASK) as usize;
-        let mut s7 = (st[7] & PROB_MASK) as usize;
-        let mut ba = *boa & 7;
-        let mut bb = *bob & 7;
-        let mut wa = &sa[*wpa..];
-        let mut wb = &sb[*wpb..];
-        let lut_b = lut.as_ptr() as *const u8;
-        let mut slow = 0u32;
-        let mut done = 0usize;
+        unsafe {
+            let mut s0 = (st[0] & PROB_MASK) as usize;
+            let mut s1 = (st[1] & PROB_MASK) as usize;
+            let mut s2 = (st[2] & PROB_MASK) as usize;
+            let mut s3 = (st[3] & PROB_MASK) as usize;
+            let mut s4 = (st[4] & PROB_MASK) as usize;
+            let mut s5 = (st[5] & PROB_MASK) as usize;
+            let mut s6 = (st[6] & PROB_MASK) as usize;
+            let mut s7 = (st[7] & PROB_MASK) as usize;
+            let mut ba = *boa & 7;
+            let mut bb = *bob & 7;
+            let mut wa = &sa[*wpa..];
+            let mut wb = &sb[*wpb..];
+            let lut_b = lut.as_ptr() as *const u8;
+            let mut slow = 0u32;
+            let mut done = 0usize;
 
-        for o_slice in dst.chunks_exact_mut(8) {
-            let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) else {
-                break;
-            };
-            let o = o_slice.as_mut_ptr();
+            for o_slice in dst.chunks_exact_mut(8) {
+                let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) else {
+                    break;
+                };
+                let o = o_slice.as_mut_ptr();
 
-            let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
-            let p0 = lut_b.add(s0 * 4);
-            let nb0 = *p0.add(3) as u32;
-            let sym0 = *(p0.add(2) as *const i8) as i32;
-            *o = sym0;
-            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
-            ra = ra.wrapping_shr(nb0);
-            ba += nb0;
+                let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
+                let p0 = lut_b.add(s0 * 4);
+                let nb0 = *p0.add(3) as u32;
+                let sym0 = *(p0.add(2) as *const i8) as i32;
+                *o = sym0;
+                s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+                ra = ra.wrapping_shr(nb0);
+                ba += nb0;
 
-            let p1 = lut_b.add(s1 * 4);
-            let nb1 = *p1.add(3) as u32;
-            let sym1 = *(p1.add(2) as *const i8) as i32;
-            *o.add(1) = sym1;
-            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
-            ra = ra.wrapping_shr(nb1);
-            ba += nb1;
+                let p1 = lut_b.add(s1 * 4);
+                let nb1 = *p1.add(3) as u32;
+                let sym1 = *(p1.add(2) as *const i8) as i32;
+                *o.add(1) = sym1;
+                s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+                ra = ra.wrapping_shr(nb1);
+                ba += nb1;
 
-            let p2 = lut_b.add(s2 * 4);
-            let nb2 = *p2.add(3) as u32;
-            let sym2 = *(p2.add(2) as *const i8) as i32;
-            *o.add(2) = sym2;
-            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
-            ra = ra.wrapping_shr(nb2);
-            ba += nb2;
+                let p2 = lut_b.add(s2 * 4);
+                let nb2 = *p2.add(3) as u32;
+                let sym2 = *(p2.add(2) as *const i8) as i32;
+                *o.add(2) = sym2;
+                s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+                ra = ra.wrapping_shr(nb2);
+                ba += nb2;
 
-            let p3 = lut_b.add(s3 * 4);
-            let nb3 = *p3.add(3) as u32;
-            let sym3 = *(p3.add(2) as *const i8) as i32;
-            *o.add(3) = sym3;
-            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
-            ba += nb3;
+                let p3 = lut_b.add(s3 * 4);
+                let nb3 = *p3.add(3) as u32;
+                let sym3 = *(p3.add(2) as *const i8) as i32;
+                *o.add(3) = sym3;
+                s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+                ba += nb3;
 
-            wa = wa.get_unchecked((ba >> 3) as usize..);
-            ba &= 7;
+                wa = wa.get_unchecked((ba >> 3) as usize..);
+                ba &= 7;
 
-            let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
-            let p4 = lut_b.add(s4 * 4);
-            let nb4 = *p4.add(3) as u32;
-            let sym4 = *(p4.add(2) as *const i8) as i32;
-            *o.add(4) = sym4;
-            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
-            rb = rb.wrapping_shr(nb4);
-            bb += nb4;
+                let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
+                let p4 = lut_b.add(s4 * 4);
+                let nb4 = *p4.add(3) as u32;
+                let sym4 = *(p4.add(2) as *const i8) as i32;
+                *o.add(4) = sym4;
+                s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+                rb = rb.wrapping_shr(nb4);
+                bb += nb4;
 
-            let p5 = lut_b.add(s5 * 4);
-            let nb5 = *p5.add(3) as u32;
-            let sym5 = *(p5.add(2) as *const i8) as i32;
-            *o.add(5) = sym5;
-            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
-            rb = rb.wrapping_shr(nb5);
-            bb += nb5;
+                let p5 = lut_b.add(s5 * 4);
+                let nb5 = *p5.add(3) as u32;
+                let sym5 = *(p5.add(2) as *const i8) as i32;
+                *o.add(5) = sym5;
+                s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+                rb = rb.wrapping_shr(nb5);
+                bb += nb5;
 
-            let p6 = lut_b.add(s6 * 4);
-            let nb6 = *p6.add(3) as u32;
-            let sym6 = *(p6.add(2) as *const i8) as i32;
-            *o.add(6) = sym6;
-            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
-            rb = rb.wrapping_shr(nb6);
-            bb += nb6;
+                let p6 = lut_b.add(s6 * 4);
+                let nb6 = *p6.add(3) as u32;
+                let sym6 = *(p6.add(2) as *const i8) as i32;
+                *o.add(6) = sym6;
+                s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+                rb = rb.wrapping_shr(nb6);
+                bb += nb6;
 
-            let p7 = lut_b.add(s7 * 4);
-            let nb7 = *p7.add(3) as u32;
-            let sym7 = *(p7.add(2) as *const i8) as i32;
-            *o.add(7) = sym7;
-            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
-            bb += nb7;
+                let p7 = lut_b.add(s7 * 4);
+                let nb7 = *p7.add(3) as u32;
+                let sym7 = *(p7.add(2) as *const i8) as i32;
+                *o.add(7) = sym7;
+                s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+                bb += nb7;
 
-            wb = wb.get_unchecked((bb >> 3) as usize..);
-            bb &= 7;
+                wb = wb.get_unchecked((bb >> 3) as usize..);
+                bb &= 7;
 
-            slow |= sym0.wrapping_add(32) as u32
-                | sym1.wrapping_add(32) as u32
-                | sym2.wrapping_add(32) as u32
-                | sym3.wrapping_add(32) as u32
-                | sym4.wrapping_add(32) as u32
-                | sym5.wrapping_add(32) as u32
-                | sym6.wrapping_add(32) as u32
-                | sym7.wrapping_add(32) as u32;
-            done += 8;
+                slow |= sym0.wrapping_add(32) as u32
+                    | sym1.wrapping_add(32) as u32
+                    | sym2.wrapping_add(32) as u32
+                    | sym3.wrapping_add(32) as u32
+                    | sym4.wrapping_add(32) as u32
+                    | sym5.wrapping_add(32) as u32
+                    | sym6.wrapping_add(32) as u32
+                    | sym7.wrapping_add(32) as u32;
+                done += 8;
+            }
+
+            *st = [
+                s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32,
+                s7 as u32,
+            ];
+            *wpa = sa.len() - wa.len();
+            *wpb = sb.len() - wb.len();
+            *boa = ba;
+            *bob = bb;
+            (done, (slow & !63u32) != 0)
         }
-
-        *st = [
-            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-        ];
-        *wpa = sa.len() - wa.len();
-        *wpb = sb.len() - wb.len();
-        *boa = ba;
-        *bob = bb;
-        (done, (slow & !63u32) != 0)
     }
 
     /// BMI2 2-stream 8-way tANS byte decoder (fast path + checked tail).
@@ -2952,118 +2967,121 @@ mod bmi2_x86 {
         bob: &mut u32,
         octets_dst: &mut [u8],
     ) -> Result<(), DepthError> {
-        let mut s0 = (st[0] & PROB_MASK) as usize;
-        let mut s1 = (st[1] & PROB_MASK) as usize;
-        let mut s2 = (st[2] & PROB_MASK) as usize;
-        let mut s3 = (st[3] & PROB_MASK) as usize;
-        let mut s4 = (st[4] & PROB_MASK) as usize;
-        let mut s5 = (st[5] & PROB_MASK) as usize;
-        let mut s6 = (st[6] & PROB_MASK) as usize;
-        let mut s7 = (st[7] & PROB_MASK) as usize;
-        let mut ba = *boa & 7;
-        let mut bb = *bob & 7;
-        let mut wa = &sa[*wpa..];
-        let mut wb = &sb[*wpb..];
-        let lut_b = lut.as_ptr() as *const u8;
-        let mut iter = octets_dst.chunks_exact_mut(8);
+        unsafe {
+            let mut s0 = (st[0] & PROB_MASK) as usize;
+            let mut s1 = (st[1] & PROB_MASK) as usize;
+            let mut s2 = (st[2] & PROB_MASK) as usize;
+            let mut s3 = (st[3] & PROB_MASK) as usize;
+            let mut s4 = (st[4] & PROB_MASK) as usize;
+            let mut s5 = (st[5] & PROB_MASK) as usize;
+            let mut s6 = (st[6] & PROB_MASK) as usize;
+            let mut s7 = (st[7] & PROB_MASK) as usize;
+            let mut ba = *boa & 7;
+            let mut bb = *bob & 7;
+            let mut wa = &sa[*wpa..];
+            let mut wb = &sb[*wpb..];
+            let lut_b = lut.as_ptr() as *const u8;
+            let mut iter = octets_dst.chunks_exact_mut(8);
 
-        while let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) {
-            let Some(o_slice) = iter.next() else {
-                break;
-            };
-            let o = o_slice.as_mut_ptr();
+            while let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) {
+                let Some(o_slice) = iter.next() else {
+                    break;
+                };
+                let o = o_slice.as_mut_ptr();
 
-            let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
-            let p0 = lut_b.add(s0 * 4);
-            let nb0 = *p0.add(3) as u32;
-            *o = *p0.add(2);
-            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
-            ra = ra.wrapping_shr(nb0);
-            ba += nb0;
+                let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
+                let p0 = lut_b.add(s0 * 4);
+                let nb0 = *p0.add(3) as u32;
+                *o = *p0.add(2);
+                s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+                ra = ra.wrapping_shr(nb0);
+                ba += nb0;
 
-            let p1 = lut_b.add(s1 * 4);
-            let nb1 = *p1.add(3) as u32;
-            *o.add(1) = *p1.add(2);
-            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
-            ra = ra.wrapping_shr(nb1);
-            ba += nb1;
+                let p1 = lut_b.add(s1 * 4);
+                let nb1 = *p1.add(3) as u32;
+                *o.add(1) = *p1.add(2);
+                s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+                ra = ra.wrapping_shr(nb1);
+                ba += nb1;
 
-            let p2 = lut_b.add(s2 * 4);
-            let nb2 = *p2.add(3) as u32;
-            *o.add(2) = *p2.add(2);
-            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
-            ra = ra.wrapping_shr(nb2);
-            ba += nb2;
+                let p2 = lut_b.add(s2 * 4);
+                let nb2 = *p2.add(3) as u32;
+                *o.add(2) = *p2.add(2);
+                s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+                ra = ra.wrapping_shr(nb2);
+                ba += nb2;
 
-            let p3 = lut_b.add(s3 * 4);
-            let nb3 = *p3.add(3) as u32;
-            *o.add(3) = *p3.add(2);
-            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
-            ba += nb3;
+                let p3 = lut_b.add(s3 * 4);
+                let nb3 = *p3.add(3) as u32;
+                *o.add(3) = *p3.add(2);
+                s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+                ba += nb3;
 
-            wa = wa.get_unchecked((ba >> 3) as usize..);
-            ba &= 7;
+                wa = wa.get_unchecked((ba >> 3) as usize..);
+                ba &= 7;
 
-            let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
-            let p4 = lut_b.add(s4 * 4);
-            let nb4 = *p4.add(3) as u32;
-            *o.add(4) = *p4.add(2);
-            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
-            rb = rb.wrapping_shr(nb4);
-            bb += nb4;
+                let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
+                let p4 = lut_b.add(s4 * 4);
+                let nb4 = *p4.add(3) as u32;
+                *o.add(4) = *p4.add(2);
+                s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+                rb = rb.wrapping_shr(nb4);
+                bb += nb4;
 
-            let p5 = lut_b.add(s5 * 4);
-            let nb5 = *p5.add(3) as u32;
-            *o.add(5) = *p5.add(2);
-            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
-            rb = rb.wrapping_shr(nb5);
-            bb += nb5;
+                let p5 = lut_b.add(s5 * 4);
+                let nb5 = *p5.add(3) as u32;
+                *o.add(5) = *p5.add(2);
+                s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+                rb = rb.wrapping_shr(nb5);
+                bb += nb5;
 
-            let p6 = lut_b.add(s6 * 4);
-            let nb6 = *p6.add(3) as u32;
-            *o.add(6) = *p6.add(2);
-            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
-            rb = rb.wrapping_shr(nb6);
-            bb += nb6;
+                let p6 = lut_b.add(s6 * 4);
+                let nb6 = *p6.add(3) as u32;
+                *o.add(6) = *p6.add(2);
+                s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+                rb = rb.wrapping_shr(nb6);
+                bb += nb6;
 
-            let p7 = lut_b.add(s7 * 4);
-            let nb7 = *p7.add(3) as u32;
-            *o.add(7) = *p7.add(2);
-            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
-            bb += nb7;
+                let p7 = lut_b.add(s7 * 4);
+                let nb7 = *p7.add(3) as u32;
+                *o.add(7) = *p7.add(2);
+                s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+                bb += nb7;
 
-            wb = wb.get_unchecked((bb >> 3) as usize..);
-            bb &= 7;
-        }
-
-        let mut cur_wpa = sa.len() - wa.len();
-        let mut cur_wpb = sb.len() - wb.len();
-        let mut states = [
-            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-        ];
-
-        for o in iter {
-            for (l, slot) in o[0..4].iter_mut().enumerate() {
-                let e = lut[(states[l] & PROB_MASK) as usize];
-                *slot = (e >> TANS8_SYM_SHIFT) as u8;
-                let b = tans_read_bits_checked(sa, &mut cur_wpa, &mut ba, e >> TANS8_NB_SHIFT)?;
-                states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
+                wb = wb.get_unchecked((bb >> 3) as usize..);
+                bb &= 7;
             }
-            for (idx, slot) in o[4..8].iter_mut().enumerate() {
-                let l = idx + 4;
-                let e = lut[(states[l] & PROB_MASK) as usize];
-                *slot = (e >> TANS8_SYM_SHIFT) as u8;
-                let b = tans_read_bits_checked(sb, &mut cur_wpb, &mut bb, e >> TANS8_NB_SHIFT)?;
-                states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
-            }
-        }
 
-        *st = states;
-        *wpa = cur_wpa;
-        *wpb = cur_wpb;
-        *boa = ba;
-        *bob = bb;
-        Ok(())
+            let mut cur_wpa = sa.len() - wa.len();
+            let mut cur_wpb = sb.len() - wb.len();
+            let mut states = [
+                s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32,
+                s7 as u32,
+            ];
+
+            for o in iter {
+                for (l, slot) in o[0..4].iter_mut().enumerate() {
+                    let e = lut[(states[l] & PROB_MASK) as usize];
+                    *slot = (e >> TANS8_SYM_SHIFT) as u8;
+                    let b = tans_read_bits_checked(sa, &mut cur_wpa, &mut ba, e >> TANS8_NB_SHIFT)?;
+                    states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
+                }
+                for (idx, slot) in o[4..8].iter_mut().enumerate() {
+                    let l = idx + 4;
+                    let e = lut[(states[l] & PROB_MASK) as usize];
+                    *slot = (e >> TANS8_SYM_SHIFT) as u8;
+                    let b = tans_read_bits_checked(sb, &mut cur_wpb, &mut bb, e >> TANS8_NB_SHIFT)?;
+                    states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
+                }
+            }
+
+            *st = states;
+            *wpa = cur_wpa;
+            *wpb = cur_wpb;
+            *boa = ba;
+            *bob = bb;
+            Ok(())
+        }
     }
 }
 

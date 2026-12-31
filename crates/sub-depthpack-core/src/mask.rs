@@ -27,7 +27,7 @@ mod x86_caps {
 
     #[target_feature(enable = "xsave")]
     unsafe fn read_xcr0() -> u64 {
-        _xgetbv(0)
+        unsafe { _xgetbv(0) }
     }
 
     #[cold]
@@ -109,39 +109,41 @@ unsafe fn extract_zero_mask_tail_ptr(
     out_ptr: *mut u8,
     start_px: usize,
 ) -> u32 {
-    let n = pixels.len();
-    let mut valid_count = 0u32;
-    let mut i = start_px;
-    let mut out_i = start_px >> 3;
+    unsafe {
+        let n = pixels.len();
+        let mut valid_count = 0u32;
+        let mut i = start_px;
+        let mut out_i = start_px >> 3;
 
-    while i + 8 <= n {
-        let b = u8::from(pixels[i] != zero_value)
-            | (u8::from(pixels[i + 1] != zero_value) << 1)
-            | (u8::from(pixels[i + 2] != zero_value) << 2)
-            | (u8::from(pixels[i + 3] != zero_value) << 3)
-            | (u8::from(pixels[i + 4] != zero_value) << 4)
-            | (u8::from(pixels[i + 5] != zero_value) << 5)
-            | (u8::from(pixels[i + 6] != zero_value) << 6)
-            | (u8::from(pixels[i + 7] != zero_value) << 7);
-        out_ptr.add(out_i).write(b);
-        valid_count += b.count_ones();
-        i += 8;
-        out_i += 1;
-    }
-
-    let rem = n - i;
-    if rem > 0 {
-        let mut b = 0u8;
-        for bit in 0..rem {
-            if pixels[i + bit] != zero_value {
-                b |= 1u8 << bit;
-                valid_count += 1;
-            }
+        while i + 8 <= n {
+            let b = u8::from(pixels[i] != zero_value)
+                | (u8::from(pixels[i + 1] != zero_value) << 1)
+                | (u8::from(pixels[i + 2] != zero_value) << 2)
+                | (u8::from(pixels[i + 3] != zero_value) << 3)
+                | (u8::from(pixels[i + 4] != zero_value) << 4)
+                | (u8::from(pixels[i + 5] != zero_value) << 5)
+                | (u8::from(pixels[i + 6] != zero_value) << 6)
+                | (u8::from(pixels[i + 7] != zero_value) << 7);
+            out_ptr.add(out_i).write(b);
+            valid_count += b.count_ones();
+            i += 8;
+            out_i += 1;
         }
-        out_ptr.add(out_i).write(b);
-    }
 
-    valid_count
+        let rem = n - i;
+        if rem > 0 {
+            let mut b = 0u8;
+            for bit in 0..rem {
+                if pixels[i + bit] != zero_value {
+                    b |= 1u8 << bit;
+                    valid_count += 1;
+                }
+            }
+            out_ptr.add(out_i).write(b);
+        }
+
+        valid_count
+    }
 }
 
 #[cfg(any(
@@ -201,241 +203,253 @@ fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "sse2")]
 unsafe fn extract_zero_mask_sse2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_packs_epi16,
-        _mm_set1_epi16,
-    };
+    unsafe {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_packs_epi16,
+            _mm_set1_epi16,
+        };
 
-    let n = pixels.len();
-    let zv = _mm_set1_epi16(zero_value as i16);
-    let px_ptr = pixels.as_ptr();
-    let mut i = 0usize;
-    let mut out_i = 0usize;
-    let mut valid_count = 0u32;
+        let n = pixels.len();
+        let zv = _mm_set1_epi16(zero_value as i16);
+        let px_ptr = pixels.as_ptr();
+        let mut i = 0usize;
+        let mut out_i = 0usize;
+        let mut valid_count = 0u32;
 
-    while i + 64 <= n {
-        let p0 = _mm_packs_epi16(
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv),
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv),
-        );
-        let p1 = _mm_packs_epi16(
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 16) as *const __m128i), zv),
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 24) as *const __m128i), zv),
-        );
-        let p2 = _mm_packs_epi16(
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 32) as *const __m128i), zv),
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 40) as *const __m128i), zv),
-        );
-        let p3 = _mm_packs_epi16(
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 48) as *const __m128i), zv),
-            _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 56) as *const __m128i), zv),
-        );
+        while i + 64 <= n {
+            let p0 = _mm_packs_epi16(
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv),
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv),
+            );
+            let p1 = _mm_packs_epi16(
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 16) as *const __m128i), zv),
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 24) as *const __m128i), zv),
+            );
+            let p2 = _mm_packs_epi16(
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 32) as *const __m128i), zv),
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 40) as *const __m128i), zv),
+            );
+            let p3 = _mm_packs_epi16(
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 48) as *const __m128i), zv),
+                _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 56) as *const __m128i), zv),
+            );
 
-        let m0 = _mm_movemask_epi8(p0) as u32 as u64;
-        let m1 = _mm_movemask_epi8(p1) as u32 as u64;
-        let m2 = _mm_movemask_epi8(p2) as u32 as u64;
-        let m3 = _mm_movemask_epi8(p3) as u32 as u64;
-        let valid_word = !(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
-        valid_count += valid_word.count_ones();
+            let m0 = _mm_movemask_epi8(p0) as u32 as u64;
+            let m1 = _mm_movemask_epi8(p1) as u32 as u64;
+            let m2 = _mm_movemask_epi8(p2) as u32 as u64;
+            let m3 = _mm_movemask_epi8(p3) as u32 as u64;
+            let valid_word = !(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
+            valid_count += valid_word.count_ones();
 
-        i += 64;
-        out_i += 8;
+            i += 64;
+            out_i += 8;
+        }
+
+        while i + 16 <= n {
+            let eq0 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv);
+            let eq1 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv);
+            let packed = _mm_packs_epi16(eq0, eq1);
+            let valid_u16 = !(_mm_movemask_epi8(packed) as u16);
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u16, valid_u16.to_le());
+            valid_count += valid_u16.count_ones();
+
+            i += 16;
+            out_i += 2;
+        }
+
+        valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
     }
-
-    while i + 16 <= n {
-        let eq0 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i) as *const __m128i), zv);
-        let eq1 = _mm_cmpeq_epi16(_mm_loadu_si128(px_ptr.add(i + 8) as *const __m128i), zv);
-        let packed = _mm_packs_epi16(eq0, eq1);
-        let valid_u16 = !(_mm_movemask_epi8(packed) as u16);
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u16, valid_u16.to_le());
-        valid_count += valid_u16.count_ones();
-
-        i += 16;
-        out_i += 2;
-    }
-
-    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2,popcnt")]
 unsafe fn extract_zero_mask_avx2(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
-    use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_packs_epi16,
-        _mm256_permute4x64_epi64, _mm256_set1_epi16,
-    };
+    unsafe {
+        use core::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_packs_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
+        };
 
-    let n = pixels.len();
-    let zv = _mm256_set1_epi16(zero_value as i16);
-    let px_ptr = pixels.as_ptr();
-    let mut i = 0usize;
-    let mut out_i = 0usize;
-    let mut valid_count = 0u32;
+        let n = pixels.len();
+        let zv = _mm256_set1_epi16(zero_value as i16);
+        let px_ptr = pixels.as_ptr();
+        let mut i = 0usize;
+        let mut out_i = 0usize;
+        let mut valid_count = 0u32;
 
-    while i + 64 <= n {
-        let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
-        let eq1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
-        let eq2 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 32) as *const __m256i), zv);
-        let eq3 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 48) as *const __m256i), zv);
+        while i + 64 <= n {
+            let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
+            let eq1 =
+                _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
+            let eq2 =
+                _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 32) as *const __m256i), zv);
+            let eq3 =
+                _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 48) as *const __m256i), zv);
 
-        // `_mm256_packs_epi16` packs in-lane ([p0..7, p16..23 | p8..15, p24..31]);
-        // `0xD8` restores linear [p0..7, p8..15, p16..23, p24..31] order.
-        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
-        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq2, eq3));
+            // `_mm256_packs_epi16` packs in-lane ([p0..7, p16..23 | p8..15, p24..31]);
+            // `0xD8` restores linear [p0..7, p8..15, p16..23, p24..31] order.
+            let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+            let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq2, eq3));
 
-        let m0 = _mm256_movemask_epi8(p01) as u32 as u64;
-        let m1 = _mm256_movemask_epi8(p23) as u32 as u64;
-        let valid_word = !(m0 | (m1 << 32));
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
-        valid_count += valid_word.count_ones();
+            let m0 = _mm256_movemask_epi8(p01) as u32 as u64;
+            let m1 = _mm256_movemask_epi8(p23) as u32 as u64;
+            let valid_word = !(m0 | (m1 << 32));
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
+            valid_count += valid_word.count_ones();
 
-        i += 64;
-        out_i += 8;
+            i += 64;
+            out_i += 8;
+        }
+
+        if i + 32 <= n {
+            let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
+            let eq1 =
+                _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
+            let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
+            let valid_u32 = !(_mm256_movemask_epi8(p01) as u32);
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u32, valid_u32.to_le());
+            valid_count += valid_u32.count_ones();
+
+            i += 32;
+        }
+
+        valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
     }
-
-    if i + 32 <= n {
-        let eq0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i) as *const __m256i), zv);
-        let eq1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(px_ptr.add(i + 16) as *const __m256i), zv);
-        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(eq0, eq1));
-        let valid_u32 = !(_mm256_movemask_epi8(p01) as u32);
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u32, valid_u32.to_le());
-        valid_count += valid_u32.count_ones();
-
-        i += 32;
-    }
-
-    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn extract_zero_mask_neon(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
-    use core::arch::aarch64::{
-        vaddv_u8, vbicq_u8, vceqq_u16, vcnt_u8, vcombine_u8, vdupq_n_u16, vget_high_u8,
-        vget_low_u8, vld1q_u16, vld1q_u8, vmovn_u16, vpadd_u8, vpaddq_u8, vst1_u8,
-    };
+    unsafe {
+        use core::arch::aarch64::{
+            vaddv_u8, vbicq_u8, vceqq_u16, vcnt_u8, vcombine_u8, vdupq_n_u16, vget_high_u8,
+            vget_low_u8, vld1q_u16, vld1q_u8, vmovn_u16, vpadd_u8, vpaddq_u8, vst1_u8,
+        };
 
-    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-    let n = pixels.len();
-    let zv = vdupq_n_u16(zero_value);
-    let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
-    let px_ptr = pixels.as_ptr();
-    let mut i = 0usize;
-    let mut out_i = 0usize;
-    let mut valid_count = 0u32;
+        let n = pixels.len();
+        let zv = vdupq_n_u16(zero_value);
+        let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+        let px_ptr = pixels.as_ptr();
+        let mut i = 0usize;
+        let mut out_i = 0usize;
+        let mut valid_count = 0u32;
 
-    while i + 64 <= n {
-        let eq0 = vcombine_u8(
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i)), zv)),
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 8)), zv)),
-        );
-        let eq1 = vcombine_u8(
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 16)), zv)),
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 24)), zv)),
-        );
-        let eq2 = vcombine_u8(
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 32)), zv)),
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 40)), zv)),
-        );
-        let eq3 = vcombine_u8(
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 48)), zv)),
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 56)), zv)),
-        );
+        while i + 64 <= n {
+            let eq0 = vcombine_u8(
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i)), zv)),
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 8)), zv)),
+            );
+            let eq1 = vcombine_u8(
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 16)), zv)),
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 24)), zv)),
+            );
+            let eq2 = vcombine_u8(
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 32)), zv)),
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 40)), zv)),
+            );
+            let eq3 = vcombine_u8(
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 48)), zv)),
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 56)), zv)),
+            );
 
-        let m0 = vbicq_u8(weights, eq0);
-        let m1 = vbicq_u8(weights, eq1);
-        let m2 = vbicq_u8(weights, eq2);
-        let m3 = vbicq_u8(weights, eq3);
+            let m0 = vbicq_u8(weights, eq0);
+            let m1 = vbicq_u8(weights, eq1);
+            let m2 = vbicq_u8(weights, eq2);
+            let m3 = vbicq_u8(weights, eq3);
 
-        let p01 = vpaddq_u8(m0, m1);
-        let p23 = vpaddq_u8(m2, m3);
-        let q0123 = vpaddq_u8(p01, p23);
-        let bytes8 = vpadd_u8(vget_low_u8(q0123), vget_high_u8(q0123));
+            let p01 = vpaddq_u8(m0, m1);
+            let p23 = vpaddq_u8(m2, m3);
+            let q0123 = vpaddq_u8(p01, p23);
+            let bytes8 = vpadd_u8(vget_low_u8(q0123), vget_high_u8(q0123));
 
-        vst1_u8(out_ptr.add(out_i), bytes8);
-        valid_count += vaddv_u8(vcnt_u8(bytes8)) as u32;
+            vst1_u8(out_ptr.add(out_i), bytes8);
+            valid_count += vaddv_u8(vcnt_u8(bytes8)) as u32;
 
-        i += 64;
-        out_i += 8;
+            i += 64;
+            out_i += 8;
+        }
+
+        while i + 16 <= n {
+            let eq = vcombine_u8(
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i)), zv)),
+                vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 8)), zv)),
+            );
+            let m = vbicq_u8(weights, eq);
+            let b0 = vaddv_u8(vget_low_u8(m));
+            let b1 = vaddv_u8(vget_high_u8(m));
+            out_ptr.add(out_i).write(b0);
+            out_ptr.add(out_i + 1).write(b1);
+            valid_count += b0.count_ones() + b1.count_ones();
+
+            i += 16;
+            out_i += 2;
+        }
+
+        valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
     }
-
-    while i + 16 <= n {
-        let eq = vcombine_u8(
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i)), zv)),
-            vmovn_u16(vceqq_u16(vld1q_u16(px_ptr.add(i + 8)), zv)),
-        );
-        let m = vbicq_u8(weights, eq);
-        let b0 = vaddv_u8(vget_low_u8(m));
-        let b1 = vaddv_u8(vget_high_u8(m));
-        out_ptr.add(out_i).write(b0);
-        out_ptr.add(out_i + 1).write(b1);
-        valid_count += b0.count_ones() + b1.count_ones();
-
-        i += 16;
-        out_i += 2;
-    }
-
-    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
 unsafe fn extract_zero_mask_wasm128(pixels: &[u16], zero_value: u16, out_ptr: *mut u8) -> u32 {
-    use core::arch::wasm32::{
-        i16x8_eq, i16x8_splat, i8x16_bitmask, i8x16_narrow_i16x8, v128, v128_load,
-    };
+    unsafe {
+        use core::arch::wasm32::{
+            i16x8_eq, i16x8_splat, i8x16_bitmask, i8x16_narrow_i16x8, v128, v128_load,
+        };
 
-    let n = pixels.len();
-    let zv = i16x8_splat(zero_value as i16);
-    let px_ptr = pixels.as_ptr();
-    let mut i = 0usize;
-    let mut out_i = 0usize;
-    let mut valid_count = 0u32;
+        let n = pixels.len();
+        let zv = i16x8_splat(zero_value as i16);
+        let px_ptr = pixels.as_ptr();
+        let mut i = 0usize;
+        let mut out_i = 0usize;
+        let mut valid_count = 0u32;
 
-    while i + 64 <= n {
-        let p0 = i8x16_narrow_i16x8(
-            i16x8_eq(v128_load(px_ptr.add(i) as *const v128), zv),
-            i16x8_eq(v128_load(px_ptr.add(i + 8) as *const v128), zv),
-        );
-        let p1 = i8x16_narrow_i16x8(
-            i16x8_eq(v128_load(px_ptr.add(i + 16) as *const v128), zv),
-            i16x8_eq(v128_load(px_ptr.add(i + 24) as *const v128), zv),
-        );
-        let p2 = i8x16_narrow_i16x8(
-            i16x8_eq(v128_load(px_ptr.add(i + 32) as *const v128), zv),
-            i16x8_eq(v128_load(px_ptr.add(i + 40) as *const v128), zv),
-        );
-        let p3 = i8x16_narrow_i16x8(
-            i16x8_eq(v128_load(px_ptr.add(i + 48) as *const v128), zv),
-            i16x8_eq(v128_load(px_ptr.add(i + 56) as *const v128), zv),
-        );
+        while i + 64 <= n {
+            let p0 = i8x16_narrow_i16x8(
+                i16x8_eq(v128_load(px_ptr.add(i) as *const v128), zv),
+                i16x8_eq(v128_load(px_ptr.add(i + 8) as *const v128), zv),
+            );
+            let p1 = i8x16_narrow_i16x8(
+                i16x8_eq(v128_load(px_ptr.add(i + 16) as *const v128), zv),
+                i16x8_eq(v128_load(px_ptr.add(i + 24) as *const v128), zv),
+            );
+            let p2 = i8x16_narrow_i16x8(
+                i16x8_eq(v128_load(px_ptr.add(i + 32) as *const v128), zv),
+                i16x8_eq(v128_load(px_ptr.add(i + 40) as *const v128), zv),
+            );
+            let p3 = i8x16_narrow_i16x8(
+                i16x8_eq(v128_load(px_ptr.add(i + 48) as *const v128), zv),
+                i16x8_eq(v128_load(px_ptr.add(i + 56) as *const v128), zv),
+            );
 
-        let m0 = i8x16_bitmask(p0) as u64;
-        let m1 = i8x16_bitmask(p1) as u64;
-        let m2 = i8x16_bitmask(p2) as u64;
-        let m3 = i8x16_bitmask(p3) as u64;
-        let valid_word = !(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
-        valid_count += valid_word.count_ones();
+            let m0 = i8x16_bitmask(p0) as u64;
+            let m1 = i8x16_bitmask(p1) as u64;
+            let m2 = i8x16_bitmask(p2) as u64;
+            let m3 = i8x16_bitmask(p3) as u64;
+            let valid_word = !(m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u64, valid_word.to_le());
+            valid_count += valid_word.count_ones();
 
-        i += 64;
-        out_i += 8;
+            i += 64;
+            out_i += 8;
+        }
+
+        while i + 16 <= n {
+            let eq0 = i16x8_eq(v128_load(px_ptr.add(i) as *const v128), zv);
+            let eq1 = i16x8_eq(v128_load(px_ptr.add(i + 8) as *const v128), zv);
+            let packed = i8x16_narrow_i16x8(eq0, eq1);
+            let valid_u16 = !i8x16_bitmask(packed);
+            core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u16, valid_u16.to_le());
+            valid_count += valid_u16.count_ones();
+
+            i += 16;
+            out_i += 2;
+        }
+
+        valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
     }
-
-    while i + 16 <= n {
-        let eq0 = i16x8_eq(v128_load(px_ptr.add(i) as *const v128), zv);
-        let eq1 = i16x8_eq(v128_load(px_ptr.add(i + 8) as *const v128), zv);
-        let packed = i8x16_narrow_i16x8(eq0, eq1);
-        let valid_u16 = !i8x16_bitmask(packed);
-        core::ptr::write_unaligned(out_ptr.add(out_i) as *mut u16, valid_u16.to_le());
-        valid_count += valid_u16.count_ones();
-
-        i += 16;
-        out_i += 2;
-    }
-
-    valid_count + extract_zero_mask_tail_ptr(pixels, zero_value, out_ptr, i)
 }
 
 /// Extract the LSB-first validity bitmask from `pixels` into a reusable buffer `mask`,
@@ -1194,50 +1208,52 @@ unsafe fn count_mask_ones_popcnt(mask: &[u8]) -> u32 {
 #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn count_mask_ones_neon(mask: &[u8]) -> u32 {
-    use core::arch::aarch64::{vaddlvq_u8, vaddq_u8, vcntq_u8, vdupq_n_u8, vld1q_u8};
+    unsafe {
+        use core::arch::aarch64::{vaddlvq_u8, vaddq_u8, vcntq_u8, vdupq_n_u8, vld1q_u8};
 
-    let mut total = 0u32;
-    let mut chunks64 = mask.chunks_exact(64);
-    let mut acc0 = vdupq_n_u8(0);
-    let mut acc1 = vdupq_n_u8(0);
-    let mut batch = 0u32;
+        let mut total = 0u32;
+        let mut chunks64 = mask.chunks_exact(64);
+        let mut acc0 = vdupq_n_u8(0);
+        let mut acc1 = vdupq_n_u8(0);
+        let mut batch = 0u32;
 
-    for c in &mut chunks64 {
-        let p = c.as_ptr();
-        let c0 = vcntq_u8(vld1q_u8(p));
-        let c1 = vcntq_u8(vld1q_u8(p.add(16)));
-        let c2 = vcntq_u8(vld1q_u8(p.add(32)));
-        let c3 = vcntq_u8(vld1q_u8(p.add(48)));
-        acc0 = vaddq_u8(acc0, vaddq_u8(c0, c1));
-        acc1 = vaddq_u8(acc1, vaddq_u8(c2, c3));
-        batch += 1;
-        // Each lane gains at most 16 per chunk; 15 * 16 = 240 <= 255.
-        if batch == 15 {
-            total += vaddlvq_u8(acc0) as u32 + vaddlvq_u8(acc1) as u32;
-            acc0 = vdupq_n_u8(0);
-            acc1 = vdupq_n_u8(0);
-            batch = 0;
+        for c in &mut chunks64 {
+            let p = c.as_ptr();
+            let c0 = vcntq_u8(vld1q_u8(p));
+            let c1 = vcntq_u8(vld1q_u8(p.add(16)));
+            let c2 = vcntq_u8(vld1q_u8(p.add(32)));
+            let c3 = vcntq_u8(vld1q_u8(p.add(48)));
+            acc0 = vaddq_u8(acc0, vaddq_u8(c0, c1));
+            acc1 = vaddq_u8(acc1, vaddq_u8(c2, c3));
+            batch += 1;
+            // Each lane gains at most 16 per chunk; 15 * 16 = 240 <= 255.
+            if batch == 15 {
+                total += vaddlvq_u8(acc0) as u32 + vaddlvq_u8(acc1) as u32;
+                acc0 = vdupq_n_u8(0);
+                acc1 = vdupq_n_u8(0);
+                batch = 0;
+            }
         }
-    }
-    if batch > 0 {
-        total += vaddlvq_u8(acc0) as u32 + vaddlvq_u8(acc1) as u32;
-    }
+        if batch > 0 {
+            total += vaddlvq_u8(acc0) as u32 + vaddlvq_u8(acc1) as u32;
+        }
 
-    let mut rem16 = chunks64.remainder().chunks_exact(16);
-    let mut tail_acc = vdupq_n_u8(0);
-    let mut has_tail = false;
-    for c in &mut rem16 {
-        tail_acc = vaddq_u8(tail_acc, vcntq_u8(vld1q_u8(c.as_ptr())));
-        has_tail = true;
-    }
-    if has_tail {
-        total += vaddlvq_u8(tail_acc) as u32;
-    }
+        let mut rem16 = chunks64.remainder().chunks_exact(16);
+        let mut tail_acc = vdupq_n_u8(0);
+        let mut has_tail = false;
+        for c in &mut rem16 {
+            tail_acc = vaddq_u8(tail_acc, vcntq_u8(vld1q_u8(c.as_ptr())));
+            has_tail = true;
+        }
+        if has_tail {
+            total += vaddlvq_u8(tail_acc) as u32;
+        }
 
-    for &b in rem16.remainder() {
-        total += b.count_ones();
+        for &b in rem16.remainder() {
+            total += b.count_ones();
+        }
+        total
     }
-    total
 }
 
 #[inline]

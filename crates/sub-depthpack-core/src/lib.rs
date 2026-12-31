@@ -8,6 +8,7 @@
 //! - Encode and decode preserve this exact coordinate frame without flips or transposes.
 
 #![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 
 extern crate alloc;

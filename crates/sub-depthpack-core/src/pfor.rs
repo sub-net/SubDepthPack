@@ -48,7 +48,7 @@ fn detect_avx2_slow(state: &core::sync::atomic::AtomicU8) -> bool {
 
     #[target_feature(enable = "xsave")]
     unsafe fn read_xcr0() -> u64 {
-        _xgetbv(0)
+        unsafe { _xgetbv(0) }
     }
 
     #[cfg(target_env = "sgx")]
@@ -304,106 +304,108 @@ fn choose_bit_width_sse2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn choose_bit_width_avx2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
-    use core::arch::x86_64::*;
+    unsafe {
+        use core::arch::x86_64::*;
 
-    let ptr = block.as_ptr();
-    let mut or0 = _mm256_setzero_si256();
-    let mut or1 = _mm256_setzero_si256();
-    let mut or2 = _mm256_setzero_si256();
-    let mut or3 = _mm256_setzero_si256();
-    let mut p = [_mm256_setzero_si256(); 4];
+        let ptr = block.as_ptr();
+        let mut or0 = _mm256_setzero_si256();
+        let mut or1 = _mm256_setzero_si256();
+        let mut or2 = _mm256_setzero_si256();
+        let mut or3 = _mm256_setzero_si256();
+        let mut p = [_mm256_setzero_si256(); 4];
 
-    for (i, slot) in p.iter_mut().enumerate() {
-        let base = i * 32;
-        let a = _mm256_loadu_si256(ptr.add(base).cast());
-        let b = _mm256_loadu_si256(ptr.add(base + 8).cast());
-        let c = _mm256_loadu_si256(ptr.add(base + 16).cast());
-        let d = _mm256_loadu_si256(ptr.add(base + 24).cast());
-        or0 = _mm256_or_si256(or0, a);
-        or1 = _mm256_or_si256(or1, b);
-        or2 = _mm256_or_si256(or2, c);
-        or3 = _mm256_or_si256(or3, d);
-        let ab = _mm256_packs_epi32(a, b);
-        let cd = _mm256_packs_epi32(c, d);
-        *slot = _mm256_packus_epi16(ab, cd);
-    }
-
-    let or_v = _mm256_or_si256(_mm256_or_si256(or0, or1), _mm256_or_si256(or2, or3));
-    let or128 = _mm_or_si128(
-        _mm256_castsi256_si128(or_v),
-        _mm256_extracti128_si256::<1>(or_v),
-    );
-    let or64 = _mm_or_si128(or128, _mm_srli_si128::<8>(or128));
-    let or32 = _mm_or_si128(or64, _mm_srli_si128::<4>(or64));
-    let or_all = _mm_cvtsi128_si32(or32) as u32;
-
-    if or_all == 0 {
-        return (0, 0, 0);
-    }
-    let max_bits = (32 - or_all.leading_zeros() as usize).min(MAX_BITS);
-
-    if max_bits <= 7 {
-        let zero = _mm256_setzero_si256();
-        let mut best_b = max_bits;
-        let mut best_exc = 0usize;
-        let mut best_cost = 16 * max_bits;
-
-        for b in 0..max_bits {
-            let thresh = _mm256_set1_epi8(((1u32 << b) - 1) as i8);
-            let s01 = _mm256_add_epi8(
-                _mm256_cmpgt_epi8(p[0], thresh),
-                _mm256_cmpgt_epi8(p[1], thresh),
-            );
-            let s23 = _mm256_add_epi8(
-                _mm256_cmpgt_epi8(p[2], thresh),
-                _mm256_cmpgt_epi8(p[3], thresh),
-            );
-            let pos = _mm256_sub_epi8(zero, _mm256_add_epi8(s01, s23));
-            let sad = _mm256_sad_epu8(pos, zero);
-            let s128 = _mm_add_epi64(
-                _mm256_castsi256_si128(sad),
-                _mm256_extracti128_si256::<1>(sad),
-            );
-            let exc = (_mm_cvtsi128_si64(s128) as usize)
-                + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s128)) as usize);
-
-            let cost = 16 * b + 1 + exc * 2;
-            if cost < best_cost {
-                best_cost = cost;
-                best_b = b;
-                best_exc = exc;
-            }
-        }
-        return (best_b, best_exc, 0);
-    }
-
-    if or_all < (1u32 << 23) {
-        let bias = _mm256_set1_epi8(126);
-        let cap = _mm256_set1_epi8(MAX_BITS as i8);
-        let mut bit_lens = [0u8; BLOCK_LEN];
-        for i in 0..4 {
+        for (i, slot) in p.iter_mut().enumerate() {
             let base = i * 32;
-            let e0 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
-                _mm256_loadu_si256(ptr.add(base).cast()),
-            )));
-            let e1 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
-                _mm256_loadu_si256(ptr.add(base + 8).cast()),
-            )));
-            let e2 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
-                _mm256_loadu_si256(ptr.add(base + 16).cast()),
-            )));
-            let e3 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
-                _mm256_loadu_si256(ptr.add(base + 24).cast()),
-            )));
-            let packed =
-                _mm256_packus_epi16(_mm256_packs_epi32(e0, e1), _mm256_packs_epi32(e2, e3));
-            let bl = _mm256_min_epu8(_mm256_subs_epu8(packed, bias), cap);
-            _mm256_storeu_si256(bit_lens.as_mut_ptr().add(base).cast(), bl);
+            let a = _mm256_loadu_si256(ptr.add(base).cast());
+            let b = _mm256_loadu_si256(ptr.add(base + 8).cast());
+            let c = _mm256_loadu_si256(ptr.add(base + 16).cast());
+            let d = _mm256_loadu_si256(ptr.add(base + 24).cast());
+            or0 = _mm256_or_si256(or0, a);
+            or1 = _mm256_or_si256(or1, b);
+            or2 = _mm256_or_si256(or2, c);
+            or3 = _mm256_or_si256(or3, d);
+            let ab = _mm256_packs_epi32(a, b);
+            let cd = _mm256_packs_epi32(c, d);
+            *slot = _mm256_packus_epi16(ab, cd);
         }
-        return finish_full_block_from_bit_lens(&bit_lens, max_bits);
-    }
 
-    choose_bit_width_scalar(block, true)
+        let or_v = _mm256_or_si256(_mm256_or_si256(or0, or1), _mm256_or_si256(or2, or3));
+        let or128 = _mm_or_si128(
+            _mm256_castsi256_si128(or_v),
+            _mm256_extracti128_si256::<1>(or_v),
+        );
+        let or64 = _mm_or_si128(or128, _mm_srli_si128::<8>(or128));
+        let or32 = _mm_or_si128(or64, _mm_srli_si128::<4>(or64));
+        let or_all = _mm_cvtsi128_si32(or32) as u32;
+
+        if or_all == 0 {
+            return (0, 0, 0);
+        }
+        let max_bits = (32 - or_all.leading_zeros() as usize).min(MAX_BITS);
+
+        if max_bits <= 7 {
+            let zero = _mm256_setzero_si256();
+            let mut best_b = max_bits;
+            let mut best_exc = 0usize;
+            let mut best_cost = 16 * max_bits;
+
+            for b in 0..max_bits {
+                let thresh = _mm256_set1_epi8(((1u32 << b) - 1) as i8);
+                let s01 = _mm256_add_epi8(
+                    _mm256_cmpgt_epi8(p[0], thresh),
+                    _mm256_cmpgt_epi8(p[1], thresh),
+                );
+                let s23 = _mm256_add_epi8(
+                    _mm256_cmpgt_epi8(p[2], thresh),
+                    _mm256_cmpgt_epi8(p[3], thresh),
+                );
+                let pos = _mm256_sub_epi8(zero, _mm256_add_epi8(s01, s23));
+                let sad = _mm256_sad_epu8(pos, zero);
+                let s128 = _mm_add_epi64(
+                    _mm256_castsi256_si128(sad),
+                    _mm256_extracti128_si256::<1>(sad),
+                );
+                let exc = (_mm_cvtsi128_si64(s128) as usize)
+                    + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s128)) as usize);
+
+                let cost = 16 * b + 1 + exc * 2;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_b = b;
+                    best_exc = exc;
+                }
+            }
+            return (best_b, best_exc, 0);
+        }
+
+        if or_all < (1u32 << 23) {
+            let bias = _mm256_set1_epi8(126);
+            let cap = _mm256_set1_epi8(MAX_BITS as i8);
+            let mut bit_lens = [0u8; BLOCK_LEN];
+            for i in 0..4 {
+                let base = i * 32;
+                let e0 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
+                    _mm256_loadu_si256(ptr.add(base).cast()),
+                )));
+                let e1 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
+                    _mm256_loadu_si256(ptr.add(base + 8).cast()),
+                )));
+                let e2 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
+                    _mm256_loadu_si256(ptr.add(base + 16).cast()),
+                )));
+                let e3 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
+                    _mm256_loadu_si256(ptr.add(base + 24).cast()),
+                )));
+                let packed =
+                    _mm256_packus_epi16(_mm256_packs_epi32(e0, e1), _mm256_packs_epi32(e2, e3));
+                let bl = _mm256_min_epu8(_mm256_subs_epu8(packed, bias), cap);
+                _mm256_storeu_si256(bit_lens.as_mut_ptr().add(base).cast(), bl);
+            }
+            return finish_full_block_from_bit_lens(&bit_lens, max_bits);
+        }
+
+        choose_bit_width_scalar(block, true)
+    }
 }
 
 /// Choose the exact cost-minimal base bit-width `b in 0..=17` for a full 128-element block (aarch64 NEON).
@@ -1038,25 +1040,27 @@ macro_rules! pack_bp128_sse2_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_sse2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
-    match b {
-        1 => pack_bp128_sse2_body!(1, vals, dst),
-        2 => pack_bp128_sse2_body!(2, vals, dst),
-        3 => pack_bp128_sse2_body!(3, vals, dst),
-        4 => pack_bp128_sse2_body!(4, vals, dst),
-        5 => pack_bp128_sse2_body!(5, vals, dst),
-        6 => pack_bp128_sse2_body!(6, vals, dst),
-        7 => pack_bp128_sse2_body!(7, vals, dst),
-        8 => pack_bp128_sse2_body!(8, vals, dst),
-        9 => pack_bp128_sse2_body!(9, vals, dst),
-        10 => pack_bp128_sse2_body!(10, vals, dst),
-        11 => pack_bp128_sse2_body!(11, vals, dst),
-        12 => pack_bp128_sse2_body!(12, vals, dst),
-        13 => pack_bp128_sse2_body!(13, vals, dst),
-        14 => pack_bp128_sse2_body!(14, vals, dst),
-        15 => pack_bp128_sse2_body!(15, vals, dst),
-        16 => pack_bp128_sse2_body!(16, vals, dst),
-        17 => pack_bp128_sse2_body!(17, vals, dst),
-        _ => unreachable!(),
+    unsafe {
+        match b {
+            1 => pack_bp128_sse2_body!(1, vals, dst),
+            2 => pack_bp128_sse2_body!(2, vals, dst),
+            3 => pack_bp128_sse2_body!(3, vals, dst),
+            4 => pack_bp128_sse2_body!(4, vals, dst),
+            5 => pack_bp128_sse2_body!(5, vals, dst),
+            6 => pack_bp128_sse2_body!(6, vals, dst),
+            7 => pack_bp128_sse2_body!(7, vals, dst),
+            8 => pack_bp128_sse2_body!(8, vals, dst),
+            9 => pack_bp128_sse2_body!(9, vals, dst),
+            10 => pack_bp128_sse2_body!(10, vals, dst),
+            11 => pack_bp128_sse2_body!(11, vals, dst),
+            12 => pack_bp128_sse2_body!(12, vals, dst),
+            13 => pack_bp128_sse2_body!(13, vals, dst),
+            14 => pack_bp128_sse2_body!(14, vals, dst),
+            15 => pack_bp128_sse2_body!(15, vals, dst),
+            16 => pack_bp128_sse2_body!(16, vals, dst),
+            17 => pack_bp128_sse2_body!(17, vals, dst),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1114,25 +1118,27 @@ macro_rules! pack_bp128_avx2_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_avx2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
-    match b {
-        1 => pack_bp128_avx2_body!(1, vals, dst),
-        2 => pack_bp128_avx2_body!(2, vals, dst),
-        3 => pack_bp128_avx2_body!(3, vals, dst),
-        4 => pack_bp128_avx2_body!(4, vals, dst),
-        5 => pack_bp128_avx2_body!(5, vals, dst),
-        6 => pack_bp128_avx2_body!(6, vals, dst),
-        7 => pack_bp128_avx2_body!(7, vals, dst),
-        8 => pack_bp128_avx2_body!(8, vals, dst),
-        9 => pack_bp128_avx2_body!(9, vals, dst),
-        10 => pack_bp128_avx2_body!(10, vals, dst),
-        11 => pack_bp128_avx2_body!(11, vals, dst),
-        12 => pack_bp128_avx2_body!(12, vals, dst),
-        13 => pack_bp128_avx2_body!(13, vals, dst),
-        14 => pack_bp128_avx2_body!(14, vals, dst),
-        15 => pack_bp128_avx2_body!(15, vals, dst),
-        16 => pack_bp128_avx2_body!(16, vals, dst),
-        17 => pack_bp128_sse2_body!(17, vals, dst),
-        _ => unreachable!(),
+    unsafe {
+        match b {
+            1 => pack_bp128_avx2_body!(1, vals, dst),
+            2 => pack_bp128_avx2_body!(2, vals, dst),
+            3 => pack_bp128_avx2_body!(3, vals, dst),
+            4 => pack_bp128_avx2_body!(4, vals, dst),
+            5 => pack_bp128_avx2_body!(5, vals, dst),
+            6 => pack_bp128_avx2_body!(6, vals, dst),
+            7 => pack_bp128_avx2_body!(7, vals, dst),
+            8 => pack_bp128_avx2_body!(8, vals, dst),
+            9 => pack_bp128_avx2_body!(9, vals, dst),
+            10 => pack_bp128_avx2_body!(10, vals, dst),
+            11 => pack_bp128_avx2_body!(11, vals, dst),
+            12 => pack_bp128_avx2_body!(12, vals, dst),
+            13 => pack_bp128_avx2_body!(13, vals, dst),
+            14 => pack_bp128_avx2_body!(14, vals, dst),
+            15 => pack_bp128_avx2_body!(15, vals, dst),
+            16 => pack_bp128_avx2_body!(16, vals, dst),
+            17 => pack_bp128_sse2_body!(17, vals, dst),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1215,32 +1221,34 @@ macro_rules! unpack_bp128_sse2_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_sse2<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
-    use core::arch::x86_64::*;
-    match b {
-        0 => {
-            let zero = _mm_setzero_si128();
-            for g in 0..32 {
-                _mm_storeu_si128(out.add(g * 4).cast(), zero);
+    unsafe {
+        use core::arch::x86_64::*;
+        match b {
+            0 => {
+                let zero = _mm_setzero_si128();
+                for g in 0..32 {
+                    _mm_storeu_si128(out.add(g * 4).cast(), zero);
+                }
             }
+            1 => unpack_bp128_sse2_body!(1, UNZIGZAG, src, out),
+            2 => unpack_bp128_sse2_body!(2, UNZIGZAG, src, out),
+            3 => unpack_bp128_sse2_body!(3, UNZIGZAG, src, out),
+            4 => unpack_bp128_sse2_body!(4, UNZIGZAG, src, out),
+            5 => unpack_bp128_sse2_body!(5, UNZIGZAG, src, out),
+            6 => unpack_bp128_sse2_body!(6, UNZIGZAG, src, out),
+            7 => unpack_bp128_sse2_body!(7, UNZIGZAG, src, out),
+            8 => unpack_bp128_sse2_body!(8, UNZIGZAG, src, out),
+            9 => unpack_bp128_sse2_body!(9, UNZIGZAG, src, out),
+            10 => unpack_bp128_sse2_body!(10, UNZIGZAG, src, out),
+            11 => unpack_bp128_sse2_body!(11, UNZIGZAG, src, out),
+            12 => unpack_bp128_sse2_body!(12, UNZIGZAG, src, out),
+            13 => unpack_bp128_sse2_body!(13, UNZIGZAG, src, out),
+            14 => unpack_bp128_sse2_body!(14, UNZIGZAG, src, out),
+            15 => unpack_bp128_sse2_body!(15, UNZIGZAG, src, out),
+            16 => unpack_bp128_sse2_body!(16, UNZIGZAG, src, out),
+            17 => unpack_bp128_sse2_body!(17, UNZIGZAG, src, out),
+            _ => unreachable!(),
         }
-        1 => unpack_bp128_sse2_body!(1, UNZIGZAG, src, out),
-        2 => unpack_bp128_sse2_body!(2, UNZIGZAG, src, out),
-        3 => unpack_bp128_sse2_body!(3, UNZIGZAG, src, out),
-        4 => unpack_bp128_sse2_body!(4, UNZIGZAG, src, out),
-        5 => unpack_bp128_sse2_body!(5, UNZIGZAG, src, out),
-        6 => unpack_bp128_sse2_body!(6, UNZIGZAG, src, out),
-        7 => unpack_bp128_sse2_body!(7, UNZIGZAG, src, out),
-        8 => unpack_bp128_sse2_body!(8, UNZIGZAG, src, out),
-        9 => unpack_bp128_sse2_body!(9, UNZIGZAG, src, out),
-        10 => unpack_bp128_sse2_body!(10, UNZIGZAG, src, out),
-        11 => unpack_bp128_sse2_body!(11, UNZIGZAG, src, out),
-        12 => unpack_bp128_sse2_body!(12, UNZIGZAG, src, out),
-        13 => unpack_bp128_sse2_body!(13, UNZIGZAG, src, out),
-        14 => unpack_bp128_sse2_body!(14, UNZIGZAG, src, out),
-        15 => unpack_bp128_sse2_body!(15, UNZIGZAG, src, out),
-        16 => unpack_bp128_sse2_body!(16, UNZIGZAG, src, out),
-        17 => unpack_bp128_sse2_body!(17, UNZIGZAG, src, out),
-        _ => unreachable!(),
     }
 }
 
@@ -1334,32 +1342,34 @@ macro_rules! unpack_bp128_avx2_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_avx2<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
-    use core::arch::x86_64::*;
-    match b {
-        0 => {
-            let zero = _mm256_setzero_si256();
-            for k in 0..16 {
-                _mm256_storeu_si256(out.add(k * 8).cast(), zero);
+    unsafe {
+        use core::arch::x86_64::*;
+        match b {
+            0 => {
+                let zero = _mm256_setzero_si256();
+                for k in 0..16 {
+                    _mm256_storeu_si256(out.add(k * 8).cast(), zero);
+                }
             }
+            1 => unpack_bp128_avx2_body!(1, UNZIGZAG, src, out),
+            2 => unpack_bp128_avx2_body!(2, UNZIGZAG, src, out),
+            3 => unpack_bp128_avx2_body!(3, UNZIGZAG, src, out),
+            4 => unpack_bp128_avx2_body!(4, UNZIGZAG, src, out),
+            5 => unpack_bp128_avx2_body!(5, UNZIGZAG, src, out),
+            6 => unpack_bp128_avx2_body!(6, UNZIGZAG, src, out),
+            7 => unpack_bp128_avx2_body!(7, UNZIGZAG, src, out),
+            8 => unpack_bp128_avx2_body!(8, UNZIGZAG, src, out),
+            9 => unpack_bp128_avx2_body!(9, UNZIGZAG, src, out),
+            10 => unpack_bp128_avx2_body!(10, UNZIGZAG, src, out),
+            11 => unpack_bp128_avx2_body!(11, UNZIGZAG, src, out),
+            12 => unpack_bp128_avx2_body!(12, UNZIGZAG, src, out),
+            13 => unpack_bp128_avx2_body!(13, UNZIGZAG, src, out),
+            14 => unpack_bp128_avx2_body!(14, UNZIGZAG, src, out),
+            15 => unpack_bp128_avx2_body!(15, UNZIGZAG, src, out),
+            16 => unpack_bp128_avx2_body!(16, UNZIGZAG, src, out),
+            17 => unpack_bp128_sse2_body!(17, UNZIGZAG, src, out),
+            _ => unreachable!(),
         }
-        1 => unpack_bp128_avx2_body!(1, UNZIGZAG, src, out),
-        2 => unpack_bp128_avx2_body!(2, UNZIGZAG, src, out),
-        3 => unpack_bp128_avx2_body!(3, UNZIGZAG, src, out),
-        4 => unpack_bp128_avx2_body!(4, UNZIGZAG, src, out),
-        5 => unpack_bp128_avx2_body!(5, UNZIGZAG, src, out),
-        6 => unpack_bp128_avx2_body!(6, UNZIGZAG, src, out),
-        7 => unpack_bp128_avx2_body!(7, UNZIGZAG, src, out),
-        8 => unpack_bp128_avx2_body!(8, UNZIGZAG, src, out),
-        9 => unpack_bp128_avx2_body!(9, UNZIGZAG, src, out),
-        10 => unpack_bp128_avx2_body!(10, UNZIGZAG, src, out),
-        11 => unpack_bp128_avx2_body!(11, UNZIGZAG, src, out),
-        12 => unpack_bp128_avx2_body!(12, UNZIGZAG, src, out),
-        13 => unpack_bp128_avx2_body!(13, UNZIGZAG, src, out),
-        14 => unpack_bp128_avx2_body!(14, UNZIGZAG, src, out),
-        15 => unpack_bp128_avx2_body!(15, UNZIGZAG, src, out),
-        16 => unpack_bp128_avx2_body!(16, UNZIGZAG, src, out),
-        17 => unpack_bp128_sse2_body!(17, UNZIGZAG, src, out),
-        _ => unreachable!(),
     }
 }
 
@@ -1460,46 +1470,48 @@ macro_rules! unpack_bp128_i16_avx2_body {
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn unpack_bp128_i16_avx2(src: *const u8, b: usize, out: *mut i16) {
-    use core::arch::x86_64::*;
-    match b {
-        0 => {
-            let zero = _mm256_setzero_si256();
-            for j in 0..8usize {
-                _mm256_storeu_si256(out.add(j * 16).cast(), zero);
+    unsafe {
+        use core::arch::x86_64::*;
+        match b {
+            0 => {
+                let zero = _mm256_setzero_si256();
+                for j in 0..8usize {
+                    _mm256_storeu_si256(out.add(j * 16).cast(), zero);
+                }
             }
-        }
-        1 => unpack_bp128_i16_avx2_body!(1, src, out),
-        2 => unpack_bp128_i16_avx2_body!(2, src, out),
-        3 => unpack_bp128_i16_avx2_body!(3, src, out),
-        4 => unpack_bp128_i16_avx2_body!(4, src, out),
-        5 => unpack_bp128_i16_avx2_body!(5, src, out),
-        6 => unpack_bp128_i16_avx2_body!(6, src, out),
-        7 => unpack_bp128_i16_avx2_body!(7, src, out),
-        8 => unpack_bp128_i16_avx2_body!(8, src, out),
-        9 => unpack_bp128_i16_avx2_body!(9, src, out),
-        10 => unpack_bp128_i16_avx2_body!(10, src, out),
-        11 => unpack_bp128_i16_avx2_body!(11, src, out),
-        12 => unpack_bp128_i16_avx2_body!(12, src, out),
-        13 => unpack_bp128_i16_avx2_body!(13, src, out),
-        14 => unpack_bp128_i16_avx2_body!(14, src, out),
-        15 => unpack_bp128_i16_avx2_body!(15, src, out),
-        16 => {
-            let zero = _mm256_setzero_si256();
-            let one16 = _mm256_set1_epi16(1);
-            let deint = _mm256_setr_epi8(
-                0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2,
-                3, 6, 7, 10, 11, 14, 15,
-            );
-            for j in 0..8usize {
-                let w = _mm256_loadu_si256(src.add(j * 32).cast());
-                let half = _mm256_srli_epi16::<1>(w);
-                let sign = _mm256_sub_epi16(zero, _mm256_and_si256(w, one16));
-                let d = _mm256_xor_si256(half, sign);
-                let ordered = _mm256_shuffle_epi8(d, deint);
-                _mm256_storeu_si256(out.add(j * 16).cast(), ordered);
+            1 => unpack_bp128_i16_avx2_body!(1, src, out),
+            2 => unpack_bp128_i16_avx2_body!(2, src, out),
+            3 => unpack_bp128_i16_avx2_body!(3, src, out),
+            4 => unpack_bp128_i16_avx2_body!(4, src, out),
+            5 => unpack_bp128_i16_avx2_body!(5, src, out),
+            6 => unpack_bp128_i16_avx2_body!(6, src, out),
+            7 => unpack_bp128_i16_avx2_body!(7, src, out),
+            8 => unpack_bp128_i16_avx2_body!(8, src, out),
+            9 => unpack_bp128_i16_avx2_body!(9, src, out),
+            10 => unpack_bp128_i16_avx2_body!(10, src, out),
+            11 => unpack_bp128_i16_avx2_body!(11, src, out),
+            12 => unpack_bp128_i16_avx2_body!(12, src, out),
+            13 => unpack_bp128_i16_avx2_body!(13, src, out),
+            14 => unpack_bp128_i16_avx2_body!(14, src, out),
+            15 => unpack_bp128_i16_avx2_body!(15, src, out),
+            16 => {
+                let zero = _mm256_setzero_si256();
+                let one16 = _mm256_set1_epi16(1);
+                let deint = _mm256_setr_epi8(
+                    0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13,
+                    2, 3, 6, 7, 10, 11, 14, 15,
+                );
+                for j in 0..8usize {
+                    let w = _mm256_loadu_si256(src.add(j * 32).cast());
+                    let half = _mm256_srli_epi16::<1>(w);
+                    let sign = _mm256_sub_epi16(zero, _mm256_and_si256(w, one16));
+                    let d = _mm256_xor_si256(half, sign);
+                    let ordered = _mm256_shuffle_epi8(d, deint);
+                    _mm256_storeu_si256(out.add(j * 16).cast(), ordered);
+                }
             }
+            _ => unreachable!(),
         }
-        _ => unreachable!(),
     }
 }
 
@@ -1588,25 +1600,27 @@ macro_rules! pack_bp128_neon_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_neon(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
-    match b {
-        1 => pack_bp128_neon_body!(1, vals, dst),
-        2 => pack_bp128_neon_body!(2, vals, dst),
-        3 => pack_bp128_neon_body!(3, vals, dst),
-        4 => pack_bp128_neon_body!(4, vals, dst),
-        5 => pack_bp128_neon_body!(5, vals, dst),
-        6 => pack_bp128_neon_body!(6, vals, dst),
-        7 => pack_bp128_neon_body!(7, vals, dst),
-        8 => pack_bp128_neon_body!(8, vals, dst),
-        9 => pack_bp128_neon_body!(9, vals, dst),
-        10 => pack_bp128_neon_body!(10, vals, dst),
-        11 => pack_bp128_neon_body!(11, vals, dst),
-        12 => pack_bp128_neon_body!(12, vals, dst),
-        13 => pack_bp128_neon_body!(13, vals, dst),
-        14 => pack_bp128_neon_body!(14, vals, dst),
-        15 => pack_bp128_neon_body!(15, vals, dst),
-        16 => pack_bp128_neon_body!(16, vals, dst),
-        17 => pack_bp128_neon_body!(17, vals, dst),
-        _ => unreachable!(),
+    unsafe {
+        match b {
+            1 => pack_bp128_neon_body!(1, vals, dst),
+            2 => pack_bp128_neon_body!(2, vals, dst),
+            3 => pack_bp128_neon_body!(3, vals, dst),
+            4 => pack_bp128_neon_body!(4, vals, dst),
+            5 => pack_bp128_neon_body!(5, vals, dst),
+            6 => pack_bp128_neon_body!(6, vals, dst),
+            7 => pack_bp128_neon_body!(7, vals, dst),
+            8 => pack_bp128_neon_body!(8, vals, dst),
+            9 => pack_bp128_neon_body!(9, vals, dst),
+            10 => pack_bp128_neon_body!(10, vals, dst),
+            11 => pack_bp128_neon_body!(11, vals, dst),
+            12 => pack_bp128_neon_body!(12, vals, dst),
+            13 => pack_bp128_neon_body!(13, vals, dst),
+            14 => pack_bp128_neon_body!(14, vals, dst),
+            15 => pack_bp128_neon_body!(15, vals, dst),
+            16 => pack_bp128_neon_body!(16, vals, dst),
+            17 => pack_bp128_neon_body!(17, vals, dst),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1686,32 +1700,34 @@ macro_rules! unpack_bp128_neon_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_neon<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
-    use core::arch::aarch64::*;
-    match b {
-        0 => {
-            let zero = vdupq_n_u32(0);
-            for g in 0..32 {
-                vst1q_u32(out.add(g * 4), zero);
+    unsafe {
+        use core::arch::aarch64::*;
+        match b {
+            0 => {
+                let zero = vdupq_n_u32(0);
+                for g in 0..32 {
+                    vst1q_u32(out.add(g * 4), zero);
+                }
             }
+            1 => unpack_bp128_neon_body!(1, UNZIGZAG, src, out),
+            2 => unpack_bp128_neon_body!(2, UNZIGZAG, src, out),
+            3 => unpack_bp128_neon_body!(3, UNZIGZAG, src, out),
+            4 => unpack_bp128_neon_body!(4, UNZIGZAG, src, out),
+            5 => unpack_bp128_neon_body!(5, UNZIGZAG, src, out),
+            6 => unpack_bp128_neon_body!(6, UNZIGZAG, src, out),
+            7 => unpack_bp128_neon_body!(7, UNZIGZAG, src, out),
+            8 => unpack_bp128_neon_body!(8, UNZIGZAG, src, out),
+            9 => unpack_bp128_neon_body!(9, UNZIGZAG, src, out),
+            10 => unpack_bp128_neon_body!(10, UNZIGZAG, src, out),
+            11 => unpack_bp128_neon_body!(11, UNZIGZAG, src, out),
+            12 => unpack_bp128_neon_body!(12, UNZIGZAG, src, out),
+            13 => unpack_bp128_neon_body!(13, UNZIGZAG, src, out),
+            14 => unpack_bp128_neon_body!(14, UNZIGZAG, src, out),
+            15 => unpack_bp128_neon_body!(15, UNZIGZAG, src, out),
+            16 => unpack_bp128_neon_body!(16, UNZIGZAG, src, out),
+            17 => unpack_bp128_neon_body!(17, UNZIGZAG, src, out),
+            _ => unreachable!(),
         }
-        1 => unpack_bp128_neon_body!(1, UNZIGZAG, src, out),
-        2 => unpack_bp128_neon_body!(2, UNZIGZAG, src, out),
-        3 => unpack_bp128_neon_body!(3, UNZIGZAG, src, out),
-        4 => unpack_bp128_neon_body!(4, UNZIGZAG, src, out),
-        5 => unpack_bp128_neon_body!(5, UNZIGZAG, src, out),
-        6 => unpack_bp128_neon_body!(6, UNZIGZAG, src, out),
-        7 => unpack_bp128_neon_body!(7, UNZIGZAG, src, out),
-        8 => unpack_bp128_neon_body!(8, UNZIGZAG, src, out),
-        9 => unpack_bp128_neon_body!(9, UNZIGZAG, src, out),
-        10 => unpack_bp128_neon_body!(10, UNZIGZAG, src, out),
-        11 => unpack_bp128_neon_body!(11, UNZIGZAG, src, out),
-        12 => unpack_bp128_neon_body!(12, UNZIGZAG, src, out),
-        13 => unpack_bp128_neon_body!(13, UNZIGZAG, src, out),
-        14 => unpack_bp128_neon_body!(14, UNZIGZAG, src, out),
-        15 => unpack_bp128_neon_body!(15, UNZIGZAG, src, out),
-        16 => unpack_bp128_neon_body!(16, UNZIGZAG, src, out),
-        17 => unpack_bp128_neon_body!(17, UNZIGZAG, src, out),
-        _ => unreachable!(),
     }
 }
 
@@ -1781,25 +1797,27 @@ macro_rules! pack_bp128_wasm_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn pack_bp128_wasm(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
-    match b {
-        1 => pack_bp128_wasm_body!(1, vals, dst),
-        2 => pack_bp128_wasm_body!(2, vals, dst),
-        3 => pack_bp128_wasm_body!(3, vals, dst),
-        4 => pack_bp128_wasm_body!(4, vals, dst),
-        5 => pack_bp128_wasm_body!(5, vals, dst),
-        6 => pack_bp128_wasm_body!(6, vals, dst),
-        7 => pack_bp128_wasm_body!(7, vals, dst),
-        8 => pack_bp128_wasm_body!(8, vals, dst),
-        9 => pack_bp128_wasm_body!(9, vals, dst),
-        10 => pack_bp128_wasm_body!(10, vals, dst),
-        11 => pack_bp128_wasm_body!(11, vals, dst),
-        12 => pack_bp128_wasm_body!(12, vals, dst),
-        13 => pack_bp128_wasm_body!(13, vals, dst),
-        14 => pack_bp128_wasm_body!(14, vals, dst),
-        15 => pack_bp128_wasm_body!(15, vals, dst),
-        16 => pack_bp128_wasm_body!(16, vals, dst),
-        17 => pack_bp128_wasm_body!(17, vals, dst),
-        _ => unreachable!(),
+    unsafe {
+        match b {
+            1 => pack_bp128_wasm_body!(1, vals, dst),
+            2 => pack_bp128_wasm_body!(2, vals, dst),
+            3 => pack_bp128_wasm_body!(3, vals, dst),
+            4 => pack_bp128_wasm_body!(4, vals, dst),
+            5 => pack_bp128_wasm_body!(5, vals, dst),
+            6 => pack_bp128_wasm_body!(6, vals, dst),
+            7 => pack_bp128_wasm_body!(7, vals, dst),
+            8 => pack_bp128_wasm_body!(8, vals, dst),
+            9 => pack_bp128_wasm_body!(9, vals, dst),
+            10 => pack_bp128_wasm_body!(10, vals, dst),
+            11 => pack_bp128_wasm_body!(11, vals, dst),
+            12 => pack_bp128_wasm_body!(12, vals, dst),
+            13 => pack_bp128_wasm_body!(13, vals, dst),
+            14 => pack_bp128_wasm_body!(14, vals, dst),
+            15 => pack_bp128_wasm_body!(15, vals, dst),
+            16 => pack_bp128_wasm_body!(16, vals, dst),
+            17 => pack_bp128_wasm_body!(17, vals, dst),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1872,32 +1890,34 @@ macro_rules! unpack_bp128_wasm_body {
 #[allow(unused_assignments)]
 #[inline(never)]
 unsafe fn unpack_bp128_wasm<const UNZIGZAG: bool>(src: *const u8, b: usize, out: *mut u32) {
-    use core::arch::wasm32::*;
-    match b {
-        0 => {
-            let zero = u32x4_splat(0);
-            for g in 0..32 {
-                v128_store(out.add(g * 4).cast(), zero);
+    unsafe {
+        use core::arch::wasm32::*;
+        match b {
+            0 => {
+                let zero = u32x4_splat(0);
+                for g in 0..32 {
+                    v128_store(out.add(g * 4).cast(), zero);
+                }
             }
+            1 => unpack_bp128_wasm_body!(1, UNZIGZAG, src, out),
+            2 => unpack_bp128_wasm_body!(2, UNZIGZAG, src, out),
+            3 => unpack_bp128_wasm_body!(3, UNZIGZAG, src, out),
+            4 => unpack_bp128_wasm_body!(4, UNZIGZAG, src, out),
+            5 => unpack_bp128_wasm_body!(5, UNZIGZAG, src, out),
+            6 => unpack_bp128_wasm_body!(6, UNZIGZAG, src, out),
+            7 => unpack_bp128_wasm_body!(7, UNZIGZAG, src, out),
+            8 => unpack_bp128_wasm_body!(8, UNZIGZAG, src, out),
+            9 => unpack_bp128_wasm_body!(9, UNZIGZAG, src, out),
+            10 => unpack_bp128_wasm_body!(10, UNZIGZAG, src, out),
+            11 => unpack_bp128_wasm_body!(11, UNZIGZAG, src, out),
+            12 => unpack_bp128_wasm_body!(12, UNZIGZAG, src, out),
+            13 => unpack_bp128_wasm_body!(13, UNZIGZAG, src, out),
+            14 => unpack_bp128_wasm_body!(14, UNZIGZAG, src, out),
+            15 => unpack_bp128_wasm_body!(15, UNZIGZAG, src, out),
+            16 => unpack_bp128_wasm_body!(16, UNZIGZAG, src, out),
+            17 => unpack_bp128_wasm_body!(17, UNZIGZAG, src, out),
+            _ => unreachable!(),
         }
-        1 => unpack_bp128_wasm_body!(1, UNZIGZAG, src, out),
-        2 => unpack_bp128_wasm_body!(2, UNZIGZAG, src, out),
-        3 => unpack_bp128_wasm_body!(3, UNZIGZAG, src, out),
-        4 => unpack_bp128_wasm_body!(4, UNZIGZAG, src, out),
-        5 => unpack_bp128_wasm_body!(5, UNZIGZAG, src, out),
-        6 => unpack_bp128_wasm_body!(6, UNZIGZAG, src, out),
-        7 => unpack_bp128_wasm_body!(7, UNZIGZAG, src, out),
-        8 => unpack_bp128_wasm_body!(8, UNZIGZAG, src, out),
-        9 => unpack_bp128_wasm_body!(9, UNZIGZAG, src, out),
-        10 => unpack_bp128_wasm_body!(10, UNZIGZAG, src, out),
-        11 => unpack_bp128_wasm_body!(11, UNZIGZAG, src, out),
-        12 => unpack_bp128_wasm_body!(12, UNZIGZAG, src, out),
-        13 => unpack_bp128_wasm_body!(13, UNZIGZAG, src, out),
-        14 => unpack_bp128_wasm_body!(14, UNZIGZAG, src, out),
-        15 => unpack_bp128_wasm_body!(15, UNZIGZAG, src, out),
-        16 => unpack_bp128_wasm_body!(16, UNZIGZAG, src, out),
-        17 => unpack_bp128_wasm_body!(17, UNZIGZAG, src, out),
-        _ => unreachable!(),
     }
 }
 
@@ -1986,29 +2006,31 @@ unsafe fn collect_exceptions_avx2(
     exc_indices: &mut [u8; BLOCK_LEN],
     exc_hi: &mut [u32; BLOCK_LEN],
 ) -> usize {
-    use core::arch::x86_64::*;
+    unsafe {
+        use core::arch::x86_64::*;
 
-    let sh = _mm_cvtsi32_si128(b as i32);
-    let zero = _mm256_setzero_si256();
-    let ptr = arr.as_ptr();
-    let mut written = 0usize;
+        let sh = _mm_cvtsi32_si128(b as i32);
+        let zero = _mm256_setzero_si256();
+        let ptr = arr.as_ptr();
+        let mut written = 0usize;
 
-    for g in 0..16 {
-        let base = g * 8;
-        let v = _mm256_loadu_si256(ptr.add(base).cast());
-        let hi = _mm256_srl_epi32(v, sh);
-        let eq0 = _mm256_cmpeq_epi32(hi, zero);
-        let mut mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(eq0))) & 0xFF;
-        while mask != 0 {
-            let tz = mask.trailing_zeros() as usize;
-            let idx = base + tz;
-            exc_indices[written] = idx as u8;
-            exc_hi[written] = arr[idx] >> b;
-            written += 1;
-            mask &= mask - 1;
+        for g in 0..16 {
+            let base = g * 8;
+            let v = _mm256_loadu_si256(ptr.add(base).cast());
+            let hi = _mm256_srl_epi32(v, sh);
+            let eq0 = _mm256_cmpeq_epi32(hi, zero);
+            let mut mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(eq0))) & 0xFF;
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                let idx = base + tz;
+                exc_indices[written] = idx as u8;
+                exc_hi[written] = arr[idx] >> b;
+                written += 1;
+                mask &= mask - 1;
+            }
         }
+        written
     }
-    written
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -2070,38 +2092,40 @@ fn collect_exceptions_full(
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn encode_full_blocks_avx2(zz_full: &[u32], out: &mut Vec<u8>) {
-    let mut exc_indices = [0u8; BLOCK_LEN];
-    let mut exc_hi = [0u32; BLOCK_LEN];
+    unsafe {
+        let mut exc_indices = [0u8; BLOCK_LEN];
+        let mut exc_hi = [0u32; BLOCK_LEN];
 
-    for chunk in zz_full.chunks_exact(BLOCK_LEN) {
-        let arr: &[u32; BLOCK_LEN] = chunk.try_into().unwrap();
-        let (b, exc_count, exc_fmt) = choose_bit_width_avx2(arr);
-        let has_exc = exc_count > 0;
-        let hdr = (b as u8)
-            | if has_exc {
-                HDR_HAS_EXC | (exc_fmt << 6)
+        for chunk in zz_full.chunks_exact(BLOCK_LEN) {
+            let arr: &[u32; BLOCK_LEN] = chunk.try_into().unwrap();
+            let (b, exc_count, exc_fmt) = choose_bit_width_avx2(arr);
+            let has_exc = exc_count > 0;
+            let hdr = (b as u8)
+                | if has_exc {
+                    HDR_HAS_EXC | (exc_fmt << 6)
+                } else {
+                    0
+                };
+            let packed_len = 16 * b;
+            let exc_extra = if has_exc {
+                1 + exc_count * (2 + exc_fmt as usize)
             } else {
                 0
             };
-        let packed_len = 16 * b;
-        let exc_extra = if has_exc {
-            1 + exc_count * (2 + exc_fmt as usize)
-        } else {
-            0
-        };
-        out.reserve(1 + packed_len + exc_extra);
-        let start = out.len();
-        let base_ptr = out.as_mut_ptr().add(start);
-        *base_ptr = hdr;
-        if b > 0 {
-            pack_bp128_avx2(arr, b, base_ptr.add(1));
-        }
-        out.set_len(start + 1 + packed_len);
+            out.reserve(1 + packed_len + exc_extra);
+            let start = out.len();
+            let base_ptr = out.as_mut_ptr().add(start);
+            *base_ptr = hdr;
+            if b > 0 {
+                pack_bp128_avx2(arr, b, base_ptr.add(1));
+            }
+            out.set_len(start + 1 + packed_len);
 
-        if has_exc {
-            let written = collect_exceptions_avx2(arr, b, &mut exc_indices, &mut exc_hi);
-            debug_assert_eq!(written, exc_count);
-            write_exceptions_inline(&exc_indices[..written], &exc_hi[..written], exc_fmt, out);
+            if has_exc {
+                let written = collect_exceptions_avx2(arr, b, &mut exc_indices, &mut exc_hi);
+                debug_assert_eq!(written, exc_count);
+                write_exceptions_inline(&exc_indices[..written], &exc_hi[..written], exc_fmt, out);
+            }
         }
     }
 }
@@ -2539,50 +2563,52 @@ unsafe fn decode_full_blocks_u32_avx2(
     dst: &mut [u32],
     full_blocks: usize,
 ) -> Result<(), DepthError> {
-    let mut p = *pos;
-    let in_len = input.len();
-    let in_ptr = input.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
+    unsafe {
+        let mut p = *pos;
+        let in_len = input.len();
+        let in_ptr = input.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
 
-    for blk in 0..full_blocks {
-        if p >= in_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR block header"));
-        }
-        let hdr = *in_ptr.add(p);
-        p += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            *pos = p;
-            return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            *pos = p;
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR exception format without exception flag",
-            ));
-        }
-        let packed_len = 16 * b;
-        if in_len - p < packed_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR packed block"));
-        }
-        let out_blk = dst_ptr.add(blk * BLOCK_LEN);
-        unpack_bp128_avx2::<false>(in_ptr.add(p), b, out_blk);
-        p += packed_len;
-
-        if has_exc {
-            let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
-            if let Err(e) = apply_exceptions(input, &mut p, b, exc_fmt, block_slice) {
+        for blk in 0..full_blocks {
+            if p >= in_len {
                 *pos = p;
-                return Err(e);
+                return Err(DepthError::Truncated("PFOR block header"));
+            }
+            let hdr = *in_ptr.add(p);
+            p += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                *pos = p;
+                return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
+            }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                *pos = p;
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR exception format without exception flag",
+                ));
+            }
+            let packed_len = 16 * b;
+            if in_len - p < packed_len {
+                *pos = p;
+                return Err(DepthError::Truncated("PFOR packed block"));
+            }
+            let out_blk = dst_ptr.add(blk * BLOCK_LEN);
+            unpack_bp128_avx2::<false>(in_ptr.add(p), b, out_blk);
+            p += packed_len;
+
+            if has_exc {
+                let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
+                if let Err(e) = apply_exceptions(input, &mut p, b, exc_fmt, block_slice) {
+                    *pos = p;
+                    return Err(e);
+                }
             }
         }
+        *pos = p;
+        Ok(())
     }
-    *pos = p;
-    Ok(())
 }
 
 #[cfg(all(
@@ -2658,49 +2684,51 @@ unsafe fn decode_full_blocks_i32_avx2_ptr(
     dst_ptr: *mut i32,
     full_blocks: usize,
 ) -> Result<(), DepthError> {
-    let mut p = *pos;
-    let in_len = input.len();
-    let in_ptr = input.as_ptr();
+    unsafe {
+        let mut p = *pos;
+        let in_len = input.len();
+        let in_ptr = input.as_ptr();
 
-    for blk in 0..full_blocks {
-        if p >= in_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR block header"));
-        }
-        let hdr = *in_ptr.add(p);
-        p += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            *pos = p;
-            return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            *pos = p;
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR exception format without exception flag",
-            ));
-        }
-        let packed_len = 16 * b;
-        if in_len - p < packed_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR packed block"));
-        }
-        let out_blk = dst_ptr.add(blk * BLOCK_LEN);
-        unpack_bp128_avx2::<true>(in_ptr.add(p), b, out_blk.cast());
-        p += packed_len;
-
-        if has_exc {
-            let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
-            if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
+        for blk in 0..full_blocks {
+            if p >= in_len {
                 *pos = p;
-                return Err(e);
+                return Err(DepthError::Truncated("PFOR block header"));
+            }
+            let hdr = *in_ptr.add(p);
+            p += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                *pos = p;
+                return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
+            }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                *pos = p;
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR exception format without exception flag",
+                ));
+            }
+            let packed_len = 16 * b;
+            if in_len - p < packed_len {
+                *pos = p;
+                return Err(DepthError::Truncated("PFOR packed block"));
+            }
+            let out_blk = dst_ptr.add(blk * BLOCK_LEN);
+            unpack_bp128_avx2::<true>(in_ptr.add(p), b, out_blk.cast());
+            p += packed_len;
+
+            if has_exc {
+                let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
+                if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
+                    *pos = p;
+                    return Err(e);
+                }
             }
         }
+        *pos = p;
+        Ok(())
     }
-    *pos = p;
-    Ok(())
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -2708,16 +2736,18 @@ unsafe fn decode_full_blocks_i32_avx2_ptr(
 #[cold]
 #[inline(never)]
 unsafe fn widen_i16_to_i32_avx2(src: *const i16, dst: *mut i32, count: usize) {
-    use core::arch::x86_64::*;
-    let mut i = 0usize;
-    while i + 8 <= count {
-        let v16 = _mm_loadu_si128(src.add(i).cast());
-        _mm256_storeu_si256(dst.add(i).cast(), _mm256_cvtepi16_epi32(v16));
-        i += 8;
-    }
-    while i < count {
-        dst.add(i).write(*src.add(i) as i32);
-        i += 1;
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut i = 0usize;
+        while i + 8 <= count {
+            let v16 = _mm_loadu_si128(src.add(i).cast());
+            _mm256_storeu_si256(dst.add(i).cast(), _mm256_cvtepi16_epi32(v16));
+            i += 8;
+        }
+        while i < count {
+            dst.add(i).write(*src.add(i) as i32);
+            i += 1;
+        }
     }
 }
 
@@ -2735,133 +2765,135 @@ unsafe fn decode_full_blocks_i16_or_i32_avx2(
     dst_i32_ptr: *mut i32,
     full_blocks: usize,
 ) -> Result<bool, DepthError> {
-    let mut p = *pos;
-    let in_len = input.len();
-    let in_ptr = input.as_ptr();
+    unsafe {
+        let mut p = *pos;
+        let in_len = input.len();
+        let in_ptr = input.as_ptr();
 
-    for blk in 0..full_blocks {
-        if p >= in_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR block header"));
-        }
-        let hdr = *in_ptr.add(p);
-        p += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            *pos = p;
-            return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            *pos = p;
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR exception format without exception flag",
-            ));
-        }
-        let packed_len = 16 * b;
-        if in_len - p < packed_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR packed block"));
-        }
-
-        if b == MAX_BITS {
-            // Widen previously decoded i16 blocks to i32, then finish in i32.
-            widen_i16_to_i32_avx2(dst_i16_ptr, dst_i32_ptr, blk * BLOCK_LEN);
-            let out_blk32 = dst_i32_ptr.add(blk * BLOCK_LEN);
-            unpack_bp128_avx2::<true>(in_ptr.add(p), b, out_blk32.cast());
-            p += packed_len;
-            if has_exc {
-                let block_slice = core::slice::from_raw_parts_mut(out_blk32, BLOCK_LEN);
-                if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
-                    *pos = p;
-                    return Err(e);
-                }
+        for blk in 0..full_blocks {
+            if p >= in_len {
+                *pos = p;
+                return Err(DepthError::Truncated("PFOR block header"));
             }
-            let rem_blocks = full_blocks - (blk + 1);
-            if rem_blocks > 0 {
-                if let Err(e) = decode_full_blocks_i32_avx2_ptr(
-                    input,
-                    &mut p,
-                    dst_i32_ptr.add((blk + 1) * BLOCK_LEN),
-                    rem_blocks,
-                ) {
-                    *pos = p;
-                    return Err(e);
-                }
+            let hdr = *in_ptr.add(p);
+            p += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                *pos = p;
+                return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
             }
-            *pos = p;
-            return Ok(false);
-        }
-
-        let out_blk16 = dst_i16_ptr.add(blk * BLOCK_LEN);
-        let blk_src = in_ptr.add(p);
-        match b {
-            0 => {
-                use core::arch::x86_64::*;
-                let zero = _mm256_setzero_si256();
-                for j in 0..8usize {
-                    _mm256_storeu_si256(out_blk16.add(j * 16).cast(), zero);
-                }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                *pos = p;
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR exception format without exception flag",
+                ));
             }
-            1 => unpack_bp128_i16_avx2_body!(1, blk_src, out_blk16),
-            2 => unpack_bp128_i16_avx2_body!(2, blk_src, out_blk16),
-            3 => unpack_bp128_i16_avx2_body!(3, blk_src, out_blk16),
-            4 => unpack_bp128_i16_avx2_body!(4, blk_src, out_blk16),
-            5 => unpack_bp128_i16_avx2_body!(5, blk_src, out_blk16),
-            _ => unpack_bp128_i16_avx2(blk_src, b, out_blk16),
-        }
-        p += packed_len;
+            let packed_len = 16 * b;
+            if in_len - p < packed_len {
+                *pos = p;
+                return Err(DepthError::Truncated("PFOR packed block"));
+            }
 
-        if has_exc {
-            let exc_start_p = p;
-            let block_arr16 = &mut *(out_blk16 as *mut [i16; BLOCK_LEN]);
-            match apply_exceptions_i16(input, &mut p, b, exc_fmt, block_arr16) {
-                Ok(None) => {}
-                Ok(Some(first_wide_k)) => {
-                    // Widen all blocks 0..=blk (including exceptions 0..first_wide_k) to i32.
-                    widen_i16_to_i32_avx2(dst_i16_ptr, dst_i32_ptr, (blk + 1) * BLOCK_LEN);
-                    let mut p_exc = exc_start_p;
-                    let block_slice32 = core::slice::from_raw_parts_mut(
-                        dst_i32_ptr.add(blk * BLOCK_LEN),
-                        BLOCK_LEN,
-                    );
-                    if let Err(e) = apply_exceptions_i32_from(
-                        input,
-                        &mut p_exc,
-                        b,
-                        exc_fmt,
-                        first_wide_k,
-                        block_slice32,
-                    ) {
-                        *pos = p_exc;
+            if b == MAX_BITS {
+                // Widen previously decoded i16 blocks to i32, then finish in i32.
+                widen_i16_to_i32_avx2(dst_i16_ptr, dst_i32_ptr, blk * BLOCK_LEN);
+                let out_blk32 = dst_i32_ptr.add(blk * BLOCK_LEN);
+                unpack_bp128_avx2::<true>(in_ptr.add(p), b, out_blk32.cast());
+                p += packed_len;
+                if has_exc {
+                    let block_slice = core::slice::from_raw_parts_mut(out_blk32, BLOCK_LEN);
+                    if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
+                        *pos = p;
                         return Err(e);
                     }
-                    p = p_exc;
-                    let rem_blocks = full_blocks - (blk + 1);
-                    if rem_blocks > 0 {
-                        if let Err(e) = decode_full_blocks_i32_avx2_ptr(
+                }
+                let rem_blocks = full_blocks - (blk + 1);
+                if rem_blocks > 0 {
+                    if let Err(e) = decode_full_blocks_i32_avx2_ptr(
+                        input,
+                        &mut p,
+                        dst_i32_ptr.add((blk + 1) * BLOCK_LEN),
+                        rem_blocks,
+                    ) {
+                        *pos = p;
+                        return Err(e);
+                    }
+                }
+                *pos = p;
+                return Ok(false);
+            }
+
+            let out_blk16 = dst_i16_ptr.add(blk * BLOCK_LEN);
+            let blk_src = in_ptr.add(p);
+            match b {
+                0 => {
+                    use core::arch::x86_64::*;
+                    let zero = _mm256_setzero_si256();
+                    for j in 0..8usize {
+                        _mm256_storeu_si256(out_blk16.add(j * 16).cast(), zero);
+                    }
+                }
+                1 => unpack_bp128_i16_avx2_body!(1, blk_src, out_blk16),
+                2 => unpack_bp128_i16_avx2_body!(2, blk_src, out_blk16),
+                3 => unpack_bp128_i16_avx2_body!(3, blk_src, out_blk16),
+                4 => unpack_bp128_i16_avx2_body!(4, blk_src, out_blk16),
+                5 => unpack_bp128_i16_avx2_body!(5, blk_src, out_blk16),
+                _ => unpack_bp128_i16_avx2(blk_src, b, out_blk16),
+            }
+            p += packed_len;
+
+            if has_exc {
+                let exc_start_p = p;
+                let block_arr16 = &mut *(out_blk16 as *mut [i16; BLOCK_LEN]);
+                match apply_exceptions_i16(input, &mut p, b, exc_fmt, block_arr16) {
+                    Ok(None) => {}
+                    Ok(Some(first_wide_k)) => {
+                        // Widen all blocks 0..=blk (including exceptions 0..first_wide_k) to i32.
+                        widen_i16_to_i32_avx2(dst_i16_ptr, dst_i32_ptr, (blk + 1) * BLOCK_LEN);
+                        let mut p_exc = exc_start_p;
+                        let block_slice32 = core::slice::from_raw_parts_mut(
+                            dst_i32_ptr.add(blk * BLOCK_LEN),
+                            BLOCK_LEN,
+                        );
+                        if let Err(e) = apply_exceptions_i32_from(
                             input,
-                            &mut p,
-                            dst_i32_ptr.add((blk + 1) * BLOCK_LEN),
-                            rem_blocks,
+                            &mut p_exc,
+                            b,
+                            exc_fmt,
+                            first_wide_k,
+                            block_slice32,
                         ) {
-                            *pos = p;
+                            *pos = p_exc;
                             return Err(e);
                         }
+                        p = p_exc;
+                        let rem_blocks = full_blocks - (blk + 1);
+                        if rem_blocks > 0 {
+                            if let Err(e) = decode_full_blocks_i32_avx2_ptr(
+                                input,
+                                &mut p,
+                                dst_i32_ptr.add((blk + 1) * BLOCK_LEN),
+                                rem_blocks,
+                            ) {
+                                *pos = p;
+                                return Err(e);
+                            }
+                        }
+                        *pos = p;
+                        return Ok(false);
                     }
-                    *pos = p;
-                    return Ok(false);
-                }
-                Err(e) => {
-                    *pos = p;
-                    return Err(e);
+                    Err(e) => {
+                        *pos = p;
+                        return Err(e);
+                    }
                 }
             }
         }
+        *pos = p;
+        Ok(true)
     }
-    *pos = p;
-    Ok(true)
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -2873,49 +2905,51 @@ unsafe fn decode_full_blocks_i32_sse2_ptr(
     dst_ptr: *mut i32,
     full_blocks: usize,
 ) -> Result<(), DepthError> {
-    let mut p = *pos;
-    let in_len = input.len();
-    let in_ptr = input.as_ptr();
+    unsafe {
+        let mut p = *pos;
+        let in_len = input.len();
+        let in_ptr = input.as_ptr();
 
-    for blk in 0..full_blocks {
-        if p >= in_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR block header"));
-        }
-        let hdr = *in_ptr.add(p);
-        p += 1;
-        let b = (hdr & 0x1F) as usize;
-        if b > MAX_BITS {
-            *pos = p;
-            return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
-        }
-        let has_exc = (hdr & HDR_HAS_EXC) != 0;
-        let exc_fmt = (hdr >> 6) & 0x03;
-        if !has_exc && exc_fmt != 0 {
-            *pos = p;
-            return Err(DepthError::CorruptStream(
-                "nonzero PFOR exception format without exception flag",
-            ));
-        }
-        let packed_len = 16 * b;
-        if in_len - p < packed_len {
-            *pos = p;
-            return Err(DepthError::Truncated("PFOR packed block"));
-        }
-        let out_blk = dst_ptr.add(blk * BLOCK_LEN);
-        unpack_bp128_sse2::<true>(in_ptr.add(p), b, out_blk.cast());
-        p += packed_len;
-
-        if has_exc {
-            let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
-            if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
+        for blk in 0..full_blocks {
+            if p >= in_len {
                 *pos = p;
-                return Err(e);
+                return Err(DepthError::Truncated("PFOR block header"));
+            }
+            let hdr = *in_ptr.add(p);
+            p += 1;
+            let b = (hdr & 0x1F) as usize;
+            if b > MAX_BITS {
+                *pos = p;
+                return Err(DepthError::CorruptStream("PFOR bit-width exceeds 17"));
+            }
+            let has_exc = (hdr & HDR_HAS_EXC) != 0;
+            let exc_fmt = (hdr >> 6) & 0x03;
+            if !has_exc && exc_fmt != 0 {
+                *pos = p;
+                return Err(DepthError::CorruptStream(
+                    "nonzero PFOR exception format without exception flag",
+                ));
+            }
+            let packed_len = 16 * b;
+            if in_len - p < packed_len {
+                *pos = p;
+                return Err(DepthError::Truncated("PFOR packed block"));
+            }
+            let out_blk = dst_ptr.add(blk * BLOCK_LEN);
+            unpack_bp128_sse2::<true>(in_ptr.add(p), b, out_blk.cast());
+            p += packed_len;
+
+            if has_exc {
+                let block_slice = core::slice::from_raw_parts_mut(out_blk, BLOCK_LEN);
+                if let Err(e) = apply_exceptions_i32(input, &mut p, b, exc_fmt, block_slice) {
+                    *pos = p;
+                    return Err(e);
+                }
             }
         }
+        *pos = p;
+        Ok(())
     }
-    *pos = p;
-    Ok(())
 }
 
 /// Decoded chunk representation returned by `PforResidualDecoder::decode_chunk_i16_or_i32`.
