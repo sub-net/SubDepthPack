@@ -39,6 +39,23 @@ extern "C" {
 #define SUB_DEPTHPACK_BACKEND_RECOIL_RANS 1
 #define SUB_DEPTHPACK_BACKEND_AUTO_SMALLEST 2
 
+#define SUB_DEPTHPACK_ALICE_FIDELITY_GEOMETRIC 0
+#define SUB_DEPTHPACK_ALICE_FIDELITY_BIT_EXACT_F32 1
+
+typedef struct sub_depthpack_alice_config {
+    float coord_quant_m;
+    float min_range_m;
+    float max_offset_m;
+    uint32_t min_horiz_res;
+    uint32_t max_horiz_res;
+    uint32_t max_azimuth_cols;
+    uint16_t range_scale_mm;
+    uint8_t fidelity;
+    uint8_t reserved;
+} sub_depthpack_alice_config_t;
+
+typedef struct sub_depthpack_alice_model sub_depthpack_alice_model_t;
+
 typedef struct sub_depthpack_encode_opts {
     uint8_t channel_kind;
     uint8_t predictor;
@@ -158,6 +175,82 @@ void sub_depthpack_free(uint8_t *buf, size_t len);
  * sub_depthpack_decode_u16(), and each buffer must be freed at most once.
  */
 void sub_depthpack_free_u16(uint16_t *buf, size_t count);
+
+/*
+ * Release a float buffer returned by sub_depthpack_alice_decode_xyz(). NULL is a no-op.
+ * If non-NULL, `count` must be `out_point_count * 3` matching the exact allocation returned
+ * by sub_depthpack_alice_decode_xyz(), and each buffer must be freed at most once.
+ */
+void sub_depthpack_free_f32(float *buf, size_t count);
+
+/*
+ * Estimate spinning LiDAR beam intrinsics from an uncalibrated right-handed point cloud
+ * of `point_count` contiguous `[x, y, z]` float triples (SI metres).
+ * Pass `cfg == NULL` for default estimation parameters.
+ *
+ * Ownership:
+ * - On SUB_DEPTHPACK_OK, caller owns `*out_model` and must release it exactly once via
+ *   sub_depthpack_alice_model_free(*out_model).
+ */
+int32_t sub_depthpack_alice_estimate(
+    const float *xyz,
+    size_t point_count,
+    const sub_depthpack_alice_config_t *cfg,
+    sub_depthpack_alice_model_t **out_model,
+    uint32_t *out_beam_count,
+    uint32_t *out_azimuth_cols
+);
+
+/*
+ * Release an opaque model returned by sub_depthpack_alice_estimate(). NULL is a no-op.
+ */
+void sub_depthpack_alice_model_free(sub_depthpack_alice_model_t *model);
+
+/*
+ * Project and encode `point_count` `[x, y, z]` float triples using `model` into an ALRI v1
+ * container wrapping an unmodified SDP1 v1 stream.
+ * Pass `cfg == NULL` and/or `opts == NULL` for defaults.
+ *
+ * Ownership:
+ * - On SUB_DEPTHPACK_OK, caller owns `*out` (`*out_len` bytes) and must release it
+ *   exactly once via sub_depthpack_free(*out, *out_len).
+ */
+int32_t sub_depthpack_alice_project_encode(
+    const sub_depthpack_alice_model_t *model,
+    const float *xyz,
+    size_t point_count,
+    const sub_depthpack_alice_config_t *cfg,
+    const sub_depthpack_encode_opts_t *opts,
+    uint8_t **out,
+    size_t *out_len
+);
+
+/*
+ * Decode and unproject frame `frame_idx` from an ALRI v1 container into `(*out_point_count * 3)`
+ * contiguous `[x, y, z]` float triples (SI metres).
+ *
+ * Ownership:
+ * - On SUB_DEPTHPACK_OK, caller owns `*out_xyz` (`*out_point_count * 3` floats) and must
+ *   release it exactly once via sub_depthpack_free_f32(*out_xyz, *out_point_count * 3).
+ */
+int32_t sub_depthpack_alice_decode_xyz(
+    const uint8_t *alri,
+    size_t alri_len,
+    uint32_t frame_idx,
+    float **out_xyz,
+    size_t *out_point_count
+);
+
+/*
+ * Return a zero-copy view of the unmodified embedded SDP1 v1 stream inside `alri`.
+ * The returned `*out_sdp1` pointer borrows from `alri` and must NOT be freed.
+ */
+int32_t sub_depthpack_alice_extract_sdp1(
+    const uint8_t *alri,
+    size_t alri_len,
+    const uint8_t **out_sdp1,
+    size_t *out_sdp1_len
+);
 
 #ifdef __cplusplus
 }

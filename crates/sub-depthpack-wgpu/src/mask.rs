@@ -31,7 +31,9 @@ fn read_varint_u32(input: &[u8], pos: &mut usize) -> Result<u32, DepthError> {
             .ok_or(DepthError::Truncated("zero-bitmask RLE varint"))?;
         *pos += 1;
         if shift >= 28 && (b >> (32 - shift)) != 0 {
-            return Err(DepthError::CorruptStream("zero-bitmask RLE varint overflow"));
+            return Err(DepthError::CorruptStream(
+                "zero-bitmask RLE varint overflow",
+            ));
         }
         val |= ((b & 0x7F) as u32) << shift;
         if (b & 0x80) == 0 {
@@ -39,7 +41,9 @@ fn read_varint_u32(input: &[u8], pos: &mut usize) -> Result<u32, DepthError> {
         }
         shift += 7;
         if shift >= 35 {
-            return Err(DepthError::CorruptStream("zero-bitmask RLE varint too long"));
+            return Err(DepthError::CorruptStream(
+                "zero-bitmask RLE varint too long",
+            ));
         }
     }
 }
@@ -89,7 +93,9 @@ fn verify_mask_tail_and_count(
         valid += b.count_ones();
     }
     if valid != expected_valid {
-        return Err(DepthError::CorruptStream("zero-bitmask valid_count mismatch"));
+        return Err(DepthError::CorruptStream(
+            "zero-bitmask valid_count mismatch",
+        ));
     }
     Ok(())
 }
@@ -171,7 +177,8 @@ fn decode_rans_bytes(input: &[u8], count: usize) -> Result<Vec<u8>, DepthError> 
             for _ in 0..present {
                 let sym = *input
                     .get(pos)
-                    .ok_or(DepthError::Truncated("rANS symbol id"))? as usize;
+                    .ok_or(DepthError::Truncated("rANS symbol id"))?
+                    as usize;
                 pos += 1;
                 if sym >= BYTE_ALPHABET || seen[sym] {
                     return Err(DepthError::CorruptStream(
@@ -209,8 +216,7 @@ fn decode_rans_bytes(input: &[u8], count: usize) -> Result<Vec<u8>, DepthError> 
             if input.len() - pos < 24 {
                 return Err(DepthError::Truncated("rANS stream header"));
             }
-            let word_count =
-                u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+            let word_count = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
             let extra_len =
                 u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap()) as usize;
             pos += 8;
@@ -247,7 +253,9 @@ fn decode_rans_bytes(input: &[u8], count: usize) -> Result<Vec<u8>, DepthError> 
                 .checked_add(word_bytes)
                 .ok_or(DepthError::CorruptStream("rANS word byte length overflow"))?;
             if word_end != input.len() {
-                return Err(DepthError::CorruptStream("rANS byte stream length mismatch"));
+                return Err(DepthError::CorruptStream(
+                    "rANS byte stream length mismatch",
+                ));
             }
             let words = &input[pos..word_end];
             let mut wpos = 0usize;
@@ -302,7 +310,9 @@ pub(crate) fn decompress_zero_mask(
         }
         MASK_RAW => {
             if encoded.len() - 1 != byte_len {
-                return Err(DepthError::CorruptStream("raw zero-bitmask length mismatch"));
+                return Err(DepthError::CorruptStream(
+                    "raw zero-bitmask length mismatch",
+                ));
             }
             let mask = encoded[1..].to_vec();
             verify_mask_tail_and_count(&mask, pixel_count, expected_valid)?;

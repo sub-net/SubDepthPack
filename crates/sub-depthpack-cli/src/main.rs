@@ -8,9 +8,11 @@ use std::process::{self, Command, Stdio};
 use std::time::Instant;
 
 use sub_depthpack_core::{
-    decode_all, decode_frame, encode_frame, encode_sequence, read_frame_index, ChannelKind,
-    DepthSpec, EncodeOptions, EntropyBackend, Predictor, FLAG_ALL_VALID, FLAG_IS_P_FRAME,
-    FLAG_USES_MED_2D, FLAG_USES_RECOIL_RANS, FRAME_INDEX_ENTRY_LEN, HEADER_LEN, MAGIC,
+    decode_all, decode_alri_frame, decode_frame, encode_alri, encode_frame, encode_sequence,
+    estimate_intrinsics, extract_sdp1_slice, read_alri_header, read_frame_index, AliceLriConfig,
+    ChannelKind, DepthSpec, EncodeOptions, EntropyBackend, FidelityMode, Predictor, FLAG_ALL_VALID,
+    FLAG_IS_P_FRAME, FLAG_USES_MED_2D, FLAG_USES_RECOIL_RANS, FRAME_INDEX_ENTRY_LEN, HEADER_LEN,
+    MAGIC,
 };
 
 fn main() {
@@ -26,6 +28,8 @@ fn main() {
         "info" => cmd_info(&rest),
         "verify" => cmd_verify(&rest),
         "measure" => cmd_measure(&rest),
+        "lidar-project" => cmd_lidar_project(&rest),
+        "lidar-unproject" => cmd_lidar_unproject(&rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -52,6 +56,8 @@ USAGE:
   sub-depthpack info <in.sdp>
   sub-depthpack verify <in.sdp>
   sub-depthpack verify --width W --height H [OPTIONS] <in.raw>...
+  sub-depthpack lidar-project [ALICE_OPTIONS] <in.xyz.f32> <out.alri>
+  sub-depthpack lidar-unproject [--frame IDX] <in.alri> <out.xyz.f32>
   sub-depthpack measure [--rounds N] [--check-gates]
 
 OPTIONS (pack / verify):
@@ -65,7 +71,18 @@ OPTIONS (pack / verify):
   --keyframe N           Keyframe interval for sequences (default: 30)
   --scale-num N          Physical unit scale numerator (default: 1)
   --scale-den D          Physical unit scale denominator (default: 1000)
-  --offset O             Physical unit signed offset (default: 0)",
+  --offset O             Physical unit signed offset (default: 0)
+
+OPTIONS (lidar-project):
+  --quant-m F            Nominal coordinate quantization step in metres (default: 0.001)
+  --max-offset-m F       Max absolute optical offset in metres (default: 0.15)
+  --min-horiz N          Minimum candidate azimuth resolution (default: 256)
+  --max-horiz N          Maximum candidate azimuth resolution (default: 4096)
+  --max-cols N           Maximum LCM azimuth columns before overflow fallback (default: 8192)
+  --range-scale-mm N     Range step in mm per u16 LSB (default: 1)
+  --fidelity MODE        geometric | exact (default: geometric)
+  --predictor PRED       horiz | med2d | auto (default: horiz)
+  --backend BACKEND      pfor | rans | auto (default: pfor)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -306,7 +323,25 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err("info requires <in.sdp>".into());
     }
-    let sdp = fs::read(&args[0]).map_err(|e| format!("failed to read {}: {e}", args[0]))?;
+    let data = fs::read(&args[0]).map_err(|e| format!("failed to read {}: {e}", args[0]))?;
+    if data.starts_with(b"ALRI") {
+        let hdr = read_alri_header(&data).map_err(|e| e.to_string())?;
+        let sdp = extract_sdp1_slice(&data).map_err(|e| e.to_string())?;
+        println!("path {}", args[0]);
+        println!("bytes {}", data.len());
+        println!("magic ALRI");
+        println!("version {}", hdr.version);
+        println!("flags 0x{:02x}", hdr.flags);
+        println!("beams {}", hdr.beam_count);
+        println!("azimuth_cols {}", hdr.azimuth_cols);
+        println!("frame_count {}", hdr.frame_count);
+        println!("sdp1_bytes {}", sdp.len());
+        println!("sdp1_offset {}", hdr.sdp1_offset);
+        println!("extra_crc32 0x{:08x}", hdr.extra_crc32);
+        println!("header_crc32 0x{:08x}", hdr.header_crc32);
+        return Ok(());
+    }
+    let sdp = data;
     let (hdr, entries) = read_frame_index(&sdp).map_err(|e| e.to_string())?;
     let raw_bytes = (hdr.width as u64) * (hdr.height as u64) * (hdr.frame_count as u64) * 2;
     let ratio = raw_bytes as f64 / sdp.len() as f64;
@@ -370,7 +405,24 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     if args.len() == 1 && !args[0].starts_with('-') {
-        let sdp = fs::read(&args[0]).map_err(|e| format!("failed to read {}: {e}", args[0]))?;
+        let data = fs::read(&args[0]).map_err(|e| format!("failed to read {}: {e}", args[0]))?;
+        if data.starts_with(b"ALRI") {
+            let hdr = read_alri_header(&data).map_err(|e| e.to_string())?;
+            let sdp = extract_sdp1_slice(&data).map_err(|e| e.to_string())?;
+            let _ = decode_all(sdp).map_err(|e| e.to_string())?;
+            let pts = decode_alri_frame(&data, hdr.frame_count - 1).map_err(|e| e.to_string())?;
+            println!(
+                "verify PASS: {} (ALRI v{}, {} frames, {}x{}, last_frame_pts={})",
+                args[0],
+                hdr.version,
+                hdr.frame_count,
+                hdr.azimuth_cols,
+                hdr.beam_count,
+                pts.len()
+            );
+            return Ok(());
+        }
+        let sdp = data;
         let frames = decode_all(&sdp).map_err(|e| e.to_string())?;
         // Also spot-check random access on the final frame.
         let last = decode_frame(&sdp, (frames.len() - 1) as u32).map_err(|e| e.to_string())?;
@@ -574,8 +626,7 @@ fn gen_lidar_sequence_30x128x1024() -> (DepthSpec, Vec<Vec<u16>>) {
             for c in 0..w {
                 // Vertical structure pole moving slowly across azimuth
                 let pole_center = (320 + t * 2) as u32;
-                let base = if (pole_center..pole_center + 14).contains(&c)
-                    && (34..110).contains(&r)
+                let base = if (pole_center..pole_center + 14).contains(&c) && (34..110).contains(&r)
                 {
                     3800 - shift
                 } else if is_ground {
@@ -876,16 +927,164 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
             gate_failures.push(format!("LiDAR lossless ratio {:.2}x < 4.00x", lidar_ratio));
         }
         if enc_scans_s < 400.0 {
-            gate_failures.push(format!("LiDAR encode {:.0} scans/s < 400 scans/s", enc_scans_s));
+            gate_failures.push(format!(
+                "LiDAR encode {:.0} scans/s < 400 scans/s",
+                enc_scans_s
+            ));
         }
         if dec_scans_s < 600.0 {
-            gate_failures.push(format!("LiDAR decode {:.0} scans/s < 600 scans/s", dec_scans_s));
+            gate_failures.push(format!(
+                "LiDAR decode {:.0} scans/s < 600 scans/s",
+                dec_scans_s
+            ));
         }
         if !gate_failures.is_empty() {
-            return Err(format!("benchmark gate failures: {}", gate_failures.join("; ")));
+            return Err(format!(
+                "benchmark gate failures: {}",
+                gate_failures.join("; ")
+            ));
         }
         println!("benchmark gates: PASS");
     }
 
+    Ok(())
+}
+
+fn cmd_lidar_project(args: &[String]) -> Result<(), String> {
+    let mut cfg = AliceLriConfig::default();
+    let mut opts = EncodeOptions {
+        predictor: Predictor::HorizDelta,
+        backend: EntropyBackend::SimdPfor,
+        quant_step: 1,
+        keyframe_interval: 10,
+    };
+    let mut pos = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |idx: &mut usize, flag: &str| -> Result<&str, String> {
+            *idx += 1;
+            args.get(*idx)
+                .map(|s| s.as_str())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match a {
+            "--quant-m" => {
+                cfg.coord_quant_m = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --quant-m".to_string())?;
+            }
+            "--max-offset-m" => {
+                cfg.max_offset_m = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --max-offset-m".to_string())?;
+            }
+            "--min-horiz" => {
+                cfg.min_horiz_res = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --min-horiz".to_string())?;
+            }
+            "--max-horiz" => {
+                cfg.max_horiz_res = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --max-horiz".to_string())?;
+            }
+            "--max-cols" => {
+                cfg.max_azimuth_cols = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --max-cols".to_string())?;
+            }
+            "--range-scale-mm" => {
+                cfg.range_scale_mm = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|_| "invalid --range-scale-mm".to_string())?;
+            }
+            "--fidelity" => {
+                cfg.fidelity = match next_val(&mut i, a)?.to_ascii_lowercase().as_str() {
+                    "geometric" | "geo" | "0" => FidelityMode::Geometric,
+                    "exact" | "bit-exact" | "bitexact" | "1" => FidelityMode::BitExactF32,
+                    other => return Err(format!("unknown fidelity '{other}'")),
+                };
+            }
+            "--predictor" => opts.predictor = parse_predictor(next_val(&mut i, a)?)?,
+            "--backend" => opts.backend = parse_backend(next_val(&mut i, a)?)?,
+            _ if a.starts_with('-') => return Err(format!("unknown option '{a}'")),
+            _ => pos.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("lidar-project requires <in.xyz.f32> <out.alri>".into());
+    }
+    cfg.validate().map_err(|e| e.to_string())?;
+    let raw = fs::read(&pos[0]).map_err(|e| format!("failed to read {}: {e}", pos[0]))?;
+    #[allow(clippy::manual_is_multiple_of)]
+    if raw.is_empty() || raw.len() % 12 != 0 {
+        return Err(format!(
+            "{}: byte size {} is not a positive multiple of 12 (f32[3])",
+            pos[0],
+            raw.len()
+        ));
+    }
+    let mut pts = Vec::with_capacity(raw.len() / 12);
+    for tri in raw.chunks_exact(12) {
+        let x = f32::from_le_bytes(tri[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(tri[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(tri[8..12].try_into().unwrap());
+        pts.push([x, y, z]);
+    }
+    let model = estimate_intrinsics(&pts, &cfg).map_err(|e| e.to_string())?;
+    let alri = encode_alri(&model, &[pts.as_slice()], &cfg, &opts).map_err(|e| e.to_string())?;
+    let sdp_len = extract_sdp1_slice(&alri).map_err(|e| e.to_string())?.len();
+    fs::write(&pos[1], &alri).map_err(|e| format!("failed to write {}: {e}", pos[1]))?;
+    println!(
+        "projected {} pts -> {}x{} ALRI ({} -> {} bytes, sdp1={} bytes, {:.2}x)",
+        pts.len(),
+        model.beams.len(),
+        model.azimuth_cols,
+        raw.len(),
+        alri.len(),
+        sdp_len,
+        raw.len() as f64 / alri.len() as f64
+    );
+    Ok(())
+}
+
+fn cmd_lidar_unproject(args: &[String]) -> Result<(), String> {
+    let mut frame_idx = 0u32;
+    let mut pos = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--frame" {
+            i += 1;
+            frame_idx = args
+                .get(i)
+                .ok_or_else(|| "missing value for --frame".to_string())?
+                .parse()
+                .map_err(|_| "invalid --frame".to_string())?;
+        } else if args[i].starts_with('-') {
+            return Err(format!("unknown option '{}'", args[i]));
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("lidar-unproject requires <in.alri> <out.xyz.f32>".into());
+    }
+    let alri = fs::read(&pos[0]).map_err(|e| format!("failed to read {}: {e}", pos[0]))?;
+    let pts = decode_alri_frame(&alri, frame_idx).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(pts.len() * 12);
+    for p in &pts {
+        for c in p {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    fs::write(&pos[1], &out).map_err(|e| format!("failed to write {}: {e}", pos[1]))?;
+    println!(
+        "unprojected frame {frame_idx} ({} pts) -> {}",
+        pts.len(),
+        pos[1]
+    );
     Ok(())
 }

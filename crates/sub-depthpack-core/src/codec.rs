@@ -117,7 +117,9 @@ fn validate_container_and_index(sdp: &[u8]) -> Result<(SdpHeader, usize), DepthE
         let frame_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let frame_len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
         if (frame_len as usize) < FRAME_HEADER_LEN {
-            return Err(DepthError::CorruptStream("frame_len smaller than frame header"));
+            return Err(DepthError::CorruptStream(
+                "frame_len smaller than frame header",
+            ));
         }
         if frame_offset < prev_end {
             return Err(DepthError::CorruptStream(
@@ -140,7 +142,9 @@ fn check_aggregate_decode_budget(hdr: &SdpHeader) -> Result<(), DepthError> {
     let per_frame = (hdr.width as u64) * (hdr.height as u64);
     let total = per_frame
         .checked_mul(hdr.frame_count as u64)
-        .ok_or(DepthError::CorruptStream("total decoded pixel count overflow"))?;
+        .ok_or(DepthError::CorruptStream(
+            "total decoded pixel count overflow",
+        ))?;
     if total > MAX_TOTAL_DECODE_PIXELS {
         return Err(DepthError::CorruptStream(
             "sequence exceeds MAX_TOTAL_DECODE_PIXELS",
@@ -163,7 +167,9 @@ pub fn read_frame_index(sdp: &[u8]) -> Result<(SdpHeader, Vec<FrameIndexEntry>),
         let frame_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
         let frame_len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
         if (frame_len as usize) < FRAME_HEADER_LEN {
-            return Err(DepthError::CorruptStream("frame_len smaller than frame header"));
+            return Err(DepthError::CorruptStream(
+                "frame_len smaller than frame header",
+            ));
         }
         if frame_offset < prev_end {
             return Err(DepthError::CorruptStream(
@@ -211,10 +217,12 @@ pub fn encode_sequence(
     let pixel_count = spec.validate()?;
     validate_encode_options(opts)?;
     if frames.is_empty() {
-        return Err(DepthError::InvalidArgument("frames slice must not be empty"));
+        return Err(DepthError::InvalidArgument(
+            "frames slice must not be empty",
+        ));
     }
-    let frame_count = u32::try_from(frames.len())
-        .map_err(|_| DepthError::InvalidArgument("too many frames"))?;
+    let frame_count =
+        u32::try_from(frames.len()).map_err(|_| DepthError::InvalidArgument("too many frames"))?;
     for frame in frames {
         if frame.len() != pixel_count {
             return Err(DepthError::InvalidArgument(
@@ -464,7 +472,9 @@ fn decode_single_raw_into(
     let pixel_count = width * height;
 
     if valid_count as usize > pixel_count {
-        return Err(DepthError::CorruptStream("valid_count exceeds width * height"));
+        return Err(DepthError::CorruptStream(
+            "valid_count exceeds width * height",
+        ));
     }
     if all_valid {
         if valid_count as usize != pixel_count || mask_len != 0 {
@@ -488,7 +498,9 @@ fn decode_single_raw_into(
             ));
         }
     } else if row_mode_len != 0 {
-        return Err(DepthError::CorruptStream("I-frame has nonzero row_mode_len"));
+        return Err(DepthError::CorruptStream(
+            "I-frame has nonzero row_mode_len",
+        ));
     }
 
     let mask_end = FRAME_HEADER_LEN
@@ -896,7 +908,10 @@ pub fn decode_all_into(
                 } else {
                     let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
                     let (prev_part, cur_part) = dst_frames.split_at_mut(idx);
-                    (Some((prev_part[idx - 1].as_slice(), prev_mask)), &mut cur_part[0])
+                    (
+                        Some((prev_part[idx - 1].as_slice(), prev_mask)),
+                        &mut cur_part[0],
+                    )
                 };
                 let raw = decode_single_raw_into(
                     &hdr,
@@ -1123,7 +1138,8 @@ mod tests {
         // 1. Overlapping index: point frame 1 at frame 0's exact offset (0).
         let mut overlap = valid.clone();
         let entry1 = HEADER_LEN + FRAME_INDEX_ENTRY_LEN;
-        let f0_len = u32::from_le_bytes(overlap[HEADER_LEN + 8..HEADER_LEN + 12].try_into().unwrap());
+        let f0_len =
+            u32::from_le_bytes(overlap[HEADER_LEN + 8..HEADER_LEN + 12].try_into().unwrap());
         overlap[entry1..entry1 + 8].copy_from_slice(&0u64.to_le_bytes());
         overlap[entry1 + 8..entry1 + 12].copy_from_slice(&f0_len.to_le_bytes());
         assert!(matches!(
@@ -1166,7 +1182,8 @@ mod tests {
         // (5 * 67,108,864 = 335,544,320 > MAX_TOTAL_DECODE_PIXELS = 268,435,456).
         let frame_count = 5u32;
         let payload_len = (frame_count as usize) * FRAME_HEADER_LEN;
-        let mut sdp = vec![0u8; HEADER_LEN + (frame_count as usize) * FRAME_INDEX_ENTRY_LEN + payload_len];
+        let mut sdp =
+            vec![0u8; HEADER_LEN + (frame_count as usize) * FRAME_INDEX_ENTRY_LEN + payload_len];
         sdp[0..4].copy_from_slice(MAGIC);
         sdp[4] = VERSION;
         sdp[5] = ChannelKind::DepthMm as u8;
@@ -1252,11 +1269,23 @@ mod tests {
         // non-byte-aligned widths, and custom zero_value.
         let configs: &[(u32, u32, u16, Predictor, EntropyBackend)] = &[
             (128, 32, 0, Predictor::HorizDelta, EntropyBackend::SimdPfor),
-            (128, 32, 0x5555, Predictor::HorizDelta, EntropyBackend::SimdPfor),
+            (
+                128,
+                32,
+                0x5555,
+                Predictor::HorizDelta,
+                EntropyBackend::SimdPfor,
+            ),
             (64, 24, 0, Predictor::Med2D, EntropyBackend::RecoilRans),
             (64, 24, 65535, Predictor::Med2D, EntropyBackend::SimdPfor),
             (137, 19, 0, Predictor::Med2D, EntropyBackend::SimdPfor),
-            (137, 19, 0x1234, Predictor::HorizDelta, EntropyBackend::RecoilRans),
+            (
+                137,
+                19,
+                0x1234,
+                Predictor::HorizDelta,
+                EntropyBackend::RecoilRans,
+            ),
         ];
         for &(w, h, zv, predictor, backend) in configs {
             let n = (w * h) as usize;
@@ -1295,8 +1324,14 @@ mod tests {
             // Pre-poison exact-capacity buffers with 0xBEEF
             let mut dst = vec![vec![0xBEEFu16; n], vec![0xBEEFu16; n]];
             decode_all_into(&sdp, &mut dst).unwrap();
-            assert_eq!(dst[0], f0, "frame 0 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}");
-            assert_eq!(dst[1], f1, "frame 1 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}");
+            assert_eq!(
+                dst[0], f0,
+                "frame 0 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}"
+            );
+            assert_eq!(
+                dst[1], f1,
+                "frame 1 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}"
+            );
 
             // Also verify decode_frame_into on empty pre-reserved buffer poisoned with 0xBEEF
             let mut single = vec![0xBEEFu16; n];
@@ -1350,7 +1385,10 @@ mod tests {
             decode_frame_into(&sdp, 0, &mut pre),
             Err(DepthError::CorruptStream(_))
         ));
-        assert!(pre.is_empty(), "pre-reserved empty dst must stay empty on error");
+        assert!(
+            pre.is_empty(),
+            "pre-reserved empty dst must stay empty on error"
+        );
         assert_eq!(pre.capacity(), cap);
 
         // Non-empty dst must remain completely unmodified on error.

@@ -22,9 +22,14 @@ jobs:
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --no-default-features -p sub-depthpack-core
           cargo check --locked --no-default-features --features simd -p sub-depthpack-core
+          cargo check --locked --no-default-features --features "alice-lri,simd" -p sub-depthpack-core
           targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "$targets" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-depthpack-core --target x86_64-unknown-none
+          fi
           if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features -p sub-depthpack-core --target wasm32-unknown-unknown
+            cargo check --locked --no-default-features --features alice-lri -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
             RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --no-default-features --features simd -p sub-depthpack-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-depthpack-wasm --target wasm32-unknown-unknown
@@ -40,6 +45,7 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --no-default-features -p sub-depthpack-core --no-fail-fast
+          cargo test --locked --no-default-features --features alice-lri -p sub-depthpack-core --no-fail-fast
           cargo test --locked --workspace --all-features --no-fail-fast
       - name: Release build, CLI smoke, benchmark gates, C99 FFI smoke, and Debian packaging
         run: |
@@ -82,6 +88,7 @@ jobs:
             packaging/smoke_c_ffi.c \
             -Icrates/sub-depthpack-ffi/include \
             -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_depthpack \
+            -lm \
             -o "${work}/smoke_c_ffi"
           "${work}/smoke_c_ffi"
 

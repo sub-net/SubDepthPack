@@ -383,7 +383,10 @@ fn gpu_odd_widths_custom_zero_quantized_and_spatial_orientation_landmarks() {
 
     for i in 0..2 {
         let got_u = readback_u16_buffer(device, queue, &gpu_th_u16[i], n_th).unwrap();
-        assert_eq!(got_u, cpu_th[i].pixels, "thermal odd-width quantized u16 mismatch frame {i}");
+        assert_eq!(
+            got_u, cpu_th[i].pixels,
+            "thermal odd-width quantized u16 mismatch frame {i}"
+        );
         let got_f = readback_f32_buffer(device, queue, &gpu_th_f32[i], n_th).unwrap();
         assert_metric_f32_matches(
             &got_f,
@@ -433,7 +436,10 @@ fn gpu_odd_widths_custom_zero_quantized_and_spatial_orientation_landmarks() {
         .unwrap();
     for i in 0..2 {
         let got = readback_u16_buffer(device, queue, &gpu_tall[i], n_tall).unwrap();
-        assert_eq!(got, cpu_tall[i].pixels, "tall 31x320 multi-tile mismatch frame {i}");
+        assert_eq!(
+            got, cpu_tall[i].pixels,
+            "tall 31x320 multi-tile mismatch frame {i}"
+        );
     }
 
     // 4. 1x1 and all-zero frames.
@@ -461,7 +467,10 @@ fn gpu_odd_widths_custom_zero_quantized_and_spatial_orientation_landmarks() {
         let bf = pipeline
             .decode_to_buffer(device, queue, &prep, GpuOutputFormat::MetricF32)
             .unwrap();
-        assert_eq!(readback_u16_buffer(device, queue, &bu, px.len()).unwrap(), *px);
+        assert_eq!(
+            readback_u16_buffer(device, queue, &bu, px.len()).unwrap(),
+            *px
+        );
         let got_f = readback_f32_buffer(device, queue, &bf, px.len()).unwrap();
         assert_metric_f32_matches(&got_f, px, &spec, &format!("edge {w1}x{h1}"));
     }
@@ -543,9 +552,17 @@ fn gpu_odd_widths_custom_zero_quantized_and_spatial_orientation_landmarks() {
             .unwrap();
         for i in 0..2 {
             let got_u = readback_u16_buffer(device, queue, &gpu_we_u16[i], n_we).unwrap();
-            assert_eq!(got_u, cpu_we[i].pixels, "wide even 2048x8 u16 mismatch frame {i}");
+            assert_eq!(
+                got_u, cpu_we[i].pixels,
+                "wide even 2048x8 u16 mismatch frame {i}"
+            );
             let got_f = readback_f32_buffer(device, queue, &gpu_we_f32[i], n_we).unwrap();
-            assert_metric_f32_matches(&got_f, &cpu_we[i].pixels, &spec_wide_even, &format!("wide even 2048x8 frame {i}"));
+            assert_metric_f32_matches(
+                &got_f,
+                &cpu_we[i].pixels,
+                &spec_wide_even,
+                &format!("wide even 2048x8 frame {i}"),
+            );
         }
     }
 }
@@ -559,7 +576,11 @@ fn assert_points_match_cpu(
     tol_m: f32,
     ctx: &str,
 ) {
-    assert_eq!(gpu_pts.len(), (width * height) as usize, "{ctx}: length mismatch");
+    assert_eq!(
+        gpu_pts.len(),
+        (width * height) as usize,
+        "{ctx}: length mismatch"
+    );
     for r in 0..height {
         for c in 0..width {
             let idx = (r * width + c) as usize;
@@ -572,7 +593,11 @@ fn assert_points_match_cpu(
                     "{ctx}: invalid pixel ({c},{r}) expected exact (0,0,0,0), got {got:?}"
                 );
             } else {
-                assert_eq!(got[3], 1.0, "{ctx}: valid pixel ({c},{r}) expected w=1.0, got {}", got[3]);
+                assert_eq!(
+                    got[3], 1.0,
+                    "{ctx}: valid pixel ({c},{r}) expected w=1.0, got {}",
+                    got[3]
+                );
                 for axis in 0..3 {
                     let diff = (got[axis] - exp[axis]).abs();
                     assert!(
@@ -642,7 +667,8 @@ fn gpu_depth_to_points_unprojection_asymmetric_landmarks_and_parity() {
             &intr,
         )
         .unwrap();
-    let pts_u16 = readback_points_buffer(device, queue, &pts_from_u16_buf, (w * h) as usize).unwrap();
+    let pts_u16 =
+        readback_points_buffer(device, queue, &pts_from_u16_buf, (w * h) as usize).unwrap();
     assert_points_match_cpu(&pts_u16, &depth, w, h, &intr, 1e-6, "17x13 from PackedU16");
 
     // Verify explicit sign/quadrant orientation landmarks (+X right, +Y down, +Z forward):
@@ -677,7 +703,8 @@ fn gpu_depth_to_points_unprojection_asymmetric_landmarks_and_parity() {
             &intr,
         )
         .unwrap();
-    let pts_f32 = readback_points_buffer(device, queue, &pts_from_f32_buf, (w * h) as usize).unwrap();
+    let pts_f32 =
+        readback_points_buffer(device, queue, &pts_from_f32_buf, (w * h) as usize).unwrap();
     assert_points_match_cpu(&pts_f32, &depth, w, h, &intr, 1e-5, "17x13 from MetricF32");
 
     // 2. Custom zero_value (65535) + unit scale (1/100) + offset (+1 m) on 64x48 masked frame.
@@ -726,7 +753,15 @@ fn gpu_depth_to_points_unprojection_asymmetric_landmarks_and_parity() {
         )
         .unwrap();
     let pts_c = readback_points_buffer(device, queue, &pts_c_buf, 64 * 48).unwrap();
-    assert_points_match_cpu(&pts_c, &custom_px, 64, 48, &intr_custom, 1e-5, "64x48 custom");
+    assert_points_match_cpu(
+        &pts_c,
+        &custom_px,
+        64,
+        48,
+        &intr_custom,
+        1e-5,
+        "64x48 custom",
+    );
 
     // 3. Non-finite (`+Inf`, `-Inf`, `NaN`) and non-positive (`-1.5`, `-0.0`, `0.0`) MetricF32
     //    parity check: GPU must emit exact `(0, 0, 0, 0)` matching CPU `unproject_f32_pixel`.
@@ -857,7 +892,11 @@ fn gpu_detects_oor_samples_mismatched_quant_step_and_unproject_limits() {
         )))
     );
     let uploaded_neg1 = pipeline
-        .upload_sequence(device, std::slice::from_ref(&prep_neg1), GpuOutputFormat::PackedU16)
+        .upload_sequence(
+            device,
+            std::slice::from_ref(&prep_neg1),
+            GpuOutputFormat::PackedU16,
+        )
         .unwrap();
     pipeline.dispatch_uploaded_sequence(device, queue, &uploaded_neg1);
     assert_eq!(
@@ -895,7 +934,9 @@ fn gpu_detects_oor_samples_mismatched_quant_step_and_unproject_limits() {
     .unwrap();
     let prep_ok = prepare_pfor_frame(&sdp_ok, 0).unwrap();
     assert_eq!(
-        pipeline.decode_to_u16_checked(device, queue, &prep_ok).unwrap(),
+        pipeline
+            .decode_to_u16_checked(device, queue, &prep_ok)
+            .unwrap(),
         vec![65_535]
     );
 
@@ -916,7 +957,11 @@ fn gpu_detects_oor_samples_mismatched_quant_step_and_unproject_limits() {
     assert_eq!(prep_ok.quant_step(), 1);
     assert_eq!(prep_q2.quant_step(), 2);
     assert!(matches!(
-        pipeline.upload_sequence(device, &[prep_ok.clone(), prep_q2], GpuOutputFormat::PackedU16),
+        pipeline.upload_sequence(
+            device,
+            &[prep_ok.clone(), prep_q2],
+            GpuOutputFormat::PackedU16
+        ),
         Err(GpuDecodeError::InvalidInput(_))
     ));
     // Verify `SdpGpuPipeline::try_new` succeeds on a baseline WebGPU device (>= 8 storage buffers)
@@ -1334,7 +1379,10 @@ fn gpu_wave_batch_subwave_chunking_masked_subset_and_pframe_oor() {
         .decode_sequence_to_u16_checked(device, queue, &prep_35)
         .unwrap();
     for i in 0..35 {
-        assert_eq!(gpu_35[i], cpu_35[i].pixels, "35-I-frame sub-wave mismatch on frame {i}");
+        assert_eq!(
+            gpu_35[i], cpu_35[i].pixels,
+            "35-I-frame sub-wave mismatch on frame {i}"
+        );
     }
 
     // 2. Masked static-hole P-frame sequence (`cur_mask` subset of `prev_mask`, exercising

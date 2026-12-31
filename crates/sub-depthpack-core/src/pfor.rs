@@ -34,7 +34,12 @@ fn has_avx2() -> bool {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
 #[cold]
 #[inline(never)]
 fn detect_avx2_slow(state: &core::sync::atomic::AtomicU8) -> bool {
@@ -165,7 +170,10 @@ fn choose_bit_width_scalar(block: &[u32], is_full_block: bool) -> (usize, usize,
     )
 ))]
 #[inline(always)]
-fn finish_full_block_from_bit_lens(bit_lens: &[u8; BLOCK_LEN], max_bits: usize) -> (usize, usize, u8) {
+fn finish_full_block_from_bit_lens(
+    bit_lens: &[u8; BLOCK_LEN],
+    max_bits: usize,
+) -> (usize, usize, u8) {
     let mut h0 = [0u8; MAX_BITS + 1];
     let mut h1 = [0u8; MAX_BITS + 1];
     let mut h2 = [0u8; MAX_BITS + 1];
@@ -244,22 +252,10 @@ fn choose_bit_width_sse2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
 
             for b in 0..max_bits {
                 let thresh = _mm_set1_epi8(((1u32 << b) - 1) as i8);
-                let s0 = _mm_add_epi8(
-                    _mm_cmpgt_epi8(p[0], thresh),
-                    _mm_cmpgt_epi8(p[1], thresh),
-                );
-                let s1 = _mm_add_epi8(
-                    _mm_cmpgt_epi8(p[2], thresh),
-                    _mm_cmpgt_epi8(p[3], thresh),
-                );
-                let s2 = _mm_add_epi8(
-                    _mm_cmpgt_epi8(p[4], thresh),
-                    _mm_cmpgt_epi8(p[5], thresh),
-                );
-                let s3 = _mm_add_epi8(
-                    _mm_cmpgt_epi8(p[6], thresh),
-                    _mm_cmpgt_epi8(p[7], thresh),
-                );
+                let s0 = _mm_add_epi8(_mm_cmpgt_epi8(p[0], thresh), _mm_cmpgt_epi8(p[1], thresh));
+                let s1 = _mm_add_epi8(_mm_cmpgt_epi8(p[2], thresh), _mm_cmpgt_epi8(p[3], thresh));
+                let s2 = _mm_add_epi8(_mm_cmpgt_epi8(p[4], thresh), _mm_cmpgt_epi8(p[5], thresh));
+                let s3 = _mm_add_epi8(_mm_cmpgt_epi8(p[6], thresh), _mm_cmpgt_epi8(p[7], thresh));
                 let neg = _mm_add_epi8(_mm_add_epi8(s0, s1), _mm_add_epi8(s2, s3));
                 let pos = _mm_sub_epi8(zero, neg);
                 let sad = _mm_sad_epu8(pos, zero);
@@ -282,18 +278,18 @@ fn choose_bit_width_sse2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
             let mut bit_lens = [0u8; BLOCK_LEN];
             for i in 0..8 {
                 let base = i * 16;
-                let e0 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(
-                    _mm_loadu_si128(ptr.add(base).cast()),
-                )));
-                let e1 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(
-                    _mm_loadu_si128(ptr.add(base + 4).cast()),
-                )));
-                let e2 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(
-                    _mm_loadu_si128(ptr.add(base + 8).cast()),
-                )));
-                let e3 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(
-                    _mm_loadu_si128(ptr.add(base + 12).cast()),
-                )));
+                let e0 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(_mm_loadu_si128(
+                    ptr.add(base).cast(),
+                ))));
+                let e1 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(_mm_loadu_si128(
+                    ptr.add(base + 4).cast(),
+                ))));
+                let e2 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(_mm_loadu_si128(
+                    ptr.add(base + 8).cast(),
+                ))));
+                let e3 = _mm_srli_epi32::<23>(_mm_castps_si128(_mm_cvtepi32_ps(_mm_loadu_si128(
+                    ptr.add(base + 12).cast(),
+                ))));
                 let packed = _mm_packus_epi16(_mm_packs_epi32(e0, e1), _mm_packs_epi32(e2, e3));
                 let bl = _mm_min_epu8(_mm_subs_epu8(packed, bias), cap);
                 _mm_storeu_si128(bit_lens.as_mut_ptr().add(base).cast(), bl);
@@ -399,7 +395,8 @@ unsafe fn choose_bit_width_avx2(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) 
             let e3 = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(
                 _mm256_loadu_si256(ptr.add(base + 24).cast()),
             )));
-            let packed = _mm256_packus_epi16(_mm256_packs_epi32(e0, e1), _mm256_packs_epi32(e2, e3));
+            let packed =
+                _mm256_packus_epi16(_mm256_packs_epi32(e0, e1), _mm256_packs_epi32(e2, e3));
             let bl = _mm256_min_epu8(_mm256_subs_epu8(packed, bias), cap);
             _mm256_storeu_si256(bit_lens.as_mut_ptr().add(base).cast(), bl);
         }
@@ -566,22 +563,14 @@ fn choose_bit_width_wasm(block: &[u32; BLOCK_LEN]) -> (usize, usize, u8) {
             for i in 0..8 {
                 let base = i * 16;
                 let e0 = u32x4_shr(f32x4_convert_i32x4(v128_load(ptr.add(base).cast())), 23);
-                let e1 = u32x4_shr(
-                    f32x4_convert_i32x4(v128_load(ptr.add(base + 4).cast())),
-                    23,
-                );
-                let e2 = u32x4_shr(
-                    f32x4_convert_i32x4(v128_load(ptr.add(base + 8).cast())),
-                    23,
-                );
+                let e1 = u32x4_shr(f32x4_convert_i32x4(v128_load(ptr.add(base + 4).cast())), 23);
+                let e2 = u32x4_shr(f32x4_convert_i32x4(v128_load(ptr.add(base + 8).cast())), 23);
                 let e3 = u32x4_shr(
                     f32x4_convert_i32x4(v128_load(ptr.add(base + 12).cast())),
                     23,
                 );
-                let packed = u8x16_narrow_i16x8(
-                    u16x8_narrow_i32x4(e0, e1),
-                    u16x8_narrow_i32x4(e2, e3),
-                );
+                let packed =
+                    u8x16_narrow_i16x8(u16x8_narrow_i32x4(e0, e1), u16x8_narrow_i32x4(e2, e3));
                 let bl = u8x16_min(u8x16_sub_sat(packed, bias), cap);
                 v128_store(bit_lens.as_mut_ptr().add(base).cast(), bl);
             }
@@ -772,74 +761,242 @@ fn unpack_bp128_scalar(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
 ))]
 macro_rules! unroll_32 {
     ($g:ident => $body:block) => {{
-        { const $g: usize = 0; $body }
-        { const $g: usize = 1; $body }
-        { const $g: usize = 2; $body }
-        { const $g: usize = 3; $body }
-        { const $g: usize = 4; $body }
-        { const $g: usize = 5; $body }
-        { const $g: usize = 6; $body }
-        { const $g: usize = 7; $body }
-        { const $g: usize = 8; $body }
-        { const $g: usize = 9; $body }
-        { const $g: usize = 10; $body }
-        { const $g: usize = 11; $body }
-        { const $g: usize = 12; $body }
-        { const $g: usize = 13; $body }
-        { const $g: usize = 14; $body }
-        { const $g: usize = 15; $body }
-        { const $g: usize = 16; $body }
-        { const $g: usize = 17; $body }
-        { const $g: usize = 18; $body }
-        { const $g: usize = 19; $body }
-        { const $g: usize = 20; $body }
-        { const $g: usize = 21; $body }
-        { const $g: usize = 22; $body }
-        { const $g: usize = 23; $body }
-        { const $g: usize = 24; $body }
-        { const $g: usize = 25; $body }
-        { const $g: usize = 26; $body }
-        { const $g: usize = 27; $body }
-        { const $g: usize = 28; $body }
-        { const $g: usize = 29; $body }
-        { const $g: usize = 30; $body }
-        { const $g: usize = 31; $body }
+        {
+            const $g: usize = 0;
+            $body
+        }
+        {
+            const $g: usize = 1;
+            $body
+        }
+        {
+            const $g: usize = 2;
+            $body
+        }
+        {
+            const $g: usize = 3;
+            $body
+        }
+        {
+            const $g: usize = 4;
+            $body
+        }
+        {
+            const $g: usize = 5;
+            $body
+        }
+        {
+            const $g: usize = 6;
+            $body
+        }
+        {
+            const $g: usize = 7;
+            $body
+        }
+        {
+            const $g: usize = 8;
+            $body
+        }
+        {
+            const $g: usize = 9;
+            $body
+        }
+        {
+            const $g: usize = 10;
+            $body
+        }
+        {
+            const $g: usize = 11;
+            $body
+        }
+        {
+            const $g: usize = 12;
+            $body
+        }
+        {
+            const $g: usize = 13;
+            $body
+        }
+        {
+            const $g: usize = 14;
+            $body
+        }
+        {
+            const $g: usize = 15;
+            $body
+        }
+        {
+            const $g: usize = 16;
+            $body
+        }
+        {
+            const $g: usize = 17;
+            $body
+        }
+        {
+            const $g: usize = 18;
+            $body
+        }
+        {
+            const $g: usize = 19;
+            $body
+        }
+        {
+            const $g: usize = 20;
+            $body
+        }
+        {
+            const $g: usize = 21;
+            $body
+        }
+        {
+            const $g: usize = 22;
+            $body
+        }
+        {
+            const $g: usize = 23;
+            $body
+        }
+        {
+            const $g: usize = 24;
+            $body
+        }
+        {
+            const $g: usize = 25;
+            $body
+        }
+        {
+            const $g: usize = 26;
+            $body
+        }
+        {
+            const $g: usize = 27;
+            $body
+        }
+        {
+            const $g: usize = 28;
+            $body
+        }
+        {
+            const $g: usize = 29;
+            $body
+        }
+        {
+            const $g: usize = 30;
+            $body
+        }
+        {
+            const $g: usize = 31;
+            $body
+        }
     }};
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! unroll_8 {
     ($j:ident => $body:block) => {{
-        { const $j: usize = 0; $body }
-        { const $j: usize = 1; $body }
-        { const $j: usize = 2; $body }
-        { const $j: usize = 3; $body }
-        { const $j: usize = 4; $body }
-        { const $j: usize = 5; $body }
-        { const $j: usize = 6; $body }
-        { const $j: usize = 7; $body }
+        {
+            const $j: usize = 0;
+            $body
+        }
+        {
+            const $j: usize = 1;
+            $body
+        }
+        {
+            const $j: usize = 2;
+            $body
+        }
+        {
+            const $j: usize = 3;
+            $body
+        }
+        {
+            const $j: usize = 4;
+            $body
+        }
+        {
+            const $j: usize = 5;
+            $body
+        }
+        {
+            const $j: usize = 6;
+            $body
+        }
+        {
+            const $j: usize = 7;
+            $body
+        }
     }};
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! unroll_16 {
     ($k:ident => $body:block) => {{
-        { const $k: usize = 0; $body }
-        { const $k: usize = 1; $body }
-        { const $k: usize = 2; $body }
-        { const $k: usize = 3; $body }
-        { const $k: usize = 4; $body }
-        { const $k: usize = 5; $body }
-        { const $k: usize = 6; $body }
-        { const $k: usize = 7; $body }
-        { const $k: usize = 8; $body }
-        { const $k: usize = 9; $body }
-        { const $k: usize = 10; $body }
-        { const $k: usize = 11; $body }
-        { const $k: usize = 12; $body }
-        { const $k: usize = 13; $body }
-        { const $k: usize = 14; $body }
-        { const $k: usize = 15; $body }
+        {
+            const $k: usize = 0;
+            $body
+        }
+        {
+            const $k: usize = 1;
+            $body
+        }
+        {
+            const $k: usize = 2;
+            $body
+        }
+        {
+            const $k: usize = 3;
+            $body
+        }
+        {
+            const $k: usize = 4;
+            $body
+        }
+        {
+            const $k: usize = 5;
+            $body
+        }
+        {
+            const $k: usize = 6;
+            $body
+        }
+        {
+            const $k: usize = 7;
+            $body
+        }
+        {
+            const $k: usize = 8;
+            $body
+        }
+        {
+            const $k: usize = 9;
+            $body
+        }
+        {
+            const $k: usize = 10;
+            $body
+        }
+        {
+            const $k: usize = 11;
+            $body
+        }
+        {
+            const $k: usize = 12;
+            $body
+        }
+        {
+            const $k: usize = 13;
+            $body
+        }
+        {
+            const $k: usize = 14;
+            $body
+        }
+        {
+            const $k: usize = 15;
+            $body
+        }
     }};
 }
 
@@ -980,7 +1137,12 @@ unsafe fn pack_bp128_avx2(vals: &[u32; BLOCK_LEN], b: usize, dst: *mut u8) {
 }
 
 /// x86_64 SSE2/AVX2 4-lane BP128 pack wrapper for parity tests (bit-exact with scalar).
-#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 fn pack_bp128(vals: &[u32; BLOCK_LEN], b: usize, out: &mut Vec<u8>) {
     if b == 0 {
         return;
@@ -1325,8 +1487,8 @@ unsafe fn unpack_bp128_i16_avx2(src: *const u8, b: usize, out: *mut i16) {
             let zero = _mm256_setzero_si256();
             let one16 = _mm256_set1_epi16(1);
             let deint = _mm256_setr_epi8(
-                0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
-                0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+                0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2,
+                3, 6, 7, 10, 11, 14, 15,
             );
             for j in 0..8usize {
                 let w = _mm256_loadu_si256(src.add(j * 32).cast());
@@ -1341,7 +1503,12 @@ unsafe fn unpack_bp128_i16_avx2(src: *const u8, b: usize, out: *mut i16) {
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 #[inline]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1356,7 +1523,12 @@ fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 #[inline]
 fn unpack_bp128_i32(src: &[u8], b: usize, out: &mut [i32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1543,7 +1715,12 @@ unsafe fn unpack_bp128_neon<const UNZIGZAG: bool>(src: *const u8, b: usize, out:
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "aarch64",
+    target_feature = "neon"
+))]
 #[inline]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -1724,7 +1901,12 @@ unsafe fn unpack_bp128_wasm<const UNZIGZAG: bool>(src: *const u8, b: usize, out:
     }
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
 #[inline]
 fn unpack_bp128(src: &[u8], b: usize, out: &mut [u32; BLOCK_LEN]) {
     debug_assert!(b <= MAX_BITS);
@@ -2161,7 +2343,9 @@ fn apply_exceptions(
             for (&idx_u8, &hi_u8) in indices.iter().zip(hi_slice.iter()) {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 patch_u32_slot(slot, hi_u8 as u32, b)?;
             }
         }
@@ -2169,7 +2353,9 @@ fn apply_exceptions(
             for (&idx_u8, hi_chunk) in indices.iter().zip(hi_slice.chunks_exact(2)) {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 let hi = u16::from_le_bytes([hi_chunk[0], hi_chunk[1]]) as u32;
                 patch_u32_slot(slot, hi, b)?;
             }
@@ -2178,7 +2364,9 @@ fn apply_exceptions(
             for (&idx_u8, hi_chunk) in indices.iter().zip(hi_slice.chunks_exact(3)) {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 let hi = u32::from_le_bytes([hi_chunk[0], hi_chunk[1], hi_chunk[2], 0]);
                 patch_u32_slot(slot, hi, b)?;
             }
@@ -2231,7 +2419,9 @@ fn apply_exceptions_i32_from(
             for (&idx_u8, &hi_u8) in indices[start_k..].iter().zip(hi_slice[start_k..].iter()) {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 patch_i32_slot(slot, hi_u8 as u32, b)?;
             }
         }
@@ -2242,7 +2432,9 @@ fn apply_exceptions_i32_from(
             {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 let hi = u16::from_le_bytes([hi_chunk[0], hi_chunk[1]]) as u32;
                 patch_i32_slot(slot, hi, b)?;
             }
@@ -2254,7 +2446,9 @@ fn apply_exceptions_i32_from(
             {
                 let slot = block_out
                     .get_mut(idx_u8 as usize)
-                    .ok_or(DepthError::CorruptStream("PFOR exception index out of range"))?;
+                    .ok_or(DepthError::CorruptStream(
+                        "PFOR exception index out of range",
+                    ))?;
                 let hi = u32::from_le_bytes([hi_chunk[0], hi_chunk[1], hi_chunk[2], 0]);
                 patch_i32_slot(slot, hi, b)?;
             }
@@ -2308,8 +2502,7 @@ fn apply_exceptions_i16(
             }
         }
         1 => {
-            for (k, (&idx_u8, hi_chunk)) in
-                indices.iter().zip(hi_slice.chunks_exact(2)).enumerate()
+            for (k, (&idx_u8, hi_chunk)) in indices.iter().zip(hi_slice.chunks_exact(2)).enumerate()
             {
                 let slot = &mut block_out[(idx_u8 & 0x7F) as usize];
                 let hi = u16::from_le_bytes([hi_chunk[0], hi_chunk[1]]) as u32;
@@ -2319,8 +2512,7 @@ fn apply_exceptions_i16(
             }
         }
         _ => {
-            for (k, (&idx_u8, hi_chunk)) in
-                indices.iter().zip(hi_slice.chunks_exact(3)).enumerate()
+            for (k, (&idx_u8, hi_chunk)) in indices.iter().zip(hi_slice.chunks_exact(3)).enumerate()
             {
                 let slot = &mut block_out[(idx_u8 & 0x7F) as usize];
                 let hi = u32::from_le_bytes([hi_chunk[0], hi_chunk[1], hi_chunk[2], 0]);
@@ -2333,7 +2525,12 @@ fn apply_exceptions_i16(
     Ok(None)
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn decode_full_blocks_u32_avx2(
@@ -2388,7 +2585,12 @@ unsafe fn decode_full_blocks_u32_avx2(
     Ok(())
 }
 
-#[cfg(all(test, feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 #[inline(never)]
 fn decode_full_blocks_u32_sse2(
     input: &[u8],
@@ -2620,8 +2822,10 @@ unsafe fn decode_full_blocks_i16_or_i32_avx2(
                     // Widen all blocks 0..=blk (including exceptions 0..first_wide_k) to i32.
                     widen_i16_to_i32_avx2(dst_i16_ptr, dst_i32_ptr, (blk + 1) * BLOCK_LEN);
                     let mut p_exc = exc_start_p;
-                    let block_slice32 =
-                        core::slice::from_raw_parts_mut(dst_i32_ptr.add(blk * BLOCK_LEN), BLOCK_LEN);
+                    let block_slice32 = core::slice::from_raw_parts_mut(
+                        dst_i32_ptr.add(blk * BLOCK_LEN),
+                        BLOCK_LEN,
+                    );
                     if let Err(e) = apply_exceptions_i32_from(
                         input,
                         &mut p_exc,
@@ -2791,10 +2995,10 @@ impl<'a> PforResidualDecoder<'a> {
             if self.input.len() - self.pos < packed_len {
                 return Err(DepthError::Truncated("PFOR packed block"));
             }
-            let slice_mut: &mut [u32; BLOCK_LEN] =
-                (&mut dst[blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
-                    .try_into()
-                    .unwrap();
+            let slice_mut: &mut [u32; BLOCK_LEN] = (&mut dst
+                [blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
+                .try_into()
+                .unwrap();
             unpack_bp128(&self.input[self.pos..self.pos + packed_len], b, slice_mut);
             self.pos += packed_len;
 
@@ -2826,7 +3030,12 @@ impl<'a> PforResidualDecoder<'a> {
                 return Err(DepthError::Truncated("PFOR packed tail block"));
             }
             let slice_mut = &mut dst[full_blocks * BLOCK_LEN..take];
-            unpack_tail(&self.input[self.pos..self.pos + packed_len], rem, b, slice_mut)?;
+            unpack_tail(
+                &self.input[self.pos..self.pos + packed_len],
+                rem,
+                b,
+                slice_mut,
+            )?;
             self.pos += packed_len;
 
             if has_exc {
@@ -2894,10 +3103,10 @@ impl<'a> PforResidualDecoder<'a> {
             if self.input.len() - self.pos < packed_len {
                 return Err(DepthError::Truncated("PFOR packed block"));
             }
-            let slice_mut: &mut [i32; BLOCK_LEN] =
-                (&mut dst[blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
-                    .try_into()
-                    .unwrap();
+            let slice_mut: &mut [i32; BLOCK_LEN] = (&mut dst
+                [blk * BLOCK_LEN..(blk + 1) * BLOCK_LEN])
+                .try_into()
+                .unwrap();
             unpack_bp128_i32(&self.input[self.pos..self.pos + packed_len], b, slice_mut);
             self.pos += packed_len;
 
@@ -2985,7 +3194,12 @@ impl<'a> PforResidualDecoder<'a> {
             } else {
                 // SAFETY: `dst_i32` has at least `full_elems` slots.
                 unsafe {
-                    decode_full_blocks_i32_sse2_ptr(self.input, &mut self.pos, i32_ptr, full_blocks)?;
+                    decode_full_blocks_i32_sse2_ptr(
+                        self.input,
+                        &mut self.pos,
+                        i32_ptr,
+                        full_blocks,
+                    )?;
                 }
                 false
             }
@@ -3144,11 +3358,7 @@ mod tests {
                     pack_bp128_sse2(&vals, b, sse2_bytes.as_mut_ptr());
                 }
                 unpack_bp128_sse2::<false>(sse2_bytes.as_ptr(), b, out_sse2.as_mut_ptr());
-                unpack_bp128_sse2::<true>(
-                    sse2_bytes.as_ptr(),
-                    b,
-                    out_sse2_i32.as_mut_ptr().cast(),
-                );
+                unpack_bp128_sse2::<true>(sse2_bytes.as_ptr(), b, out_sse2_i32.as_mut_ptr().cast());
             }
             assert_eq!(scalar_bytes, sse2_bytes, "SSE2 pack mismatch for b={b}");
 
@@ -3421,7 +3631,10 @@ mod tests {
                     }
                 }
                 PforChunk::I32(n) => {
-                    assert!(!has_avx2(), "AVX2 should stay in I16 for i16-fitting stream");
+                    assert!(
+                        !has_avx2(),
+                        "AVX2 should stay in I16 for i16-fitting stream"
+                    );
                     for slot in &b32[..n] {
                         got.push(unsafe { slot.assume_init() });
                     }

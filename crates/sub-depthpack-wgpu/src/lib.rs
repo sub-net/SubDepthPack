@@ -53,11 +53,15 @@ pub const HORIZ_RECONSTRUCT_WGSL: &str = include_str!("../shaders/horiz_reconstr
 /// WGSL compute shader source: direct-to-VRAM pinhole 3D point-cloud unprojector (`vec4<f32>`).
 pub const DEPTH_TO_POINTS_WGSL: &str = include_str!("../shaders/depth_to_points.wgsl");
 
+/// WGSL compute shader source: calibrated spinning LiDAR (`ALRI` v1) unprojector (`vec4<f32>`).
+pub const ALICE_UNPROJECT_WGSL: &str = include_str!("../shaders/alice_unproject.wgsl");
+
 /// All WGSL shader modules bundled in this crate (`(filename, source)`).
 pub const SHADER_MODULES: &[(&str, &str)] = &[
     ("bp128_unpack.wgsl", BP128_UNPACK_WGSL),
     ("horiz_reconstruct.wgsl", HORIZ_RECONSTRUCT_WGSL),
     ("depth_to_points.wgsl", DEPTH_TO_POINTS_WGSL),
+    ("alice_unproject.wgsl", ALICE_UNPROJECT_WGSL),
 ];
 
 const BLOCK_LEN: usize = 128;
@@ -163,13 +167,7 @@ pub struct PinholeIntrinsics {
 impl PinholeIntrinsics {
     /// Build pinhole intrinsics inheriting unit scaling and `zero_value` from a [`DepthSpec`].
     #[inline]
-    pub const fn from_depth_spec(
-        spec: &DepthSpec,
-        fx: f32,
-        fy: f32,
-        cx: f32,
-        cy: f32,
-    ) -> Self {
+    pub const fn from_depth_spec(spec: &DepthSpec, fx: f32, fy: f32, cx: f32, cy: f32) -> Self {
         Self {
             fx,
             fy,
@@ -502,7 +500,10 @@ fn extract_packed_low_bits(packed: &[u8], b: usize, idx: usize, is_full: bool) -
 /// Scan SIMD-PFOR block headers in `O(blocks)` without unpacking BP128 bit payloads,
 /// validating exception index uniqueness/bounds and 17-bit patched range (`<= 131_070`)
 /// so the GPU `bp128_unpack` shader is guaranteed data-race free and matches CPU rejection.
-fn scan_pfor_blocks(residual_slice: &[u8], valid_count: usize) -> Result<Vec<PforBlockDesc>, DepthError> {
+fn scan_pfor_blocks(
+    residual_slice: &[u8],
+    valid_count: usize,
+) -> Result<Vec<PforBlockDesc>, DepthError> {
     if valid_count == 0 {
         if !residual_slice.is_empty() {
             return Err(DepthError::CorruptStream(
@@ -522,11 +523,13 @@ fn scan_pfor_blocks(residual_slice: &[u8], valid_count: usize) -> Result<Vec<Pfo
         let is_full = blk < full_blocks;
         let elem_count = if is_full { BLOCK_LEN } else { rem };
 
-        let hdr = *residual_slice.get(pos).ok_or(DepthError::Truncated(if is_full {
-            "PFOR block header"
-        } else {
-            "PFOR tail block header"
-        }))?;
+        let hdr = *residual_slice
+            .get(pos)
+            .ok_or(DepthError::Truncated(if is_full {
+                "PFOR block header"
+            } else {
+                "PFOR tail block header"
+            }))?;
         pos += 1;
 
         let b = (hdr & 0x1F) as usize;
@@ -713,7 +716,9 @@ fn prepare_single_frame_from_slice(
     let pixel_count = width * height;
 
     if valid_count as usize > pixel_count {
-        return Err(DepthError::CorruptStream("valid_count exceeds width * height"));
+        return Err(DepthError::CorruptStream(
+            "valid_count exceeds width * height",
+        ));
     }
     if all_valid {
         if valid_count as usize != pixel_count || mask_len != 0 {
@@ -737,7 +742,9 @@ fn prepare_single_frame_from_slice(
             ));
         }
     } else if row_mode_len != 0 {
-        return Err(DepthError::CorruptStream("I-frame has nonzero row_mode_len"));
+        return Err(DepthError::CorruptStream(
+            "I-frame has nonzero row_mode_len",
+        ));
     }
 
     let mask_end = FRAME_HEADER_LEN
@@ -1918,16 +1925,21 @@ impl SdpGpuPipeline {
             (0, 0)
         };
 
-        let max_wg_dim = limits.max_compute_workgroups_per_dimension.min(MAX_WG_PER_DIM);
+        let max_wg_dim = limits
+            .max_compute_workgroups_per_dimension
+            .min(MAX_WG_PER_DIM);
         let max_wave_frames = wave_chunk_size(max_wg_dim);
         let max_blocks_dispatch = (max_wg_dim as u64) * (max_wg_dim as u64);
 
-        let out_usage =
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let out_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         let status_buf = create_empty_buffer(
             device,
             "sdp-seq-status",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             4,
         );
         let mut out_buffers: Vec<wgpu::Buffer> = Vec::with_capacity(frames.len());
@@ -2005,7 +2017,8 @@ impl SdpGpuPipeline {
                 let next_count = (local_idx + 1) as u64;
                 let next_res = sum_res_bytes.saturating_add(add_res);
                 let next_blocks = sum_blocks_count.saturating_add(add_blocks);
-                let next_blocks_bytes = next_blocks.saturating_mul(size_of::<PforBlockDesc>() as u64);
+                let next_blocks_bytes =
+                    next_blocks.saturating_mul(size_of::<PforBlockDesc>() as u64);
                 let next_payload = sum_payload_bytes.saturating_add(add_payload);
                 let next_mask = sum_mask_bytes.saturating_add(add_mask);
                 let next_meta = sum_row_meta_bytes.saturating_add(add_meta);
@@ -2064,8 +2077,7 @@ impl SdpGpuPipeline {
                 Vec::with_capacity(sum_blocks_count as usize);
             let mut batch_payload_words: Vec<u32> =
                 Vec::with_capacity((sum_payload_bytes / 4) as usize);
-            let mut batch_mask_words: Vec<u32> =
-                Vec::with_capacity((sum_mask_bytes / 4) as usize);
+            let mut batch_mask_words: Vec<u32> = Vec::with_capacity((sum_mask_bytes / 4) as usize);
             let mut batch_row_meta: Vec<GpuRowMeta> =
                 Vec::with_capacity((sum_row_meta_bytes / 16) as usize);
 
@@ -2180,8 +2192,7 @@ impl SdpGpuPipeline {
                     None => false,
                 };
                 let needs_seeds = frame_needs_seeds(f, prev_frame, all_temporal);
-                let write_f32_direct =
-                    matches!(format, GpuOutputFormat::MetricF32) && !has_dequant;
+                let write_f32_direct = matches!(format, GpuOutputFormat::MetricF32) && !has_dequant;
 
                 let mut h_flags = HORIZ_FLAG_WRITE_U16;
                 if f.is_p_frame {
@@ -2300,7 +2311,10 @@ impl SdpGpuPipeline {
                     _pad0: 0,
                     _pad1: 0,
                 };
-                Some((uniform_stage.push_bytes(bytemuck::bytes_of(&p)), (wg_x, wg_y)))
+                Some((
+                    uniform_stage.push_bytes(bytemuck::bytes_of(&p)),
+                    (wg_x, wg_y),
+                ))
             } else {
                 None
             };
@@ -2394,9 +2408,10 @@ impl SdpGpuPipeline {
                 for chunk in bucket.chunks(max_wave_frames) {
                     let kind = if !even_width {
                         ReconstructKind::OddAtomic
-                    } else if chunk.iter().all(|&li| {
-                        local_infos[li].all_temporal && slice_frames[li].all_valid
-                    }) {
+                    } else if chunk
+                        .iter()
+                        .all(|&li| local_infos[li].all_temporal && slice_frames[li].all_valid)
+                    {
                         ReconstructKind::AllTemporalEven
                     } else if chunk.iter().all(|&li| !slice_frames[li].is_p_frame) {
                         ReconstructKind::IntraEven
@@ -2528,11 +2543,8 @@ impl SdpGpuPipeline {
                     "sequence uniform payload exceeds device max_buffer_size",
                 ));
             }
-            let uniform_buf = uniform_stage.finish(
-                device,
-                "sdp-batch-uniforms",
-                wgpu::BufferUsages::UNIFORM,
-            );
+            let uniform_buf =
+                uniform_stage.finish(device, "sdp-batch-uniforms", wgpu::BufferUsages::UNIFORM);
 
             // 4. Create pre-built bind groups.
             let (bp128_bg, bp128_wg) = match (bp128_uniform, &bp_blocks_buf, &bp_payload_buf) {
@@ -2654,9 +2666,7 @@ impl SdpGpuPipeline {
                 let (uo, us) = pd.uniform_slice;
                 let src_bank = pd.src_bank;
                 let wg = pd.wg;
-                let dq_u16_target = dequant_u16_buf
-                    .as_ref()
-                    .unwrap_or(&self.dummy_rw_u32_buf);
+                let dq_u16_target = dequant_u16_buf.as_ref().unwrap_or(&self.dummy_rw_u32_buf);
                 let dq_f32_target = if matches!(format, GpuOutputFormat::MetricF32) {
                     f32_out_buf.as_ref().unwrap()
                 } else {
@@ -3022,7 +3032,9 @@ impl SdpGpuPipeline {
         let out_points = create_empty_buffer(
             device,
             "sdp-out-points-vec4",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             out_bytes,
         );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3082,7 +3094,9 @@ impl SdpGpuPipeline {
             .ok_or(GpuDecodeError::InvalidInput("f32 buffer size overflow"))?;
         let res_bytes = (frame.valid_count as u64)
             .checked_mul(4)
-            .ok_or(GpuDecodeError::InvalidInput("residuals buffer size overflow"))?
+            .ok_or(GpuDecodeError::InvalidInput(
+                "residuals buffer size overflow",
+            ))?
             .max(4);
         validate_storage_binding_size(device, u16_bytes)?;
         if matches!(format, GpuOutputFormat::MetricF32) {
@@ -3097,8 +3111,9 @@ impl SdpGpuPipeline {
             validate_storage_binding_size(device, mask_bytes)?;
         }
 
-        let out_usage =
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let out_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
 
         let residuals_buf = create_empty_buffer(
             device,
@@ -3109,7 +3124,9 @@ impl SdpGpuPipeline {
         let status_buf = create_empty_buffer(
             device,
             "sdp-frame-status",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             4,
         );
         let cur_mask_buf = if frame.all_valid {
@@ -3125,9 +3142,12 @@ impl SdpGpuPipeline {
         let out_u16_buf = create_empty_buffer(device, "sdp-out-u16", out_usage, u16_bytes);
         let out_f32_buf = match format {
             GpuOutputFormat::PackedU16 => None,
-            GpuOutputFormat::MetricF32 => {
-                Some(create_empty_buffer(device, "sdp-out-f32", out_usage, f32_bytes))
-            }
+            GpuOutputFormat::MetricF32 => Some(create_empty_buffer(
+                device,
+                "sdp-out-f32",
+                out_usage,
+                f32_bytes,
+            )),
         };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3193,7 +3213,9 @@ impl SdpGpuPipeline {
             .ok_or(GpuDecodeError::InvalidInput("u16 buffer size overflow"))?;
         let res_bytes = (frame.valid_count as u64)
             .checked_mul(4)
-            .ok_or(GpuDecodeError::InvalidInput("residuals buffer size overflow"))?
+            .ok_or(GpuDecodeError::InvalidInput(
+                "residuals buffer size overflow",
+            ))?
             .max(4);
         validate_storage_binding_size(device, u16_bytes)?;
         validate_storage_binding_size(device, res_bytes)?;
@@ -3205,8 +3227,9 @@ impl SdpGpuPipeline {
             validate_storage_binding_size(device, mask_bytes)?;
         }
 
-        let out_usage =
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let out_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         let residuals_buf = create_empty_buffer(
             device,
             "sdp-checked-residuals",
@@ -3216,7 +3239,9 @@ impl SdpGpuPipeline {
         let status_buf = create_empty_buffer(
             device,
             "sdp-checked-status",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             4,
         );
         let cur_mask_buf = if frame.all_valid {
@@ -3337,13 +3362,19 @@ impl SdpGpuPipeline {
             return Ok(Vec::new());
         }
         let pixel_count = frames[0].spec.validate()?;
-        let frame_bytes = (pixel_count as u64)
-            .div_ceil(2)
-            .checked_mul(4)
-            .ok_or(GpuDecodeError::InvalidInput("batched readback frame size overflow"))?;
-        let total_bytes = frame_bytes
-            .checked_mul(frames.len() as u64)
-            .ok_or(GpuDecodeError::InvalidInput("batched readback size overflow"))?;
+        let frame_bytes =
+            (pixel_count as u64)
+                .div_ceil(2)
+                .checked_mul(4)
+                .ok_or(GpuDecodeError::InvalidInput(
+                    "batched readback frame size overflow",
+                ))?;
+        let total_bytes =
+            frame_bytes
+                .checked_mul(frames.len() as u64)
+                .ok_or(GpuDecodeError::InvalidInput(
+                    "batched readback size overflow",
+                ))?;
         if total_bytes > device.limits().max_buffer_size {
             return Err(GpuDecodeError::InvalidInput(
                 "batched readback exceeds device max_buffer_size",
@@ -3498,9 +3529,9 @@ pub fn readback_u16_buffer(
     pixel_count: usize,
 ) -> Result<Vec<u16>, GpuDecodeError> {
     let words = (pixel_count as u64).div_ceil(2);
-    let byte_len = words
-        .checked_mul(4)
-        .ok_or(GpuDecodeError::InvalidInput("readback u16 byte length overflow"))?;
+    let byte_len = words.checked_mul(4).ok_or(GpuDecodeError::InvalidInput(
+        "readback u16 byte length overflow",
+    ))?;
     if byte_len == 0 {
         return Ok(Vec::new());
     }
@@ -3559,15 +3590,18 @@ pub fn readback_u16_buffers(
         return Ok(Vec::new());
     }
     let words = (pixel_count_per_frame as u64).div_ceil(2);
-    let frame_bytes = words
-        .checked_mul(4)
-        .ok_or(GpuDecodeError::InvalidInput("batched readback frame size overflow"))?;
+    let frame_bytes = words.checked_mul(4).ok_or(GpuDecodeError::InvalidInput(
+        "batched readback frame size overflow",
+    ))?;
     if frame_bytes == 0 {
         return Ok(vec![Vec::new(); buffers.len()]);
     }
-    let total_bytes = frame_bytes
-        .checked_mul(buffers.len() as u64)
-        .ok_or(GpuDecodeError::InvalidInput("batched readback size overflow"))?;
+    let total_bytes =
+        frame_bytes
+            .checked_mul(buffers.len() as u64)
+            .ok_or(GpuDecodeError::InvalidInput(
+                "batched readback size overflow",
+            ))?;
     if total_bytes > device.limits().max_buffer_size {
         return Err(GpuDecodeError::InvalidInput(
             "batched readback exceeds device max_buffer_size",
@@ -3630,7 +3664,9 @@ pub fn readback_f32_buffer(
 ) -> Result<Vec<f32>, GpuDecodeError> {
     let byte_len = (pixel_count as u64)
         .checked_mul(4)
-        .ok_or(GpuDecodeError::InvalidInput("readback f32 byte length overflow"))?;
+        .ok_or(GpuDecodeError::InvalidInput(
+            "readback f32 byte length overflow",
+        ))?;
     if byte_len == 0 {
         return Ok(Vec::new());
     }
@@ -3771,8 +3807,14 @@ mod tests {
 
         // Invalid / zero pixel emits exact (0, 0, 0, 0).
         assert_eq!(intr.unproject_u16_pixel(100, 100, 0), [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(intr.unproject_f32_pixel(100, 100, 0.0), [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(intr.unproject_f32_pixel(100, 100, f32::NAN), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            intr.unproject_f32_pixel(100, 100, 0.0),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            intr.unproject_f32_pixel(100, 100, f32::NAN),
+            [0.0, 0.0, 0.0, 0.0]
+        );
 
         // Validation catches degenerate intrinsics.
         let mut bad = intr;

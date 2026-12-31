@@ -536,7 +536,9 @@ fn read_varint_slice_slow(rest: &mut &[u8], b0: u8) -> Result<u32, DepthError> {
         };
         *rest = tail;
         if shift >= 28 && (b >> (32 - shift)) != 0 {
-            return Err(DepthError::CorruptStream("zero-bitmask RLE varint overflow"));
+            return Err(DepthError::CorruptStream(
+                "zero-bitmask RLE varint overflow",
+            ));
         }
         val |= ((b & 0x7F) as u32) << shift;
         if (b & 0x80) == 0 {
@@ -544,7 +546,9 @@ fn read_varint_slice_slow(rest: &mut &[u8], b0: u8) -> Result<u32, DepthError> {
         }
         shift += 7;
         if shift >= 35 {
-            return Err(DepthError::CorruptStream("zero-bitmask RLE varint too long"));
+            return Err(DepthError::CorruptStream(
+                "zero-bitmask RLE varint too long",
+            ));
         }
     }
 }
@@ -1013,7 +1017,9 @@ pub(crate) fn decompress_zero_mask_into(
         }
         MASK_RAW => {
             if encoded.len() != 1 + byte_len {
-                return Err(DepthError::CorruptStream("raw zero-bitmask length mismatch"));
+                return Err(DepthError::CorruptStream(
+                    "raw zero-bitmask length mismatch",
+                ));
             }
             dst.clear();
             dst.extend_from_slice(&encoded[1..]);
@@ -1274,7 +1280,9 @@ fn verify_mask_tail_and_count(
     }
     let valid = count_mask_ones(mask);
     if valid != expected_valid {
-        return Err(DepthError::CorruptStream("zero-bitmask valid_count mismatch"));
+        return Err(DepthError::CorruptStream(
+            "zero-bitmask valid_count mismatch",
+        ));
     }
     Ok(())
 }
@@ -1343,7 +1351,10 @@ mod tests {
 
                 let expected = extract_zero_mask_scalar(&pixels, zero_value);
                 let actual = extract_zero_mask(&pixels, zero_value);
-                assert_eq!(actual, expected, "dispatch mismatch len={len} zv={zero_value}");
+                assert_eq!(
+                    actual, expected,
+                    "dispatch mismatch len={len} zv={zero_value}"
+                );
                 assert_eq!(
                     count_mask_ones(&actual.0),
                     expected.1,
@@ -1403,7 +1414,10 @@ mod tests {
                 for b in bit_pos..bit_pos + run {
                     ref_mask[b >> 3] |= 1u8 << (b & 7);
                 }
-                assert_eq!(fast, ref_mask, "MaskWordAcc mismatch pos={bit_pos} run={run}");
+                assert_eq!(
+                    fast, ref_mask,
+                    "MaskWordAcc mismatch pos={bit_pos} run={run}"
+                );
             }
         }
         // Also test non-8-byte-multiple mask lengths (tail-byte path).
@@ -1449,14 +1463,20 @@ mod tests {
         let (mask, valid) = extract_zero_mask(&pixels, 0);
         compress_zero_mask(&mask, pixels.len(), valid, true, &mut enc);
         assert_eq!(enc[0], MASK_BIT_RLE, "compact RLE should skip rANS");
-        assert_eq!(decompress_zero_mask(&enc, pixels.len(), valid).unwrap(), mask);
+        assert_eq!(
+            decompress_zero_mask(&enc, pixels.len(), valid).unwrap(),
+            mask
+        );
 
         // Alternating bits force RLE early-abort and fall back to MASK_RAW.
         let alt: Vec<u16> = (0..1031).map(|i| (i & 1) as u16).collect();
         let (alt_mask, alt_valid) = extract_zero_mask(&alt, 0);
         compress_zero_mask(&alt_mask, alt.len(), alt_valid, false, &mut enc);
         assert_eq!(enc[0], MASK_RAW);
-        assert_eq!(decompress_zero_mask(&enc, alt.len(), alt_valid).unwrap(), alt_mask);
+        assert_eq!(
+            decompress_zero_mask(&enc, alt.len(), alt_valid).unwrap(),
+            alt_mask
+        );
 
         // Explicit mode 3 (MASK_RANS_BYTES) decode compatibility.
         let mut rans_enc = vec![MASK_RANS_BYTES];
@@ -1518,23 +1538,33 @@ mod tests {
         // Error checks on both dense (clear_zeros) and sparse (MaskWordAcc) paths:
         for &(expected_valid, pixel_count) in &[(90u32, 100usize), (10u32, 100usize)] {
             // Zero-length run
-            assert!(decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 0, 99], pixel_count, expected_valid).is_err());
+            assert!(decompress_zero_mask(
+                &[MASK_BIT_RLE, 0, 1, 0, 99],
+                pixel_count,
+                expected_valid
+            )
+            .is_err());
             // Overlong zero varint in 2-byte fast continuation (`zrun=1, orun=[0x80, 0x00]`)
-            assert!(
-                decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 0x80, 0x00, 99], pixel_count, expected_valid)
-                    .is_err()
-            );
+            assert!(decompress_zero_mask(
+                &[MASK_BIT_RLE, 0, 1, 0x80, 0x00, 99],
+                pixel_count,
+                expected_valid
+            )
+            .is_err());
             // Trailing bytes after exact pixel_count
             assert!(
-                decompress_zero_mask(&[MASK_BIT_RLE, 0, 100, 1], pixel_count, expected_valid).is_err()
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 100, 1], pixel_count, expected_valid)
+                    .is_err()
             );
             // Run exceeds pixel_count
             assert!(
-                decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 100], pixel_count, expected_valid).is_err()
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 1, 100], pixel_count, expected_valid)
+                    .is_err()
             );
             // Valid count mismatch
             assert!(
-                decompress_zero_mask(&[MASK_BIT_RLE, 0, 50, 50], pixel_count, expected_valid).is_err()
+                decompress_zero_mask(&[MASK_BIT_RLE, 0, 50, 50], pixel_count, expected_valid)
+                    .is_err()
             );
         }
     }

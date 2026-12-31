@@ -1,11 +1,12 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use sub_depthpack_wgpu::{
-    BP128_UNPACK_WGSL, DEPTH_TO_POINTS_WGSL, HORIZ_RECONSTRUCT_WGSL, SHADER_MODULES,
+    ALICE_UNPROJECT_WGSL, BP128_UNPACK_WGSL, DEPTH_TO_POINTS_WGSL, HORIZ_RECONSTRUCT_WGSL,
+    SHADER_MODULES,
 };
 
 #[test]
 fn all_wgsl_modules_parse_and_validate_with_full_and_baseline_capabilities() {
-    assert_eq!(SHADER_MODULES.len(), 3);
+    assert_eq!(SHADER_MODULES.len(), 4);
     assert!(
         SHADER_MODULES
             .iter()
@@ -24,6 +25,12 @@ fn all_wgsl_modules_parse_and_validate_with_full_and_baseline_capabilities() {
             .any(|&(name, src)| name == "depth_to_points.wgsl" && src == DEPTH_TO_POINTS_WGSL),
         "SHADER_MODULES must include depth_to_points.wgsl"
     );
+    assert!(
+        SHADER_MODULES
+            .iter()
+            .any(|&(name, src)| name == "alice_unproject.wgsl" && src == ALICE_UNPROJECT_WGSL),
+        "SHADER_MODULES must include alice_unproject.wgsl"
+    );
 
     for &(cap_label, caps) in &[
         ("baseline", Capabilities::empty()),
@@ -32,10 +39,7 @@ fn all_wgsl_modules_parse_and_validate_with_full_and_baseline_capabilities() {
         let mut validator = Validator::new(ValidationFlags::all(), caps);
         for &(name, src) in SHADER_MODULES {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|err| {
-                panic!(
-                    "WGSL parse failed for {name}:\n{}",
-                    err.emit_to_string(src)
-                )
+                panic!("WGSL parse failed for {name}:\n{}", err.emit_to_string(src))
             });
             let info = validator.validate(&module).unwrap_or_else(|err| {
                 panic!(

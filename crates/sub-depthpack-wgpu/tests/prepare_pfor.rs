@@ -126,7 +126,10 @@ fn prepare_pfor_frame_validates_blocks_exceptions_masks_and_non_mult_128_widths(
         sum_elems += blk.elem_count();
     }
     assert_eq!(sum_elems, expected_valid);
-    assert!(saw_exc, "expected at least one PFOR block with patched exceptions");
+    assert!(
+        saw_exc,
+        "expected at least one PFOR block with patched exceptions"
+    );
     if expected_valid % 128 != 0 {
         assert!(saw_tail, "expected trailing partial PFOR block");
     }
@@ -190,7 +193,10 @@ fn prepare_pfor_sequence_handles_ip_frames_and_rejects_med2d_or_rans() {
     );
 
     // Out-of-range frame index rejected cleanly.
-    assert_eq!(prepare_pfor_frame(&sdp, 4), Err(DepthError::FrameOutOfRange));
+    assert_eq!(
+        prepare_pfor_frame(&sdp, 4),
+        Err(DepthError::FrameOutOfRange)
+    );
 
     // MED_2D stream rejected with InvalidArgument.
     let sdp_med = encode_frame(
@@ -271,7 +277,9 @@ fn prepare_pfor_rejects_duplicate_oob_and_overflow_exceptions() {
     let sdp_oob_tail = build_raw_single_frame_sdp(4, 1, FLAG_ALL_VALID, 4, &[], &oob_tail_res);
     assert_eq!(
         prepare_pfor_frame(&sdp_oob_tail, 0),
-        Err(DepthError::CorruptStream("PFOR exception index out of range"))
+        Err(DepthError::CorruptStream(
+            "PFOR exception index out of range"
+        ))
     );
 
     // 3. Out-of-range exception index (`idx = 128 >= 128`) in a full BP128 block (b=0).
@@ -279,7 +287,9 @@ fn prepare_pfor_rejects_duplicate_oob_and_overflow_exceptions() {
     let sdp_oob_full = build_raw_single_frame_sdp(128, 1, FLAG_ALL_VALID, 128, &[], &oob_full_res);
     assert_eq!(
         prepare_pfor_frame(&sdp_oob_full, 0),
-        Err(DepthError::CorruptStream("PFOR exception index out of range"))
+        Err(DepthError::CorruptStream(
+            "PFOR exception index out of range"
+        ))
     );
 
     // 4. Patched value > 131_070 via `hi << b > 131_070` (b=1, fmt=2 (3B), hi=65536 -> 131_072).

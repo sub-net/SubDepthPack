@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "alice-lri")]
+pub mod alice_lri;
 mod codec;
 mod crc32c;
 mod mask;
@@ -20,6 +22,15 @@ mod predict;
 mod rans;
 mod types;
 
+#[cfg(feature = "alice-lri")]
+pub use alice_lri::{
+    decode_alri_frame, encode_alri, estimate_intrinsics, extract_sdp1_slice, project_frame,
+    read_alri_header, unproject_frame, AliceLriConfig, AliceLriModel, AlriHeader, BeamIntrinsics,
+    FidelityMode, ProjectedRangeFrame, ALRI_CALIB_ENTRY_LEN, ALRI_FLAG_HAS_COLLISIONS,
+    ALRI_FLAG_HAS_DROPPED_PTS, ALRI_FLAG_HAS_RESIDUALS, ALRI_HEADER_LEN, ALRI_MAGIC, ALRI_VERSION,
+    BEAM_FLAG_ESTIMATED_FALLBACK, MAX_AZIMUTH_COLS, MAX_BEAMS, MAX_COLLISION_POINTS,
+    MIN_POINTS_FOR_HORIZ_FIT,
+};
 pub use codec::{
     decode_all, decode_all_into, decode_frame, decode_frame_into, encode_frame, encode_sequence,
     read_frame_index, read_header, DecodedFrameMeta,
@@ -40,7 +51,9 @@ mod tests {
     use super::*;
 
     fn lcg(seed: &mut u64) -> u32 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*seed >> 32) as u32
     }
 
@@ -50,10 +63,15 @@ mod tests {
             ("1x1_zero", 1, 1, vec![0]),
             ("1x1_max", 1, 1, vec![u16::MAX]),
             ("all_zero_7x5", 7, 5, vec![0; 35]),
-            ("all_valid_edge_vals", 8, 2, vec![
-                1, 2, 32767, 32768, 65534, 65535, 1, 65535,
-                65535, 1, 32768, 32767, 2, 1, 65534, 3,
-            ]),
+            (
+                "all_valid_edge_vals",
+                8,
+                2,
+                vec![
+                    1, 2, 32767, 32768, 65534, 65535, 1, 65535, 65535, 1, 32768, 32767, 2, 1,
+                    65534, 3,
+                ],
+            ),
             ("non_mult_128_137x19", 137, 19, {
                 let mut s = 0x1234_5678u64;
                 let mut v = Vec::with_capacity(137 * 19);
@@ -87,10 +105,12 @@ mod tests {
                         quant_step: 1,
                         keyframe_interval: 1,
                     };
-                    let sdp = encode_frame(&spec, pixels, &opts)
-                        .unwrap_or_else(|e| panic!("encode failed for {name} {pred:?}/{backend:?}: {e}"));
-                    let decoded = decode_frame(&sdp, 0)
-                        .unwrap_or_else(|e| panic!("decode failed for {name} {pred:?}/{backend:?}: {e}"));
+                    let sdp = encode_frame(&spec, pixels, &opts).unwrap_or_else(|e| {
+                        panic!("encode failed for {name} {pred:?}/{backend:?}: {e}")
+                    });
+                    let decoded = decode_frame(&sdp, 0).unwrap_or_else(|e| {
+                        panic!("decode failed for {name} {pred:?}/{backend:?}: {e}")
+                    });
                     assert_eq!(
                         decoded.pixels, *pixels,
                         "mismatch for {name} {pred:?}/{backend:?}"
@@ -395,7 +415,11 @@ mod tests {
                     assert_eq!(meta.valid_count, expected.valid_count);
                     assert_eq!(meta.quant_step, expected.quant_step);
                     assert_eq!(buf, expected.pixels);
-                    assert_eq!(buf.as_ptr(), orig_ptr, "expected buffer reuse without realloc");
+                    assert_eq!(
+                        buf.as_ptr(),
+                        orig_ptr,
+                        "expected buffer reuse without realloc"
+                    );
                     assert_eq!(buf.capacity(), orig_cap);
                 }
 
@@ -464,7 +488,10 @@ mod tests {
                     assert_eq!(m.uses_recoil_rans, exp.uses_recoil_rans);
                     assert_eq!(m.valid_count, exp.valid_count);
                     assert_eq!(m.quant_step, exp.quant_step);
-                    assert_eq!(dst[i], exp.pixels, "cold decode_all_into mismatch frame {i}");
+                    assert_eq!(
+                        dst[i], exp.pixels,
+                        "cold decode_all_into mismatch frame {i}"
+                    );
                 }
 
                 // 2. Second call reuses every inner Vec<u16> allocation in place (pointer-stable).
@@ -480,7 +507,10 @@ mod tests {
                 for (i, (&(ptr, cap), exp)) in orig_ptrs.iter().zip(expected.iter()).enumerate() {
                     assert_eq!(dst[i].as_ptr(), ptr, "frame {i} buffer reallocated");
                     assert_eq!(dst[i].capacity(), cap, "frame {i} capacity changed");
-                    assert_eq!(dst[i], exp.pixels, "reused decode_all_into mismatch frame {i}");
+                    assert_eq!(
+                        dst[i], exp.pixels,
+                        "reused decode_all_into mismatch frame {i}"
+                    );
                 }
 
                 // 3. Shorter sequence reuses prefix buffers and truncates trailing frames.
@@ -490,7 +520,11 @@ mod tests {
                 assert_eq!(metas_short.len(), 2);
                 assert_eq!(dst.len(), 2);
                 for i in 0..2 {
-                    assert_eq!(dst[i].as_ptr(), orig_ptrs[i].0, "short prefix {i} reallocated");
+                    assert_eq!(
+                        dst[i].as_ptr(),
+                        orig_ptrs[i].0,
+                        "short prefix {i} reallocated"
+                    );
                     assert_eq!(dst[i], expected_short[i].pixels);
                 }
 
