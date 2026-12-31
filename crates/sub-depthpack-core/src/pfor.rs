@@ -46,8 +46,11 @@ fn detect_avx2_slow(state: &core::sync::atomic::AtomicU8) -> bool {
         _xgetbv(0)
     }
 
-    // SAFETY: CPUID is always available on x86_64; `_xgetbv(0)` is only called after
-    // verifying CPUID.1:ECX.OSXSAVE (bit 27) and AVX (bit 28).
+    #[cfg(target_env = "sgx")]
+    let supported = false;
+    #[cfg(not(target_env = "sgx"))]
+    // SAFETY: CPUID is always available on x86_64 (outside SGX); `_xgetbv(0)` is only called
+    // after verifying CPUID.1:ECX.OSXSAVE (bit 27) and AVX (bit 28).
     let supported = unsafe {
         let max_leaf = __cpuid(0).eax;
         if max_leaf < 7 {

@@ -33,31 +33,34 @@ mod x86_caps {
     #[cold]
     fn detect() -> u8 {
         let mut caps = INIT_BIT;
-        // SAFETY: CPUID is always available on x86_64 (`unsafe` kept for Rust 1.87–1.89 MSRV).
-        #[allow(unused_unsafe)]
-        let max_leaf = unsafe { __cpuid(0) }.eax;
-        if max_leaf >= 1 {
-            // SAFETY: `max_leaf >= 1` verified above.
+        #[cfg(not(target_env = "sgx"))]
+        {
+            // SAFETY: CPUID is always available on x86_64 outside SGX (`unsafe` kept for Rust 1.87–1.89 MSRV).
             #[allow(unused_unsafe)]
-            let leaf1 = unsafe { __cpuid(1) };
-            // ECX bit 23 = POPCNT
-            if (leaf1.ecx & (1 << 23)) != 0 {
-                caps |= POPCNT_BIT;
-            }
-            // OSXSAVE (ECX bit 27) + AVX (ECX bit 28) required before XGETBV & AVX2.
-            let has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
-            let has_avx = (leaf1.ecx & (1 << 28)) != 0;
-            if has_osxsave && has_avx && max_leaf >= 7 {
-                // SAFETY: OSXSAVE is set, so XGETBV is valid and will not #UD.
-                let xcr0 = unsafe { read_xcr0() };
-                // XCR0[2:1] == 0b11 verifies OS saves both XMM and YMM state.
-                if (xcr0 & 0x6) == 0x6 {
-                    // SAFETY: `max_leaf >= 7` verified above.
-                    #[allow(unused_unsafe)]
-                    let leaf7 = unsafe { __cpuid_count(7, 0) };
-                    // EBX bit 5 = AVX2
-                    if (leaf7.ebx & (1 << 5)) != 0 {
-                        caps |= AVX2_BIT;
+            let max_leaf = unsafe { __cpuid(0) }.eax;
+            if max_leaf >= 1 {
+                // SAFETY: `max_leaf >= 1` verified above.
+                #[allow(unused_unsafe)]
+                let leaf1 = unsafe { __cpuid(1) };
+                // ECX bit 23 = POPCNT
+                if (leaf1.ecx & (1 << 23)) != 0 {
+                    caps |= POPCNT_BIT;
+                }
+                // OSXSAVE (ECX bit 27) + AVX (ECX bit 28) required before XGETBV & AVX2.
+                let has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
+                let has_avx = (leaf1.ecx & (1 << 28)) != 0;
+                if has_osxsave && has_avx && max_leaf >= 7 {
+                    // SAFETY: OSXSAVE is set, so XGETBV is valid and will not #UD.
+                    let xcr0 = unsafe { read_xcr0() };
+                    // XCR0[2:1] == 0b11 verifies OS saves both XMM and YMM state.
+                    if (xcr0 & 0x6) == 0x6 {
+                        // SAFETY: `max_leaf >= 7` verified above.
+                        #[allow(unused_unsafe)]
+                        let leaf7 = unsafe { __cpuid_count(7, 0) };
+                        // EBX bit 5 = AVX2
+                        if (leaf7.ebx & (1 << 5)) != 0 {
+                            caps |= AVX2_BIT;
+                        }
                     }
                 }
             }

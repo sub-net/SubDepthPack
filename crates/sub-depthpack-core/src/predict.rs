@@ -1106,6 +1106,9 @@ mod simd_x86 {
     #[cold]
     #[inline(never)]
     fn detect_avx2() -> bool {
+        #[cfg(target_env = "sgx")]
+        let ok = false;
+        #[cfg(not(target_env = "sgx"))]
         let ok = unsafe {
             let max_leaf = __cpuid(0).eax;
             if max_leaf < 7 {
@@ -1177,15 +1180,17 @@ mod simd_x86 {
         }
     }
 
+    /// # Safety
+    /// Caller must verify AVX2 support (`has_avx2()`).
     #[inline]
-    pub(super) fn horiz_prefix_sum_u16_i16(
+    pub(super) unsafe fn horiz_prefix_sum_u16_i16(
         res: &[i16],
         dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
         debug_assert!(has_avx2());
-        unsafe { horiz_prefix_sum_u16_i16_avx2(res, dst, left, oor) };
+        horiz_prefix_sum_u16_i16_avx2(res, dst, left, oor);
     }
 
     #[target_feature(enable = "avx2")]
@@ -1448,15 +1453,17 @@ mod simd_x86 {
         }
     }
 
+    /// # Safety
+    /// Caller must verify AVX2 support (`has_avx2()`).
     #[inline]
-    pub(super) fn temporal_add_u16_i16(
+    pub(super) unsafe fn temporal_add_u16_i16(
         prev: &[u16],
         res: &[i16],
         dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         debug_assert!(has_avx2());
-        unsafe { temporal_add_u16_i16_avx2(prev, res, dst, oor) };
+        temporal_add_u16_i16_avx2(prev, res, dst, oor);
     }
 
     #[target_feature(enable = "avx2")]
@@ -7150,7 +7157,11 @@ fn horiz_prefix_sum_row_stream(
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             ResidualChunk::I16(res16) => {
                 let len = res16.len();
-                simd_arch::horiz_prefix_sum_u16_i16(res16, &mut dst[off..off + len], left, oor);
+                // SAFETY: `ResidualChunk::I16` is only produced by `decode_chunk_i16_or_i32`
+                // after verifying `has_avx2()`.
+                unsafe {
+                    simd_arch::horiz_prefix_sum_u16_i16(res16, &mut dst[off..off + len], left, oor);
+                }
                 off += len;
             }
             ResidualChunk::I32(res) => {
@@ -7214,12 +7225,16 @@ fn temporal_add_row_stream(
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             ResidualChunk::I16(res16) => {
                 let len = res16.len();
-                simd_arch::temporal_add_u16_i16(
-                    &prev[off..off + len],
-                    res16,
-                    &mut dst[off..off + len],
-                    oor,
-                );
+                // SAFETY: `ResidualChunk::I16` is only produced by `decode_chunk_i16_or_i32`
+                // after verifying `has_avx2()`.
+                unsafe {
+                    simd_arch::temporal_add_u16_i16(
+                        &prev[off..off + len],
+                        res16,
+                        &mut dst[off..off + len],
+                        oor,
+                    );
+                }
                 off += len;
             }
             ResidualChunk::I32(res) => {

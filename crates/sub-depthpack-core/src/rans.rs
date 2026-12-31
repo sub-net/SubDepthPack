@@ -2394,6 +2394,9 @@ mod bmi2_x86 {
     #[cold]
     #[inline(never)]
     fn detect_bmi2() -> bool {
+        #[cfg(target_env = "sgx")]
+        let ok = false;
+        #[cfg(not(target_env = "sgx"))]
         #[allow(unused_unsafe)]
         let ok = unsafe {
             let max_leaf = __cpuid(0).eax;

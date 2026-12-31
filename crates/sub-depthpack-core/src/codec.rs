@@ -809,8 +809,13 @@ pub fn decode_frame_into(
     dst: &mut Vec<u16>,
 ) -> Result<DecodedFrameMeta, DepthError> {
     if dst.is_empty() {
-        let (meta, _) = decode_frame_parts(sdp, frame_idx, Some(dst))?;
-        return Ok(meta);
+        return match decode_frame_parts(sdp, frame_idx, Some(dst)) {
+            Ok((meta, _)) => Ok(meta),
+            Err(err) => {
+                dst.clear();
+                Err(err)
+            }
+        };
     }
     let (meta, pixels) = decode_frame_parts(sdp, frame_idx, None)?;
     if dst.capacity() >= pixels.len() {
@@ -1287,5 +1292,48 @@ mod tests {
             decode_frame_into(&sdp, 1, &mut single).unwrap();
             assert_eq!(single, f1);
         }
+    }
+
+    #[test]
+    fn decode_frame_into_leaves_empty_dst_empty_on_trailing_residual_byte() {
+        // 1x1 all-valid PFOR I-frame with an extra trailing residual byte so reconstruction
+        // writes pixels before `cursor.finish()` rejects trailing bytes.
+        let spec = DepthSpec::new(1, 1);
+        let opts = EncodeOptions {
+            predictor: Predictor::HorizDelta,
+            backend: EntropyBackend::SimdPfor,
+            quant_step: 1,
+            keyframe_interval: 1,
+        };
+        let mut sdp = encode_frame(&spec, &[1u16], &opts).unwrap();
+        let payload_start = HEADER_LEN + FRAME_INDEX_ENTRY_LEN;
+        sdp.push(0x00);
+
+        let new_total_payload = (sdp.len() - payload_start) as u64;
+        let new_frame_len = new_total_payload as u32;
+        sdp[36..44].copy_from_slice(&new_total_payload.to_le_bytes());
+        patch_header_crc(&mut sdp);
+        sdp[HEADER_LEN + 8..HEADER_LEN + 12].copy_from_slice(&new_frame_len.to_le_bytes());
+        let res_len_off = payload_start + 13;
+        let old_res_len = u32::from_le_bytes(sdp[res_len_off..res_len_off + 4].try_into().unwrap());
+        sdp[res_len_off..res_len_off + 4].copy_from_slice(&(old_res_len + 1).to_le_bytes());
+
+        // Cold empty dst must stay empty on error.
+        let mut cold = Vec::new();
+        assert!(matches!(
+            decode_frame_into(&sdp, 0, &mut cold),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(cold.is_empty(), "cold empty dst must stay empty on error");
+
+        // Pre-reserved empty dst must also stay empty (and keep its capacity) on error.
+        let mut pre = Vec::with_capacity(16);
+        let cap = pre.capacity();
+        assert!(matches!(
+            decode_frame_into(&sdp, 0, &mut pre),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert!(pre.is_empty(), "pre-reserved empty dst must stay empty on error");
+        assert_eq!(pre.capacity(), cap);
     }
 }

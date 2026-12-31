@@ -1209,6 +1209,30 @@ pub struct SdpGpuPipeline {
     dummy_rw_f32_buf: wgpu::Buffer,
 }
 
+fn validate_pipeline_limits(limits: &wgpu::Limits) -> Result<(), GpuDecodeError> {
+    if limits.max_storage_buffers_per_shader_stage < MIN_REQUIRED_STORAGE_BUFFERS {
+        return Err(GpuDecodeError::InvalidInput(
+            "device requires max_storage_buffers_per_shader_stage >= 8",
+        ));
+    }
+    if limits.max_buffer_size < size_of::<HorizParams>() as u64 {
+        return Err(GpuDecodeError::InvalidInput(
+            "device max_buffer_size is too small for wave uniforms",
+        ));
+    }
+    if (limits.max_uniform_buffer_binding_size as usize) < size_of::<HorizParams>() {
+        return Err(GpuDecodeError::InvalidInput(
+            "device max_uniform_buffer_binding_size is too small for wave uniforms",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn wave_chunk_size(max_wg_dim: u32) -> usize {
+    MAX_WAVE_FRAMES.min(max_wg_dim as usize).max(1)
+}
+
 impl SdpGpuPipeline {
     /// Compile the bundled WGSL compute shaders and create reusable compute pipelines.
     ///
@@ -1226,16 +1250,7 @@ impl SdpGpuPipeline {
     /// and compute pipelines.
     pub fn try_new(device: &wgpu::Device) -> Result<Self, GpuDecodeError> {
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < MIN_REQUIRED_STORAGE_BUFFERS {
-            return Err(GpuDecodeError::InvalidInput(
-                "device requires max_storage_buffers_per_shader_stage >= 8",
-            ));
-        }
-        if (limits.max_uniform_buffer_binding_size as usize) < size_of::<HorizParams>() {
-            return Err(GpuDecodeError::InvalidInput(
-                "device max_uniform_buffer_binding_size is too small for wave uniforms",
-            ));
-        }
+        validate_pipeline_limits(&limits)?;
 
         let bp128_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdp-bp128-bgl"),
@@ -1893,11 +1908,7 @@ impl SdpGpuPipeline {
             even_width && matches!(format, GpuOutputFormat::MetricF32) && !has_dequant;
 
         let row_wg = compute_dispatch_2d_checked(device, first_spec.height)?;
-        let word_wg = if even_width {
-            compute_dispatch_2d_checked(device, (u16_words as u32).div_ceil(256).max(1))?
-        } else {
-            (0, 0)
-        };
+        let mut word_wg_opt: Option<(u32, u32)> = None;
         let dequant_wg = if has_dequant {
             compute_dispatch_2d_checked(
                 device,
@@ -1908,6 +1919,7 @@ impl SdpGpuPipeline {
         };
 
         let max_wg_dim = limits.max_compute_workgroups_per_dimension.min(MAX_WG_PER_DIM);
+        let max_wave_frames = wave_chunk_size(max_wg_dim);
         let max_blocks_dispatch = (max_wg_dim as u64) * (max_wg_dim as u64);
 
         let out_usage =
@@ -2335,7 +2347,7 @@ impl SdpGpuPipeline {
                     }
                 }
                 let mut pending_seeds = Vec::new();
-                for chunk in seed_frames.chunks(MAX_WAVE_FRAMES) {
+                for chunk in seed_frames.chunks(max_wave_frames) {
                     let mut wf = [WaveFrameDesc::zeroed(); MAX_WAVE_FRAMES];
                     for (slot, &li) in chunk.iter().enumerate() {
                         let inf = &local_infos[li];
@@ -2377,9 +2389,9 @@ impl SdpGpuPipeline {
                     });
                 }
 
-                // Partition reconstruction sub-waves (up to MAX_WAVE_FRAMES per dispatch).
+                // Partition reconstruction sub-waves (clamped to device max_wg_dim).
                 let mut pending_recon = Vec::new();
-                for chunk in bucket.chunks(MAX_WAVE_FRAMES) {
+                for chunk in bucket.chunks(max_wave_frames) {
                     let kind = if !even_width {
                         ReconstructKind::OddAtomic
                     } else if chunk.iter().all(|&li| {
@@ -2392,7 +2404,18 @@ impl SdpGpuPipeline {
                         ReconstructKind::PFrameEven
                     };
                     let (wg_x, wg_y) = match kind {
-                        ReconstructKind::AllTemporalEven => word_wg,
+                        ReconstructKind::AllTemporalEven => {
+                            if let Some(wg) = word_wg_opt {
+                                wg
+                            } else {
+                                let wg = compute_dispatch_2d_checked(
+                                    device,
+                                    (u16_words as u32).div_ceil(256).max(1),
+                                )?;
+                                word_wg_opt = Some(wg);
+                                wg
+                            }
+                        }
                         _ => row_wg,
                     };
                     let mut wf = [WaveFrameDesc::zeroed(); MAX_WAVE_FRAMES];
@@ -2452,7 +2475,7 @@ impl SdpGpuPipeline {
                         .enumerate()
                         .filter_map(|(li, inf)| (inf.bank == src_bank).then_some(li))
                         .collect();
-                    for chunk in bank_frames.chunks(MAX_WAVE_FRAMES) {
+                    for chunk in bank_frames.chunks(max_wave_frames) {
                         let mut wf = [WaveFrameDesc::zeroed(); MAX_WAVE_FRAMES];
                         for (slot, &li) in chunk.iter().enumerate() {
                             let inf = &local_infos[li];
@@ -3764,5 +3787,26 @@ mod tests {
         bad = intr;
         bad.unit_scale_den = 0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn pipeline_limits_and_wave_chunk_clamping() {
+        let mut lim = wgpu::Limits::downlevel_defaults();
+        lim.max_storage_buffers_per_shader_stage = MIN_REQUIRED_STORAGE_BUFFERS;
+        lim.max_uniform_buffer_binding_size = size_of::<HorizParams>() as u32;
+        lim.max_buffer_size = (size_of::<HorizParams>() as u64) - 1;
+        assert!(validate_pipeline_limits(&lim).is_err());
+
+        lim.max_buffer_size = size_of::<HorizParams>() as u64;
+        assert!(validate_pipeline_limits(&lim).is_ok());
+
+        lim.max_uniform_buffer_binding_size = (size_of::<HorizParams>() as u32) - 1;
+        assert!(validate_pipeline_limits(&lim).is_err());
+
+        // Wave chunking clamps to device max_compute_workgroups_per_dimension.
+        assert_eq!(wave_chunk_size(1), 1);
+        assert_eq!(wave_chunk_size(16), 16);
+        assert_eq!(wave_chunk_size(32), MAX_WAVE_FRAMES);
+        assert_eq!(wave_chunk_size(65535), MAX_WAVE_FRAMES);
     }
 }
