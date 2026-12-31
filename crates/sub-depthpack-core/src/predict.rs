@@ -1,10 +1,13 @@
 //! Stages 2 & 3: Optional quantization, adaptive I/P-scan temporal prediction,
 //! spatial predictors (Horizontal Delta & branchless 2D MED), and streaming reconstruction.
 
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::mask::mask_is_valid;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+use crate::pfor::PforChunk;
 use crate::pfor::PforResidualDecoder;
 use crate::rans::{RansResidualDecoder, RANS_LUT_LEN};
 use crate::types::DepthError;
@@ -12,10 +15,27 @@ use crate::types::DepthError;
 /// Stack chunk size for streaming residual decoding (multiple of both 128 and 4; 4 KiB L1-resident).
 pub(crate) const STREAM_CHUNK: usize = 1024;
 
+/// Borrowed slice of signed residuals from `ResidualCursor`.
+pub(crate) enum ResidualChunk<'a> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+}
+
+enum ResidualStorage<'a> {
+    I32(&'a mut [i32; STREAM_CHUNK]),
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    Adaptive {
+        i16_buf: &'a mut [core::mem::MaybeUninit<i16>; STREAM_CHUNK],
+        i32_buf: &'a mut [core::mem::MaybeUninit<i32>; STREAM_CHUNK],
+        is_i16: bool,
+    },
+}
+
 /// Unified streaming signed-residual cursor (borrows caller stack storage; zero heap allocs).
 pub(crate) struct ResidualCursor<'a> {
     inner: ResidualInner<'a>,
-    buf: &'a mut [i32; STREAM_CHUNK],
+    storage: ResidualStorage<'a>,
     pos: usize,
     len: usize,
 }
@@ -33,6 +53,16 @@ fn refill_pfor(
     d.decode_chunk_i32(buf)
 }
 
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(never)]
+fn refill_pfor_adaptive(
+    d: &mut PforResidualDecoder<'_>,
+    i16_buf: &mut [core::mem::MaybeUninit<i16>; STREAM_CHUNK],
+    i32_buf: &mut [core::mem::MaybeUninit<i32>; STREAM_CHUNK],
+) -> Result<PforChunk, DepthError> {
+    d.decode_chunk_i16_or_i32(i16_buf, i32_buf)
+}
+
 #[inline(never)]
 fn refill_rans(
     d: &mut RansResidualDecoder<'_>,
@@ -42,6 +72,7 @@ fn refill_rans(
 }
 
 impl<'a> ResidualCursor<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         bytes: &'a [u8],
         valid_count: usize,
@@ -56,7 +87,54 @@ impl<'a> ResidualCursor<'a> {
         };
         Ok(Self {
             inner,
-            buf: chunk_storage,
+            storage: ResidualStorage::I32(chunk_storage),
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    pub(crate) fn new_rans(
+        bytes: &'a [u8],
+        valid_count: usize,
+        lut_storage: &'a mut [u32; RANS_LUT_LEN],
+        chunk_storage: &'a mut [i32; STREAM_CHUNK],
+    ) -> Result<Self, DepthError> {
+        Ok(Self {
+            inner: ResidualInner::Rans(RansResidualDecoder::new(bytes, valid_count, lut_storage)?),
+            storage: ResidualStorage::I32(chunk_storage),
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+    pub(crate) fn new_pfor(
+        bytes: &'a [u8],
+        valid_count: usize,
+        chunk_storage: &'a mut [i32; STREAM_CHUNK],
+    ) -> Result<Self, DepthError> {
+        Ok(Self {
+            inner: ResidualInner::Pfor(PforResidualDecoder::new(bytes, valid_count)?),
+            storage: ResidualStorage::I32(chunk_storage),
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    pub(crate) fn new_pfor_adaptive(
+        bytes: &'a [u8],
+        valid_count: usize,
+        i16_storage: &'a mut [core::mem::MaybeUninit<i16>; STREAM_CHUNK],
+        i32_storage: &'a mut [core::mem::MaybeUninit<i32>; STREAM_CHUNK],
+    ) -> Result<Self, DepthError> {
+        Ok(Self {
+            inner: ResidualInner::Pfor(PforResidualDecoder::new(bytes, valid_count)?),
+            storage: ResidualStorage::Adaptive {
+                i16_buf: i16_storage,
+                i32_buf: i32_storage,
+                is_i16: false,
+            },
             pos: 0,
             len: 0,
         })
@@ -65,9 +143,29 @@ impl<'a> ResidualCursor<'a> {
     #[inline(never)]
     fn refill(&mut self) -> Result<usize, DepthError> {
         self.pos = 0;
-        let n = match &mut self.inner {
-            ResidualInner::Pfor(d) => refill_pfor(d, self.buf)?,
-            ResidualInner::Rans(d) => refill_rans(d, self.buf)?,
+        let n = match (&mut self.inner, &mut self.storage) {
+            (ResidualInner::Pfor(d), ResidualStorage::I32(buf)) => refill_pfor(d, buf)?,
+            (ResidualInner::Rans(d), ResidualStorage::I32(buf)) => refill_rans(d, buf)?,
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            (
+                ResidualInner::Pfor(d),
+                ResidualStorage::Adaptive {
+                    i16_buf,
+                    i32_buf,
+                    is_i16,
+                },
+            ) => match refill_pfor_adaptive(d, i16_buf, i32_buf)? {
+                PforChunk::I16(n) => {
+                    *is_i16 = true;
+                    n
+                }
+                PforChunk::I32(n) => {
+                    *is_i16 = false;
+                    n
+                }
+            },
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            (ResidualInner::Rans(_), ResidualStorage::Adaptive { .. }) => unreachable!(),
         };
         self.len = n;
         Ok(n)
@@ -78,29 +176,167 @@ impl<'a> ResidualCursor<'a> {
         if self.pos == self.len && self.refill()? == 0 {
             return Err(DepthError::CorruptStream("residual underflow"));
         }
-        let v = self.buf[self.pos];
+        let v = match &self.storage {
+            ResidualStorage::I32(buf) => buf[self.pos],
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualStorage::Adaptive {
+                i16_buf,
+                i32_buf,
+                is_i16,
+            } => {
+                // SAFETY: `self.pos < self.len`, and `refill` initialized `0..self.len` in the
+                // active buffer indicated by `*is_i16`.
+                if *is_i16 {
+                    unsafe { i16_buf[self.pos].assume_init() as i32 }
+                } else {
+                    unsafe { i32_buf[self.pos].assume_init() }
+                }
+            }
+        };
         self.pos += 1;
         Ok(v)
     }
 
-    /// Borrow a contiguous slice of `1..=max_len` signed `i32` residuals directly from the internal buffer.
+    /// Borrow a contiguous slice of `1..=max_len` signed residuals (`i16` when available, else `i32`).
     #[inline(always)]
-    fn take_chunk(&mut self, max_len: usize) -> Result<&[i32], DepthError> {
+    fn take_chunk_adaptive(&mut self, max_len: usize) -> Result<ResidualChunk<'_>, DepthError> {
         if self.pos == self.len && self.refill()? == 0 {
             return Err(DepthError::CorruptStream("residual underflow"));
         }
         let take = (self.len - self.pos).min(max_len);
         let start = self.pos;
         self.pos += take;
-        Ok(&self.buf[start..start + take])
+        match &self.storage {
+            ResidualStorage::I32(buf) => Ok(ResidualChunk::I32(&buf[start..start + take])),
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualStorage::Adaptive {
+                i16_buf,
+                i32_buf,
+                is_i16,
+            } => {
+                // SAFETY: `start + take <= self.len`, and `refill` initialized `0..self.len` in
+                // the active buffer indicated by `*is_i16`.
+                if *is_i16 {
+                    let ptr = i16_buf.as_ptr().cast::<i16>();
+                    Ok(ResidualChunk::I16(unsafe {
+                        core::slice::from_raw_parts(ptr.add(start), take)
+                    }))
+                } else {
+                    let ptr = i32_buf.as_ptr().cast::<i32>();
+                    Ok(ResidualChunk::I32(unsafe {
+                        core::slice::from_raw_parts(ptr.add(start), take)
+                    }))
+                }
+            }
+        }
+    }
+
+    /// Borrow a contiguous slice of `1..=max_len` signed `i32` residuals (for non-x86_64 SIMD targets).
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    #[inline(always)]
+    fn take_chunk(&mut self, max_len: usize) -> Result<&[i32], DepthError> {
+        match self.take_chunk_adaptive(max_len)? {
+            ResidualChunk::I32(s) => Ok(s),
+        }
+    }
+
+    /// Active buffered `i32` slice (`0..self.len`) if currently in `i32` mode.
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    #[inline(always)]
+    fn active_i32_slice(&self) -> Option<&[i32]> {
+        match &self.storage {
+            ResidualStorage::I32(buf) => Some(&buf[..self.len]),
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualStorage::Adaptive {
+                i32_buf, is_i16, ..
+            } => {
+                if *is_i16 {
+                    None
+                } else {
+                    // SAFETY: `0..self.len` initialized in `i32_buf` when `!*is_i16`.
+                    Some(unsafe {
+                        core::slice::from_raw_parts(i32_buf.as_ptr().cast::<i32>(), self.len)
+                    })
+                }
+            }
+        }
+    }
+
+    /// Active buffered `i16` slice (`0..self.len`) if currently in `i16` mode.
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    #[inline(always)]
+    fn active_i16_slice(&self) -> Option<&[i16]> {
+        match &self.storage {
+            ResidualStorage::I32(_) => None,
+            ResidualStorage::Adaptive {
+                i16_buf, is_i16, ..
+            } => {
+                if *is_i16 {
+                    // SAFETY: `0..self.len` initialized in `i16_buf` when `*is_i16`.
+                    Some(unsafe {
+                        core::slice::from_raw_parts(i16_buf.as_ptr().cast::<i16>(), self.len)
+                    })
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     #[inline(always)]
     fn try_borrow_8(&mut self) -> Option<[i32; 8]> {
         if self.pos + 8 <= self.len {
-            let s = &self.buf[self.pos..self.pos + 8];
+            let arr = match &self.storage {
+                ResidualStorage::I32(buf) => {
+                    let s = &buf[self.pos..self.pos + 8];
+                    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+                }
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+                ResidualStorage::Adaptive {
+                    i16_buf,
+                    i32_buf,
+                    is_i16,
+                } => {
+                    // SAFETY: `self.pos + 8 <= self.len` initialized in the active buffer.
+                    if *is_i16 {
+                        let p = i16_buf.as_ptr().cast::<i16>();
+                        unsafe {
+                            let s = core::slice::from_raw_parts(p.add(self.pos), 8);
+                            [
+                                s[0] as i32,
+                                s[1] as i32,
+                                s[2] as i32,
+                                s[3] as i32,
+                                s[4] as i32,
+                                s[5] as i32,
+                                s[6] as i32,
+                                s[7] as i32,
+                            ]
+                        }
+                    } else {
+                        let p = i32_buf.as_ptr().cast::<i32>();
+                        unsafe {
+                            let s = core::slice::from_raw_parts(p.add(self.pos), 8);
+                            [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+                        }
+                    }
+                }
+            };
             self.pos += 8;
-            Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+            Some(arr)
         } else {
             None
         }
@@ -132,6 +368,178 @@ impl<'a> ResidualCursor<'a> {
             ResidualInner::Pfor(d) => d.finish(),
             ResidualInner::Rans(d) => d.finish(),
         }
+    }
+}
+
+/// Sealed write-only slot trait allowing scalar helpers to target `&mut [u16]` (safe scalar
+/// builds) and `&mut [MaybeUninit<u16>]` (zero-init SIMD builds) with zero code duplication.
+trait PixelSlot {
+    fn set_u16(&mut self, v: u16);
+}
+
+impl PixelSlot for u16 {
+    #[inline(always)]
+    fn set_u16(&mut self, v: u16) {
+        *self = v;
+    }
+}
+
+#[cfg(feature = "simd")]
+impl PixelSlot for core::mem::MaybeUninit<u16> {
+    #[inline(always)]
+    fn set_u16(&mut self, v: u16) {
+        self.write(v);
+    }
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn fill_uninit_u16(dst: &mut [core::mem::MaybeUninit<u16>], zero_value: u16) {
+    if dst.is_empty() {
+        return;
+    }
+    if zero_value == 0 {
+        // SAFETY: `dst` is valid for `dst.len()` contiguous `u16` writes.
+        unsafe {
+            core::ptr::write_bytes(dst.as_mut_ptr().cast::<u16>(), 0, dst.len());
+        }
+    } else {
+        dst.fill(core::mem::MaybeUninit::new(zero_value));
+    }
+}
+
+#[cfg(not(feature = "simd"))]
+struct FrameBuf<'a> {
+    vec: &'a mut Vec<u16>,
+}
+
+#[cfg(not(feature = "simd"))]
+impl<'a> FrameBuf<'a> {
+    #[inline]
+    fn from_vec(vec: &'a mut Vec<u16>, total_len: usize, zero_value: u16) -> Self {
+        vec.clear();
+        vec.resize(total_len, zero_value);
+        Self { vec }
+    }
+
+    #[inline(always)]
+    fn fill_zero(&mut self, _start: usize, _len: usize, _zero_value: u16) {
+        // Already pre-filled with `zero_value` by `vec.resize(total_len, zero_value)`.
+    }
+
+    #[inline(always)]
+    fn write(&mut self, idx: usize, v: u16) {
+        self.vec[idx] = v;
+    }
+
+    #[inline(always)]
+    fn read_init(&self, idx: usize) -> u16 {
+        self.vec[idx]
+    }
+
+    #[inline(always)]
+    fn row_init(&self, start: usize, len: usize) -> &[u16] {
+        &self.vec[start..start + len]
+    }
+
+    #[inline(always)]
+    fn slice_mut(&mut self, start: usize, len: usize) -> &mut [u16] {
+        &mut self.vec[start..start + len]
+    }
+
+    #[inline(always)]
+    fn split_prev_cur(&mut self, row_off: usize, width: usize) -> (&[u16], &mut [u16]) {
+        let (top, cur) = self.vec.split_at_mut(row_off);
+        (&top[row_off - width..row_off], &mut cur[..width])
+    }
+
+    #[inline(always)]
+    fn finish(self, pixel_count: usize) {
+        self.vec.truncate(pixel_count);
+    }
+}
+
+#[cfg(feature = "simd")]
+struct FrameBuf<'a> {
+    vec: &'a mut Vec<u16>,
+    total_len: usize,
+}
+
+#[cfg(feature = "simd")]
+impl<'a> FrameBuf<'a> {
+    #[inline]
+    fn from_vec(vec: &'a mut Vec<u16>, total_len: usize, _zero_value: u16) -> Self {
+        vec.clear();
+        if vec.capacity() < total_len {
+            vec.reserve_exact(total_len);
+        }
+        Self { vec, total_len }
+    }
+
+    #[inline(always)]
+    fn fill_zero(&mut self, start: usize, len: usize, zero_value: u16) {
+        debug_assert!(start + len <= self.total_len);
+        fill_uninit_u16(&mut self.vec.spare_capacity_mut()[start..start + len], zero_value);
+    }
+
+    #[inline(always)]
+    fn write(&mut self, idx: usize, v: u16) {
+        debug_assert!(idx < self.total_len);
+        // SAFETY: `idx < self.total_len <= self.vec.capacity()`.
+        unsafe {
+            self.vec.as_mut_ptr().add(idx).write(v);
+        }
+    }
+
+    /// SAFETY: caller must have initialized `idx` prior to reading it.
+    #[inline(always)]
+    unsafe fn read_init(&self, idx: usize) -> u16 {
+        debug_assert!(idx < self.total_len);
+        *self.vec.as_ptr().add(idx)
+    }
+
+    /// SAFETY: caller must have initialized every element in `start..start + len`.
+    #[inline(always)]
+    unsafe fn row_init(&self, start: usize, len: usize) -> &[u16] {
+        debug_assert!(start + len <= self.total_len);
+        core::slice::from_raw_parts(self.vec.as_ptr().add(start), len)
+    }
+
+    #[inline(always)]
+    fn slice_mut(&mut self, start: usize, len: usize) -> &mut [core::mem::MaybeUninit<u16>] {
+        debug_assert!(start + len <= self.total_len);
+        &mut self.vec.spare_capacity_mut()[start..start + len]
+    }
+
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    #[inline(always)]
+    fn spare_all_mut(&mut self) -> &mut [core::mem::MaybeUninit<u16>] {
+        &mut self.vec.spare_capacity_mut()[..self.total_len]
+    }
+
+    /// SAFETY: caller must have initialized every element in `row_off - width..row_off`.
+    #[inline(always)]
+    unsafe fn split_prev_cur(
+        &mut self,
+        row_off: usize,
+        width: usize,
+    ) -> (&[u16], &mut [core::mem::MaybeUninit<u16>]) {
+        debug_assert!(row_off >= width && row_off + width <= self.total_len);
+        let spare = &mut self.vec.spare_capacity_mut()[..self.total_len];
+        let (top, cur) = spare.split_at_mut(row_off);
+        let prev_ptr = top.as_ptr().add(row_off - width).cast::<u16>();
+        (core::slice::from_raw_parts(prev_ptr, width), &mut cur[..width])
+    }
+
+    /// SAFETY: caller must have initialized every single pixel in `0..pixel_count`.
+    #[inline(always)]
+    unsafe fn finish(self, pixel_count: usize) {
+        debug_assert!(pixel_count <= self.total_len);
+        self.vec.set_len(pixel_count);
     }
 }
 
@@ -253,6 +661,80 @@ fn med2d_masked(
         (true, false, _) => frame[row_off + c - 1] as i32,
         (false, true, _) => frame[row_off - width + c] as i32,
         (false, false, true) => frame[row_off - width + c - 1] as i32,
+        (false, false, false) => last_valid_in_row,
+    }
+}
+
+/// Safe masked MED_2D predictor reading only from `prev_row` (row `r - 1`) and `last_valid_in_row`
+/// (which equals pixel `(r, c - 1)` whenever `a_ok` is true), never touching the current row buffer.
+#[inline(always)]
+fn med2d_masked_with_prev(
+    prev_row: Option<&[u16]>,
+    mask: &[u8],
+    width: usize,
+    r: usize,
+    c: usize,
+    last_valid_in_row: i32,
+) -> i32 {
+    let row_off = r * width;
+    let a_ok = c > 0 && mask_is_valid(mask, row_off + c - 1);
+    let b_ok = r > 0 && mask_is_valid(mask, row_off - width + c);
+    let c_ok = r > 0 && c > 0 && mask_is_valid(mask, row_off - width + c - 1);
+    let a_val = (last_valid_in_row as u16) as i32;
+    match (a_ok, b_ok, c_ok) {
+        (true, true, true) => {
+            let pr = prev_row.unwrap();
+            med2d(a_val, pr[c] as i32, pr[c - 1] as i32)
+        }
+        (true, true, false) => {
+            let pr = prev_row.unwrap();
+            (a_val + pr[c] as i32) >> 1
+        }
+        (true, false, _) => a_val,
+        (false, true, _) => prev_row.unwrap()[c] as i32,
+        (false, false, true) => prev_row.unwrap()[c - 1] as i32,
+        (false, false, false) => last_valid_in_row,
+    }
+}
+
+/// Pointer-based masked MED_2D predictor for zero-init SIMD wavefront prologue/epilogue.
+///
+/// # Safety
+/// Every valid pixel in row `r - 1` and `(r, c - 1)` must have been initialized in `frame_ptr`.
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[inline(always)]
+unsafe fn med2d_masked_ptr(
+    frame_ptr: *const u16,
+    mask: &[u8],
+    width: usize,
+    r: usize,
+    c: usize,
+    last_valid_in_row: i32,
+) -> i32 {
+    let row_off = r * width;
+    let a_ok = c > 0 && mask_is_valid(mask, row_off + c - 1);
+    let b_ok = r > 0 && mask_is_valid(mask, row_off - width + c);
+    let c_ok = r > 0 && c > 0 && mask_is_valid(mask, row_off - width + c - 1);
+    match (a_ok, b_ok, c_ok) {
+        (true, true, true) => med2d(
+            *frame_ptr.add(row_off + c - 1) as i32,
+            *frame_ptr.add(row_off - width + c) as i32,
+            *frame_ptr.add(row_off - width + c - 1) as i32,
+        ),
+        (true, true, false) => {
+            (*frame_ptr.add(row_off + c - 1) as i32 + *frame_ptr.add(row_off - width + c) as i32)
+                >> 1
+        }
+        (true, false, _) => *frame_ptr.add(row_off + c - 1) as i32,
+        (false, true, _) => *frame_ptr.add(row_off - width + c) as i32,
+        (false, false, true) => *frame_ptr.add(row_off - width + c - 1) as i32,
         (false, false, false) => last_valid_in_row,
     }
 }
@@ -480,7 +962,7 @@ fn analyze_masked_strip<const STRIP_H: usize>(
 #[cold]
 #[inline(never)]
 fn reconstruct_unmasked_strip_from_i32(
-    frame: &mut [u16],
+    frame: &mut [core::mem::MaybeUninit<u16>],
     r0: usize,
     rows: usize,
     width: usize,
@@ -488,23 +970,26 @@ fn reconstruct_unmasked_strip_from_i32(
     oor: &mut i32,
 ) {
     let mut o = *oor;
+    let frame_ptr = frame.as_mut_ptr().cast::<u16>();
     for k in 0..rows {
         let r = r0 + k;
         let row_res = &res[k * width..(k + 1) * width];
-        let (top_half, cur_half) = frame.split_at_mut(r * width);
-        let prev = &top_half[(r - 1) * width..];
-        let cur = &mut cur_half[..width];
-        let mut up_left = prev[0] as i32;
-        let mut left = up_left.wrapping_add(row_res[0]);
-        o |= left;
-        cur[0] = left as u16;
-        for c in 1..width {
-            let up = prev[c] as i32;
-            let val = med2d(left, up, up_left).wrapping_add(row_res[c]);
-            o |= val;
-            cur[c] = val as u16;
-            left = val;
-            up_left = up;
+        // SAFETY: row `r - 1` was initialized prior to this row, and `r * width + width <= frame.len()`.
+        unsafe {
+            let prev = frame_ptr.add((r - 1) * width) as *const u16;
+            let cur = frame_ptr.add(r * width);
+            let mut up_left = *prev as i32;
+            let mut left = up_left.wrapping_add(row_res[0]);
+            o |= left;
+            cur.write(left as u16);
+            for (c, &d) in row_res.iter().enumerate().skip(1) {
+                let up = *prev.add(c) as i32;
+                let val = med2d(left, up, up_left).wrapping_add(d);
+                o |= val;
+                cur.add(c).write(val as u16);
+                left = val;
+                up_left = up;
+            }
         }
     }
     *oor = o;
@@ -522,33 +1007,40 @@ fn reconstruct_unmasked_strip_from_i32(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_masked_strip_from_i32(
-    frame: &mut [u16],
+    frame: &mut [core::mem::MaybeUninit<u16>],
     mask: &[u8],
     r0: usize,
     rows: usize,
     width: usize,
+    zero_value: u16,
     res: &[i32],
     prev_row_first: &mut i32,
     oor: &mut i32,
 ) {
     let mut o = *oor;
+    let frame_ptr = frame.as_mut_ptr().cast::<u16>();
     for k in 0..rows {
         let r = r0 + k;
         let row_off = r * width;
         let row_res = &res[k * width..(k + 1) * width];
         let mut last_valid = *prev_row_first;
         let mut saw_first = false;
-        for c in 0..width {
-            if mask_is_valid(mask, row_off + c) {
-                let pred = med2d_masked(frame, mask, width, r, c, last_valid);
-                let val = pred.wrapping_add(row_res[c]);
-                o |= val;
-                frame[row_off + c] = val as u16;
-                if !saw_first {
-                    *prev_row_first = val;
-                    saw_first = true;
+        for (c, &d) in row_res.iter().enumerate() {
+            // SAFETY: prior rows and `0..c` of current row are initialized; `row_off + c < frame.len()`.
+            unsafe {
+                if mask_is_valid(mask, row_off + c) {
+                    let pred = med2d_masked_ptr(frame_ptr, mask, width, r, c, last_valid);
+                    let val = pred.wrapping_add(d);
+                    o |= val;
+                    frame_ptr.add(row_off + c).write(val as u16);
+                    if !saw_first {
+                        *prev_row_first = val;
+                        saw_first = true;
+                    }
+                    last_valid = val;
+                } else {
+                    frame_ptr.add(row_off + c).write(zero_value);
                 }
-                last_valid = val;
             }
         }
     }
@@ -583,10 +1075,10 @@ mod simd_x86 {
     use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
-        analyze_masked_strip, first_valid_col, fits_i16, med2d, med2d_masked,
+        analyze_masked_strip, fill_uninit_u16, first_valid_col, fits_i16, med2d, med2d_masked_ptr,
         reconstruct_masked_strip_from_i32, reconstruct_med2d_masked_row_scalar,
         reconstruct_med2d_unmasked_row_scalar, reconstruct_unmasked_strip_from_i32, zigzag_encode,
-        PrevRowSource, ResidualCursor, EXPAND_SHUF_I16, MASK8_TO_I16X8, POPCNT_U8,
+        PrevRowSource, ResidualChunk, ResidualCursor, EXPAND_SHUF_I16, MASK8_TO_I16X8, POPCNT_U8,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -668,13 +1160,13 @@ mod simd_x86 {
     }
 
     // -------------------------------------------------------------------------
-    // Horizontal-delta prefix sum (decode) & temporal add (decode) on signed i32
+    // Horizontal-delta prefix sum (decode) & temporal add (decode) on signed i32 / i16
     // -------------------------------------------------------------------------
 
     #[inline]
     pub(super) fn horiz_prefix_sum_u16(
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
@@ -685,10 +1177,136 @@ mod simd_x86 {
         }
     }
 
+    #[inline]
+    pub(super) fn horiz_prefix_sum_u16_i16(
+        res: &[i16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
+        left: &mut i32,
+        oor: &mut i32,
+    ) {
+        debug_assert!(has_avx2());
+        unsafe { horiz_prefix_sum_u16_i16_avx2(res, dst, left, oor) };
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn horiz_prefix_sum_u16_i16_avx2(
+        res: &[i16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
+        left: &mut i32,
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, dst.len());
+        let r_ptr = res.as_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
+
+        if (*left & !0xFFFF) != 0 {
+            let mut l = *left;
+            let mut o = *oor;
+            for i in 0..n {
+                l = l.wrapping_add(*r_ptr.add(i) as i32);
+                o |= l;
+                d_ptr.add(i).write(l as u16);
+            }
+            *left = l;
+            *oor = o;
+            return;
+        }
+
+        let init_left = *left;
+        let mut oor_s = *oor;
+        let zero = _mm256_setzero_si256();
+        let sign16 = _mm256_set1_epi16(i16::MIN);
+        let bias_2048 = _mm256_set1_epi16(2048);
+        let hi_4_mask = _mm256_set1_epi16(!0x0FFFu16 as i16);
+        let shuf_last7 = _mm256_setr_epi8(
+            14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+            14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+        );
+        let mut carry = _mm256_set1_epi16(((init_left as u16) ^ 0x8000) as i16);
+        let mut oor_v = _mm256_setzero_si256();
+        let mut i = 0usize;
+
+        while i + 16 <= n {
+            let d = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
+
+            if _mm256_testz_si256(_mm256_add_epi16(d, bias_2048), hi_4_mask) != 0 {
+                // Fast path (all 16 residuals in [-2048, 2047]): 16-element partial sums lie
+                // strictly in [-32768, +32752], so `t1, t2, p, pre` can NEVER overflow i16.
+                // Only `val = pre + carry` needs a single `vpaddsw` OOR check!
+                let t1 = _mm256_add_epi16(d, _mm256_slli_si256(d, 2));
+                let t2 = _mm256_add_epi16(t1, _mm256_slli_si256(t1, 4));
+                let p = _mm256_add_epi16(t2, _mm256_slli_si256(t2, 8));
+
+                let p_last = _mm256_shuffle_epi8(p, shuf_last7);
+                let lo_to_hi = _mm256_permute2x128_si256(zero, p_last, 0x20);
+                let pre = _mm256_add_epi16(p, lo_to_hi);
+
+                let val = _mm256_add_epi16(pre, carry);
+                let sat = _mm256_adds_epi16(pre, carry);
+                oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
+
+                let sum16 = _mm256_shuffle_epi8(_mm256_permute4x64_epi64(pre, 0xFF), shuf_last7);
+                carry = _mm256_add_epi16(carry, sum16);
+
+                _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(val, sign16));
+                i += 16;
+            } else {
+                // Rare depth discontinuity (|d| > 2047, e.g. foreground pole edge):
+                // handle just this 16-pixel vector in exact i32 and resume AVX2 immediately.
+                let mut l =
+                    ((_mm_extract_epi16(_mm256_castsi256_si128(carry), 0) as u16) ^ 0x8000) as i32;
+                for k in 0..16usize {
+                    l = l.wrapping_add(*r_ptr.add(i + k) as i32);
+                    oor_s |= l;
+                    d_ptr.add(i + k).write(l as u16);
+                }
+                i += 16;
+                if (l & !0xFFFF) != 0 {
+                    // Already OOR: finish remainder in exact i32 scalar.
+                    while i < n {
+                        l = l.wrapping_add(*r_ptr.add(i) as i32);
+                        oor_s |= l;
+                        d_ptr.add(i).write(l as u16);
+                        i += 1;
+                    }
+                    *left = l;
+                    *oor = oor_s;
+                    return;
+                }
+                carry = _mm256_set1_epi16(((l as u16) ^ 0x8000) as i16);
+            }
+        }
+
+        if _mm256_testz_si256(oor_v, oor_v) == 0 {
+            // Corrupt stream OOR detected in AVX2 fast path: re-run exact i32 for precise left/oor.
+            let mut l = init_left;
+            let mut o = *oor;
+            for k in 0..n {
+                l = l.wrapping_add(*r_ptr.add(k) as i32);
+                o |= l;
+                d_ptr.add(k).write(l as u16);
+            }
+            *left = l;
+            *oor = o;
+            return;
+        }
+
+        let mut l = ((_mm_extract_epi16(_mm256_castsi256_si128(carry), 0) as u16) ^ 0x8000) as i32;
+        while i < n {
+            l = l.wrapping_add(*r_ptr.add(i) as i32);
+            oor_s |= l;
+            d_ptr.add(i).write(l as u16);
+            i += 1;
+        }
+        *left = l;
+        *oor = oor_s;
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn horiz_prefix_sum_u16_avx2(
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
@@ -700,7 +1318,7 @@ mod simd_x86 {
         let mut oor_v = _mm256_setzero_si256();
         let mut i = 0usize;
         let r_ptr = res.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
         while i + 16 <= n {
             // Block 0 (8 elements)
@@ -764,7 +1382,7 @@ mod simd_x86 {
     #[inline(never)]
     pub(super) unsafe fn horiz_prefix_sum_u16_sse2(
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
@@ -776,7 +1394,7 @@ mod simd_x86 {
         let mut oor_v = _mm_setzero_si128();
         let mut i = 0usize;
         let r_ptr = res.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
         while i + 8 <= n {
             let d0 = _mm_loadu_si128(r_ptr.add(i) as *const __m128i);
@@ -820,7 +1438,7 @@ mod simd_x86 {
     pub(super) fn temporal_add_u16(
         prev: &[u16],
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         if has_avx2() {
@@ -830,11 +1448,84 @@ mod simd_x86 {
         }
     }
 
+    #[inline]
+    pub(super) fn temporal_add_u16_i16(
+        prev: &[u16],
+        res: &[i16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
+        oor: &mut i32,
+    ) {
+        debug_assert!(has_avx2());
+        unsafe { temporal_add_u16_i16_avx2(prev, res, dst, oor) };
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn temporal_add_u16_i16_avx2(
+        prev: &[u16],
+        res: &[i16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
+        oor: &mut i32,
+    ) {
+        let n = res.len();
+        debug_assert_eq!(n, prev.len());
+        debug_assert_eq!(n, dst.len());
+        let sign16 = _mm256_set1_epi16(i16::MIN);
+        let mut oor_v = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let p_ptr = prev.as_ptr();
+        let r_ptr = res.as_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
+
+        while i + 32 <= n {
+            let p0 = _mm256_xor_si256(_mm256_loadu_si256(p_ptr.add(i) as *const __m256i), sign16);
+            let p1 =
+                _mm256_xor_si256(_mm256_loadu_si256(p_ptr.add(i + 16) as *const __m256i), sign16);
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
+            let d1 = _mm256_loadu_si256(r_ptr.add(i + 16) as *const __m256i);
+            let v0 = _mm256_add_epi16(p0, d0);
+            let s0 = _mm256_adds_epi16(p0, d0);
+            let v1 = _mm256_add_epi16(p1, d1);
+            let s1 = _mm256_adds_epi16(p1, d1);
+            oor_v = _mm256_or_si256(
+                oor_v,
+                _mm256_or_si256(_mm256_xor_si256(v0, s0), _mm256_xor_si256(v1, s1)),
+            );
+            _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(v0, sign16));
+            _mm256_storeu_si256(
+                d_ptr.add(i + 16) as *mut __m256i,
+                _mm256_xor_si256(v1, sign16),
+            );
+            i += 32;
+        }
+
+        while i + 16 <= n {
+            let p0 = _mm256_xor_si256(_mm256_loadu_si256(p_ptr.add(i) as *const __m256i), sign16);
+            let d0 = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
+            let v0 = _mm256_add_epi16(p0, d0);
+            let s0 = _mm256_adds_epi16(p0, d0);
+            oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(v0, s0));
+            _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(v0, sign16));
+            i += 16;
+        }
+
+        let mut oor_s = *oor;
+        if _mm256_testz_si256(oor_v, oor_v) == 0 {
+            oor_s |= -1;
+        }
+        while i < n {
+            let v = (*p_ptr.add(i) as i32).wrapping_add(*r_ptr.add(i) as i32);
+            oor_s |= v;
+            d_ptr.add(i).write(v as u16);
+            i += 1;
+        }
+        *oor = oor_s;
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn temporal_add_u16_avx2(
         prev: &[u16],
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         let n = res.len();
@@ -844,7 +1535,7 @@ mod simd_x86 {
         let mut i = 0usize;
         let p_ptr = prev.as_ptr();
         let r_ptr = res.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
         while i + 16 <= n {
             let p0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p_ptr.add(i) as *const __m128i));
@@ -887,7 +1578,7 @@ mod simd_x86 {
     pub(super) unsafe fn temporal_add_u16_sse2(
         prev: &[u16],
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         let n = res.len();
@@ -900,7 +1591,7 @@ mod simd_x86 {
         let mut i = 0usize;
         let p_ptr = prev.as_ptr();
         let r_ptr = res.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
         while i + 8 <= n {
             let p16 = _mm_loadu_si128(p_ptr.add(i) as *const __m128i);
@@ -1840,7 +2531,7 @@ mod simd_x86 {
     // -------------------------------------------------------------------------
 
     #[target_feature(enable = "avx2")]
-    unsafe fn pack_i32_to_i16_avx2(src: &[i32], dst: &mut [i16]) -> bool {
+    unsafe fn pack_i32_to_i16_avx2(src: &[i32], dst: &mut [core::mem::MaybeUninit<i16>]) -> bool {
         let n = src.len();
         debug_assert_eq!(n, dst.len());
         let bias32 = _mm256_set1_epi32(0x8000);
@@ -1848,7 +2539,7 @@ mod simd_x86 {
         let mut or_v = _mm256_setzero_si256();
         let mut i = 0usize;
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<i16>();
 
         while i + 16 <= n {
             let d0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
@@ -1885,14 +2576,14 @@ mod simd_x86 {
     }
 
     #[inline(never)]
-    unsafe fn pack_i32_to_i16_sse2(src: &[i32], dst: &mut [i16]) -> bool {
+    unsafe fn pack_i32_to_i16_sse2(src: &[i32], dst: &mut [core::mem::MaybeUninit<i16>]) -> bool {
         let n = src.len();
         debug_assert_eq!(n, dst.len());
         let bias32 = _mm_set1_epi32(0x8000);
         let mut or_v = _mm_setzero_si128();
         let mut i = 0usize;
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr().cast::<i16>();
 
         while i + 8 <= n {
             let d0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
@@ -1990,7 +2681,7 @@ mod simd_x86 {
     /// Reconstruct an unmasked MED_2D frame (rows `1..height`; row `0` already decoded).
     pub(super) fn reconstruct_med2d_unmasked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         width: usize,
         height: usize,
         oor: &mut i32,
@@ -1999,31 +2690,62 @@ mod simd_x86 {
         let mut r = 1usize;
 
         if avx2 && width >= 32 && height >= 17 {
-            let mut strip_res = vec![0i16; 16 * width];
+            let strip_cap = 16 * width;
+            let mut strip_res_vec: Vec<i16> = Vec::with_capacity(strip_cap);
+            let strip_res = &mut strip_res_vec.spare_capacity_mut()[..strip_cap];
             while r + 16 <= height {
-                let total = 16 * width;
+                let total = strip_cap;
                 let mut wide_opt: Option<Vec<i32>> = None;
                 let mut filled = 0usize;
                 while filled < total {
-                    let chunk = cursor.take_chunk(total - filled)?;
-                    if let Some(ref mut wbuf) = wide_opt {
-                        wbuf.extend_from_slice(chunk);
-                    } else if !unsafe {
-                        pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + chunk.len()])
-                    } {
-                        let mut wbuf = Vec::with_capacity(total);
-                        for &v in &strip_res[..filled] {
-                            wbuf.push(v as i32);
+                    match cursor.take_chunk_adaptive(total - filled)? {
+                        ResidualChunk::I16(c16) => {
+                            let clen = c16.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                for &v in c16 {
+                                    wbuf.push(v as i32);
+                                }
+                            } else {
+                                // SAFETY: `filled + clen <= strip_cap`.
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        c16.as_ptr(),
+                                        strip_res.as_mut_ptr().add(filled).cast::<i16>(),
+                                        clen,
+                                    );
+                                }
+                            }
+                            filled += clen;
                         }
-                        wbuf.extend_from_slice(chunk);
-                        wide_opt = Some(wbuf);
+                        ResidualChunk::I32(chunk) => {
+                            let clen = chunk.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                wbuf.extend_from_slice(chunk);
+                            } else if !unsafe {
+                                pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + clen])
+                            } {
+                                let mut wbuf = Vec::with_capacity(total);
+                                for slot in &strip_res[..filled] {
+                                    // SAFETY: `0..filled` were initialized in `strip_res`.
+                                    wbuf.push(unsafe { slot.assume_init() } as i32);
+                                }
+                                wbuf.extend_from_slice(chunk);
+                                wide_opt = Some(wbuf);
+                            }
+                            filled += clen;
+                        }
                     }
-                    filled += chunk.len();
                 }
                 if let Some(wbuf) = wide_opt {
                     reconstruct_unmasked_strip_from_i32(frame, r, 16, width, &wbuf, oor);
                 } else {
-                    unsafe { reconstruct_med2d_unmasked_strip_avx2_16(frame, r, width, &strip_res, oor) };
+                    // SAFETY: all `0..total == strip_cap` elements of `strip_res` were initialized.
+                    let strip_init = unsafe {
+                        core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                    };
+                    unsafe {
+                        reconstruct_med2d_unmasked_strip_avx2_16(frame, r, width, strip_init, oor);
+                    }
                 }
                 r += 16;
             }
@@ -2034,79 +2756,148 @@ mod simd_x86 {
                 let mut wide_opt: Option<Vec<i32>> = None;
                 let mut filled = 0usize;
                 while filled < total {
-                    let chunk = cursor.take_chunk(total - filled)?;
-                    if let Some(ref mut wbuf) = wide_opt {
-                        wbuf.extend_from_slice(chunk);
-                    } else if !unsafe {
-                        pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + chunk.len()])
-                    } {
-                        let mut wbuf = Vec::with_capacity(total);
-                        for &v in &strip_res[..filled] {
-                            wbuf.push(v as i32);
+                    match cursor.take_chunk_adaptive(total - filled)? {
+                        ResidualChunk::I16(c16) => {
+                            let clen = c16.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                for &v in c16 {
+                                    wbuf.push(v as i32);
+                                }
+                            } else {
+                                // SAFETY: `filled + clen <= total <= strip_cap`.
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        c16.as_ptr(),
+                                        strip_res.as_mut_ptr().add(filled).cast::<i16>(),
+                                        clen,
+                                    );
+                                }
+                            }
+                            filled += clen;
                         }
-                        wbuf.extend_from_slice(chunk);
-                        wide_opt = Some(wbuf);
+                        ResidualChunk::I32(chunk) => {
+                            let clen = chunk.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                wbuf.extend_from_slice(chunk);
+                            } else if !unsafe {
+                                pack_i32_to_i16_avx2(chunk, &mut strip_res[filled..filled + clen])
+                            } {
+                                let mut wbuf = Vec::with_capacity(total);
+                                for slot in &strip_res[..filled] {
+                                    // SAFETY: `0..filled` were initialized in `strip_res`.
+                                    wbuf.push(unsafe { slot.assume_init() } as i32);
+                                }
+                                wbuf.extend_from_slice(chunk);
+                                wide_opt = Some(wbuf);
+                            }
+                            filled += clen;
+                        }
                     }
-                    filled += chunk.len();
                 }
                 if let Some(wbuf) = wide_opt {
                     reconstruct_unmasked_strip_from_i32(frame, r, rem, width, &wbuf, oor);
                 } else {
-                    strip_res[total..16 * width].fill(0);
-                    unsafe { reconstruct_med2d_unmasked_strip_avx2_16(frame, r, width, &strip_res, oor) };
+                    // SAFETY: `total <= strip_cap`, zero-fill padding rows.
+                    unsafe {
+                        core::ptr::write_bytes(
+                            strip_res.as_mut_ptr().add(total).cast::<i16>(),
+                            0,
+                            strip_cap - total,
+                        );
+                    }
+                    let strip_init = unsafe {
+                        core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                    };
+                    unsafe {
+                        reconstruct_med2d_unmasked_strip_avx2_16(frame, r, width, strip_init, oor);
+                    }
                 }
                 r = height;
             }
         }
 
         if width >= 16 && r + 8 <= height {
-            let mut strip_res = vec![0i16; 8 * width];
+            let strip_cap = 8 * width;
+            let mut strip_res_vec: Vec<i16> = Vec::with_capacity(strip_cap);
+            let strip_res = &mut strip_res_vec.spare_capacity_mut()[..strip_cap];
             while r + 8 <= height {
-                let total = 8 * width;
+                let total = strip_cap;
                 let mut wide_opt: Option<Vec<i32>> = None;
                 let mut filled = 0usize;
                 while filled < total {
-                    let chunk = cursor.take_chunk(total - filled)?;
-                    if let Some(ref mut wbuf) = wide_opt {
-                        wbuf.extend_from_slice(chunk);
-                    } else {
-                        let ok = if avx2 {
-                            unsafe {
-                                pack_i32_to_i16_avx2(
-                                    chunk,
-                                    &mut strip_res[filled..filled + chunk.len()],
-                                )
+                    match cursor.take_chunk_adaptive(total - filled)? {
+                        ResidualChunk::I16(c16) => {
+                            let clen = c16.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                for &v in c16 {
+                                    wbuf.push(v as i32);
+                                }
+                            } else {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        c16.as_ptr(),
+                                        strip_res.as_mut_ptr().add(filled).cast::<i16>(),
+                                        clen,
+                                    );
+                                }
                             }
-                        } else {
-                            unsafe {
-                                pack_i32_to_i16_sse2(
-                                    chunk,
-                                    &mut strip_res[filled..filled + chunk.len()],
-                                )
+                            filled += clen;
+                        }
+                        ResidualChunk::I32(chunk) => {
+                            let clen = chunk.len();
+                            if let Some(ref mut wbuf) = wide_opt {
+                                wbuf.extend_from_slice(chunk);
+                            } else {
+                                let ok = if avx2 {
+                                    unsafe {
+                                        pack_i32_to_i16_avx2(
+                                            chunk,
+                                            &mut strip_res[filled..filled + clen],
+                                        )
+                                    }
+                                } else {
+                                    unsafe {
+                                        pack_i32_to_i16_sse2(
+                                            chunk,
+                                            &mut strip_res[filled..filled + clen],
+                                        )
+                                    }
+                                };
+                                if !ok {
+                                    let mut wbuf = Vec::with_capacity(total);
+                                    for slot in &strip_res[..filled] {
+                                        wbuf.push(unsafe { slot.assume_init() } as i32);
+                                    }
+                                    wbuf.extend_from_slice(chunk);
+                                    wide_opt = Some(wbuf);
+                                }
                             }
-                        };
-                        if !ok {
-                            let mut wbuf = Vec::with_capacity(total);
-                            for &v in &strip_res[..filled] {
-                                wbuf.push(v as i32);
-                            }
-                            wbuf.extend_from_slice(chunk);
-                            wide_opt = Some(wbuf);
+                            filled += clen;
                         }
                     }
-                    filled += chunk.len();
                 }
                 if let Some(wbuf) = wide_opt {
                     reconstruct_unmasked_strip_from_i32(frame, r, 8, width, &wbuf, oor);
                 } else {
-                    unsafe { reconstruct_med2d_unmasked_strip_sse2_8(frame, r, width, &strip_res, oor) };
+                    let strip_init = unsafe {
+                        core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                    };
+                    unsafe {
+                        reconstruct_med2d_unmasked_strip_sse2_8(frame, r, width, strip_init, oor);
+                    }
                 }
                 r += 8;
             }
         }
 
         while r < height {
-            reconstruct_med2d_unmasked_row_scalar(cursor, frame, r, width, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            // SAFETY: row `r - 1` was initialized prior to row `r`.
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_unmasked_row_scalar(cursor, prev, &mut cur_half[..width], oor)?;
             r += 1;
         }
         Ok(())
@@ -2118,7 +2909,7 @@ mod simd_x86 {
     /// Exact OOR check via `vpaddsw(pred, res) ^ val`.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn reconstruct_med2d_unmasked_strip_avx2_16(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         r0: usize,
         width: usize,
         strip_res: &[i16],
@@ -2126,6 +2917,7 @@ mod simd_x86 {
     ) {
         debug_assert!(r0 >= 1 && width >= 32);
         let mut o = *oor;
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Staggered triangular prologue:
         //    Half A (k = 0..8):  row r0 + k, cols 0..(24 - k)
@@ -2133,19 +2925,18 @@ mod simd_x86 {
         for k in 0..16usize {
             let r = r0 + k;
             let row_res = &strip_res[k * width..(k + 1) * width];
-            let (top_half, cur_half) = frame.split_at_mut(r * width);
-            let prev = &top_half[(r - 1) * width..];
-            let cur = &mut cur_half[..width];
-            let mut up_left = *prev.get_unchecked(0) as i32;
+            let prev = frame_ptr.add((r - 1) * width) as *const u16;
+            let cur = frame_ptr.add(r * width);
+            let mut up_left = *prev as i32;
             let mut left = up_left.wrapping_add(*row_res.get_unchecked(0) as i32);
             o |= left;
-            *cur.get_unchecked_mut(0) = left as u16;
+            cur.write(left as u16);
             let end_c = if k < 8 { 24 - k } else { 16 - k };
             for c in 1..end_c {
-                let up = *prev.get_unchecked(c) as i32;
+                let up = *prev.add(c) as i32;
                 let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(c) as i32);
                 o |= val;
-                *cur.get_unchecked_mut(c) = val as u16;
+                cur.add(c).write(val as u16);
                 left = val;
                 up_left = up;
             }
@@ -2156,19 +2947,18 @@ mod simd_x86 {
         let mut c_init = [0i16; 16];
         for k in 0..8usize {
             let col_a = 23 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col_a) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col_a) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
             let col_b = 7 - k;
-            a_init[8 + k] = (*frame.get_unchecked((r0 + 8 + k) * width + col_b) ^ 0x8000) as i16;
+            a_init[8 + k] = (*frame_ptr.add((r0 + 8 + k) * width + col_b) ^ 0x8000) as i16;
             c_init[8 + k] =
-                (*frame.get_unchecked((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
+                (*frame_ptr.add((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
         }
         let mut a = _mm256_loadu_si256(a_init.as_ptr() as *const __m256i);
         let mut c = _mm256_loadu_si256(c_init.as_ptr() as *const __m256i);
         let sign16 = _mm256_set1_epi16(i16::MIN);
         let mut oor_v = _mm256_setzero_si256();
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_a_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let top_b_ptr = frame_ptr.add((r0 + 7) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
@@ -2243,16 +3033,15 @@ mod simd_x86 {
             let start_c = if k < 8 { d0 - k } else { d0 - 16 - (k - 8) };
             if start_c < width {
                 let row_res = &strip_res[k * width..(k + 1) * width];
-                let (top_half, cur_half) = frame.split_at_mut(r * width);
-                let prev = &top_half[(r - 1) * width..];
-                let cur = &mut cur_half[..width];
-                let mut left = *cur.get_unchecked(start_c - 1) as i32;
-                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                let prev = frame_ptr.add((r - 1) * width) as *const u16;
+                let cur = frame_ptr.add(r * width);
+                let mut left = *cur.add(start_c - 1) as i32;
+                let mut up_left = *prev.add(start_c - 1) as i32;
                 for col in start_c..width {
-                    let up = *prev.get_unchecked(col) as i32;
+                    let up = *prev.add(col) as i32;
                     let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *cur.get_unchecked_mut(col) = val as u16;
+                    cur.add(col).write(val as u16);
                     left = val;
                     up_left = up;
                 }
@@ -2264,7 +3053,7 @@ mod simd_x86 {
     /// 8-row SSE2 diagonal wavefront MED_2D kernel in biased `i16` (`pixel ^ 0x8000`).
     #[inline(never)]
     pub(super) unsafe fn reconstruct_med2d_unmasked_strip_sse2_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         r0: usize,
         width: usize,
         strip_res: &[i16],
@@ -2272,24 +3061,24 @@ mod simd_x86 {
     ) {
         debug_assert!(r0 >= 1 && width >= 16);
         let mut o = *oor;
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..=(7 - k)
         for k in 0..8usize {
             let r = r0 + k;
             let row_res = &strip_res[k * width..(k + 1) * width];
-            let (top_half, cur_half) = frame.split_at_mut(r * width);
-            let prev = &top_half[(r - 1) * width..];
-            let cur = &mut cur_half[..width];
-            let mut up_left = *prev.get_unchecked(0) as i32;
+            let prev = frame_ptr.add((r - 1) * width) as *const u16;
+            let cur = frame_ptr.add(r * width);
+            let mut up_left = *prev as i32;
             let mut left = up_left.wrapping_add(*row_res.get_unchecked(0) as i32);
             o |= left;
-            *cur.get_unchecked_mut(0) = left as u16;
+            cur.write(left as u16);
             let end_c = 8 - k;
             for col in 1..end_c {
-                let up = *prev.get_unchecked(col) as i32;
+                let up = *prev.add(col) as i32;
                 let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                 o |= val;
-                *cur.get_unchecked_mut(col) = val as u16;
+                cur.add(col).write(val as u16);
                 left = val;
                 up_left = up;
             }
@@ -2299,16 +3088,16 @@ mod simd_x86 {
         let mut c_init = [0i16; 8];
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
         }
         let mut a = _mm_loadu_si128(a_init.as_ptr() as *const __m128i);
         let mut c = _mm_loadu_si128(c_init.as_ptr() as *const __m128i);
         let sign16 = _mm_set1_epi16(i16::MIN);
         let mut oor_v = _mm_setzero_si128();
 
-        let top_ptr = frame.as_ptr().add((r0 - 1) * width);
-        let f_ptr = frame.as_mut_ptr().add(r0 * width);
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
 
         let mut d0 = 8usize;
@@ -2360,16 +3149,15 @@ mod simd_x86 {
             let start_c = d0 - k;
             if start_c < width {
                 let row_res = &strip_res[k * width..(k + 1) * width];
-                let (top_half, cur_half) = frame.split_at_mut(r * width);
-                let prev = &top_half[(r - 1) * width..];
-                let cur = &mut cur_half[..width];
-                let mut left = *cur.get_unchecked(start_c - 1) as i32;
-                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                let prev = frame_ptr.add((r - 1) * width) as *const u16;
+                let cur = frame_ptr.add(r * width);
+                let mut left = *cur.add(start_c - 1) as i32;
+                let mut up_left = *prev.add(start_c - 1) as i32;
                 for col in start_c..width {
-                    let up = *prev.get_unchecked(col) as i32;
+                    let up = *prev.add(col) as i32;
                     let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *cur.get_unchecked_mut(col) = val as u16;
+                    cur.add(col).write(val as u16);
                     left = val;
                     up_left = up;
                 }
@@ -2433,12 +3221,12 @@ mod simd_x86 {
     unsafe fn expand_masked_row_residuals_avx2(
         cursor: &mut ResidualCursor<'_>,
         row_m: &[u8],
-        dst_i16: &mut [i16],
+        dst_i16: &mut [core::mem::MaybeUninit<i16>],
     ) -> Result<Option<Vec<i32>>, DepthError> {
         let width = dst_i16.len();
         let n_bytes = row_m.len();
         let mut wide_opt: Option<Vec<i32>> = None;
-        let d_ptr = dst_i16.as_mut_ptr();
+        let d_ptr = dst_i16.as_mut_ptr().cast::<i16>();
         let shuf_base = EXPAND_SHUF_I16.as_ptr();
         let pop_ptr = POPCNT_U8.as_ptr();
         let bias32 = _mm256_set1_epi32(0x8000);
@@ -2448,112 +3236,153 @@ mod simd_x86 {
         while cb < n_bytes {
             if wide_opt.is_none() && cursor.pos < cursor.len {
                 let rem = cursor.len - cursor.pos;
-                // Each pair of mask bytes consumes <= 16 residuals and reads [pos..pos+c0+8] <= pos+16.
-                let safe_pairs = ((n_bytes - cb) >> 1).min(rem >> 4);
-                if safe_pairs > 0 {
-                    let saved_cb = cb;
-                    let mut pos = cursor.pos;
-                    let end_cb = cb + (safe_pairs << 1);
-                    let buf_ptr = cursor.buf.as_ptr();
-                    let mut or_v = _mm256_setzero_si256();
-
-                    while cb + 4 <= end_cb {
-                        let mb0 = *row_m.get_unchecked(cb) as usize;
-                        let mb1 = *row_m.get_unchecked(cb + 1) as usize;
-                        let mb2 = *row_m.get_unchecked(cb + 2) as usize;
-                        let mb3 = *row_m.get_unchecked(cb + 3) as usize;
-                        let c0 = *pop_ptr.add(mb0) as usize;
-                        let c1 = *pop_ptr.add(mb1) as usize;
-                        let c2 = *pop_ptr.add(mb2) as usize;
-                        let c3 = *pop_ptr.add(mb3) as usize;
-                        let pos1 = pos + c0;
-                        let pos2 = pos1 + c1;
-                        let pos3 = pos2 + c2;
-
-                        let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
-                        let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
-                        let d2 = _mm256_loadu_si256(buf_ptr.add(pos2) as *const __m256i);
-                        let d3 = _mm256_loadu_si256(buf_ptr.add(pos3) as *const __m256i);
-                        let o01 = _mm256_or_si256(
-                            _mm256_add_epi32(d0, bias32),
-                            _mm256_add_epi32(d1, bias32),
-                        );
-                        let o23 = _mm256_or_si256(
-                            _mm256_add_epi32(d2, bias32),
-                            _mm256_add_epi32(d3, bias32),
-                        );
-                        or_v = _mm256_or_si256(or_v, _mm256_or_si256(o01, o23));
-
-                        let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
-                        let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
-                        let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
-                        let shuf01 = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
-                        _mm256_storeu_si256(
-                            d_ptr.add(cb << 3) as *mut __m256i,
-                            _mm256_shuffle_epi8(p01, shuf01),
-                        );
-
-                        let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d2, d3), 0xD8);
-                        let s2 = _mm_loadu_si128((*shuf_base.add(mb2)).as_ptr() as *const __m128i);
-                        let s3 = _mm_loadu_si128((*shuf_base.add(mb3)).as_ptr() as *const __m128i);
-                        let shuf23 = _mm256_inserti128_si256(_mm256_castsi128_si256(s2), s3, 1);
-                        _mm256_storeu_si256(
-                            d_ptr.add((cb + 2) << 3) as *mut __m256i,
-                            _mm256_shuffle_epi8(p23, shuf23),
-                        );
-
-                        pos = pos3 + c3;
-                        cb += 4;
-                    }
-                    while cb < end_cb {
-                        let mb0 = *row_m.get_unchecked(cb) as usize;
-                        let mb1 = *row_m.get_unchecked(cb + 1) as usize;
-                        let c0 = *pop_ptr.add(mb0) as usize;
-                        let c1 = *pop_ptr.add(mb1) as usize;
-                        let pos1 = pos + c0;
-
-                        let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
-                        let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
-                        or_v = _mm256_or_si256(
-                            or_v,
-                            _mm256_or_si256(
-                                _mm256_add_epi32(d0, bias32),
-                                _mm256_add_epi32(d1, bias32),
-                            ),
-                        );
-                        let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
-                        let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
-                        let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
-                        let shuf = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
-                        _mm256_storeu_si256(
-                            d_ptr.add(cb << 3) as *mut __m256i,
-                            _mm256_shuffle_epi8(p16, shuf),
-                        );
-                        pos = pos1 + c1;
-                        cb += 2;
-                    }
-
-                    if _mm256_testz_si256(or_v, hi_mask32) != 0 {
+                if let Some(buf16) = cursor.active_i16_slice() {
+                    let safe_pairs = ((n_bytes - cb) >> 1).min(rem >> 4);
+                    if safe_pairs > 0 {
+                        let mut pos = cursor.pos;
+                        let end_cb = cb + (safe_pairs << 1);
+                        let buf_ptr = buf16.as_ptr();
+                        while cb < end_cb {
+                            let mb0 = *row_m.get_unchecked(cb) as usize;
+                            let mb1 = *row_m.get_unchecked(cb + 1) as usize;
+                            let c0 = *pop_ptr.add(mb0) as usize;
+                            let c1 = *pop_ptr.add(mb1) as usize;
+                            let pos1 = pos + c0;
+                            let v0 = _mm_loadu_si128(buf_ptr.add(pos) as *const __m128i);
+                            let v1 = _mm_loadu_si128(buf_ptr.add(pos1) as *const __m128i);
+                            let p16 = _mm256_inserti128_si256(_mm256_castsi128_si256(v0), v1, 1);
+                            let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                            let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
+                            let shuf = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+                            _mm256_storeu_si256(
+                                d_ptr.add(cb << 3) as *mut __m256i,
+                                _mm256_shuffle_epi8(p16, shuf),
+                            );
+                            pos = pos1 + c1;
+                            cb += 2;
+                        }
                         cursor.pos = pos;
                         continue;
-                    }
-                    // Cold: at least one loaded residual exceeded i16; rewind to exact scalar path
-                    cb = saved_cb;
-                } else if rem >= 8 {
-                    let mb0 = *row_m.get_unchecked(cb) as usize;
-                    let d0 = _mm256_loadu_si256(cursor.buf.as_ptr().add(cursor.pos) as *const __m256i);
-                    if _mm256_testz_si256(_mm256_add_epi32(d0, bias32), hi_mask32) != 0 {
-                        let p16 = _mm256_castsi256_si128(
-                            _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
-                        );
+                    } else if rem >= 8 {
+                        let mb0 = *row_m.get_unchecked(cb) as usize;
+                        let v0 = _mm_loadu_si128(buf16.as_ptr().add(cursor.pos) as *const __m128i);
                         let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
                         _mm_storeu_si128(
                             d_ptr.add(cb << 3) as *mut __m128i,
-                            _mm_shuffle_epi8(p16, s0),
+                            _mm_shuffle_epi8(v0, s0),
                         );
                         cursor.pos += *pop_ptr.add(mb0) as usize;
                         cb += 1;
                         continue;
+                    }
+                } else if let Some(buf32) = cursor.active_i32_slice() {
+                    // Each pair of mask bytes consumes <= 16 residuals and reads [pos..pos+c0+8] <= pos+16.
+                    let safe_pairs = ((n_bytes - cb) >> 1).min(rem >> 4);
+                    if safe_pairs > 0 {
+                        let saved_cb = cb;
+                        let mut pos = cursor.pos;
+                        let end_cb = cb + (safe_pairs << 1);
+                        let buf_ptr = buf32.as_ptr();
+                        let mut or_v = _mm256_setzero_si256();
+
+                        while cb + 4 <= end_cb {
+                            let mb0 = *row_m.get_unchecked(cb) as usize;
+                            let mb1 = *row_m.get_unchecked(cb + 1) as usize;
+                            let mb2 = *row_m.get_unchecked(cb + 2) as usize;
+                            let mb3 = *row_m.get_unchecked(cb + 3) as usize;
+                            let c0 = *pop_ptr.add(mb0) as usize;
+                            let c1 = *pop_ptr.add(mb1) as usize;
+                            let c2 = *pop_ptr.add(mb2) as usize;
+                            let c3 = *pop_ptr.add(mb3) as usize;
+                            let pos1 = pos + c0;
+                            let pos2 = pos1 + c1;
+                            let pos3 = pos2 + c2;
+
+                            let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
+                            let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
+                            let d2 = _mm256_loadu_si256(buf_ptr.add(pos2) as *const __m256i);
+                            let d3 = _mm256_loadu_si256(buf_ptr.add(pos3) as *const __m256i);
+                            let o01 = _mm256_or_si256(
+                                _mm256_add_epi32(d0, bias32),
+                                _mm256_add_epi32(d1, bias32),
+                            );
+                            let o23 = _mm256_or_si256(
+                                _mm256_add_epi32(d2, bias32),
+                                _mm256_add_epi32(d3, bias32),
+                            );
+                            or_v = _mm256_or_si256(or_v, _mm256_or_si256(o01, o23));
+
+                            let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+                            let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                            let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
+                            let shuf01 = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+                            _mm256_storeu_si256(
+                                d_ptr.add(cb << 3) as *mut __m256i,
+                                _mm256_shuffle_epi8(p01, shuf01),
+                            );
+
+                            let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d2, d3), 0xD8);
+                            let s2 = _mm_loadu_si128((*shuf_base.add(mb2)).as_ptr() as *const __m128i);
+                            let s3 = _mm_loadu_si128((*shuf_base.add(mb3)).as_ptr() as *const __m128i);
+                            let shuf23 = _mm256_inserti128_si256(_mm256_castsi128_si256(s2), s3, 1);
+                            _mm256_storeu_si256(
+                                d_ptr.add((cb + 2) << 3) as *mut __m256i,
+                                _mm256_shuffle_epi8(p23, shuf23),
+                            );
+
+                            pos = pos3 + c3;
+                            cb += 4;
+                        }
+                        while cb < end_cb {
+                            let mb0 = *row_m.get_unchecked(cb) as usize;
+                            let mb1 = *row_m.get_unchecked(cb + 1) as usize;
+                            let c0 = *pop_ptr.add(mb0) as usize;
+                            let c1 = *pop_ptr.add(mb1) as usize;
+                            let pos1 = pos + c0;
+
+                            let d0 = _mm256_loadu_si256(buf_ptr.add(pos) as *const __m256i);
+                            let d1 = _mm256_loadu_si256(buf_ptr.add(pos1) as *const __m256i);
+                            or_v = _mm256_or_si256(
+                                or_v,
+                                _mm256_or_si256(
+                                    _mm256_add_epi32(d0, bias32),
+                                    _mm256_add_epi32(d1, bias32),
+                                ),
+                            );
+                            let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d1), 0xD8);
+                            let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                            let s1 = _mm_loadu_si128((*shuf_base.add(mb1)).as_ptr() as *const __m128i);
+                            let shuf = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+                            _mm256_storeu_si256(
+                                d_ptr.add(cb << 3) as *mut __m256i,
+                                _mm256_shuffle_epi8(p16, shuf),
+                            );
+                            pos = pos1 + c1;
+                            cb += 2;
+                        }
+
+                        if _mm256_testz_si256(or_v, hi_mask32) != 0 {
+                            cursor.pos = pos;
+                            continue;
+                        }
+                        // Cold: at least one loaded residual exceeded i16; rewind to exact scalar path
+                        cb = saved_cb;
+                    } else if rem >= 8 {
+                        let mb0 = *row_m.get_unchecked(cb) as usize;
+                        let d0 = _mm256_loadu_si256(buf32.as_ptr().add(cursor.pos) as *const __m256i);
+                        if _mm256_testz_si256(_mm256_add_epi32(d0, bias32), hi_mask32) != 0 {
+                            let p16 = _mm256_castsi256_si128(
+                                _mm256_permute4x64_epi64(_mm256_packs_epi32(d0, d0), 0xD8),
+                            );
+                            let s0 = _mm_loadu_si128((*shuf_base.add(mb0)).as_ptr() as *const __m128i);
+                            _mm_storeu_si128(
+                                d_ptr.add(cb << 3) as *mut __m128i,
+                                _mm_shuffle_epi8(p16, s0),
+                            );
+                            cursor.pos += *pop_ptr.add(mb0) as usize;
+                            cb += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -2593,10 +3422,8 @@ mod simd_x86 {
                     let d = cursor.next_res()?;
                     if !fits_i16(d) {
                         let mut w = vec![0i32; width];
-                        for (dst_s, &src_s) in
-                            w[..(c_base + 8)].iter_mut().zip(&dst_i16[..(c_base + 8)])
-                        {
-                            *dst_s = src_s as i32;
+                        for (i, dst_s) in w.iter_mut().enumerate().take(c_base + 8) {
+                            *dst_s = *d_ptr.add(i) as i32;
                         }
                         w[c_base + bit] = d;
                         bits &= bits - 1;
@@ -2608,7 +3435,7 @@ mod simd_x86 {
                         wide_opt = Some(w);
                         break;
                     }
-                    *d_ptr.add(c_base + bit) = d as i16;
+                    d_ptr.add(c_base + bit).write(d as i16);
                     bits &= bits - 1;
                 }
             }
@@ -2623,7 +3450,7 @@ mod simd_x86 {
     fn expand_masked_row_residuals_sse2(
         cursor: &mut ResidualCursor<'_>,
         row_m: &[u8],
-        dst_i16: &mut [i16],
+        dst_i16: &mut [core::mem::MaybeUninit<i16>],
     ) -> Result<Option<Vec<i32>>, DepthError> {
         let width = dst_i16.len();
         let n_bytes = row_m.len();
@@ -2642,7 +3469,14 @@ mod simd_x86 {
                 if let Some(ref mut w) = wide_opt {
                     w[c0..c1].fill(0);
                 } else {
-                    dst_i16[c0..c1].fill(0);
+                    // SAFETY: `c1 <= width == dst_i16.len()`.
+                    unsafe {
+                        core::ptr::write_bytes(
+                            dst_i16.as_mut_ptr().add(c0).cast::<i16>(),
+                            0,
+                            c1 - c0,
+                        );
+                    }
                 }
                 continue;
             }
@@ -2654,24 +3488,44 @@ mod simd_x86 {
                 let mut off = run_start << 3;
                 let end = cb << 3;
                 while off < end {
-                    let chunk = cursor.take_chunk(end - off)?;
-                    let clen = chunk.len();
-                    if let Some(ref mut w) = wide_opt {
-                        w[off..off + clen].copy_from_slice(chunk);
-                    } else {
-                        let ok = unsafe {
-                            pack_i32_to_i16_sse2(chunk, &mut dst_i16[off..off + clen])
-                        };
-                        if !ok {
-                            let mut w = vec![0i32; width];
-                            for i in 0..off {
-                                w[i] = dst_i16[i] as i32;
+                    match cursor.take_chunk_adaptive(end - off)? {
+                        ResidualChunk::I16(c16) => {
+                            let clen = c16.len();
+                            if let Some(ref mut w) = wide_opt {
+                                for (dst_s, &v) in w[off..off + clen].iter_mut().zip(c16) {
+                                    *dst_s = v as i32;
+                                }
+                            } else {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        c16.as_ptr(),
+                                        dst_i16.as_mut_ptr().add(off).cast::<i16>(),
+                                        clen,
+                                    );
+                                }
                             }
-                            w[off..off + clen].copy_from_slice(chunk);
-                            wide_opt = Some(w);
+                            off += clen;
+                        }
+                        ResidualChunk::I32(chunk) => {
+                            let clen = chunk.len();
+                            if let Some(ref mut w) = wide_opt {
+                                w[off..off + clen].copy_from_slice(chunk);
+                            } else {
+                                let ok = unsafe {
+                                    pack_i32_to_i16_sse2(chunk, &mut dst_i16[off..off + clen])
+                                };
+                                if !ok {
+                                    let mut w = vec![0i32; width];
+                                    for i in 0..off {
+                                        w[i] = unsafe { dst_i16[i].assume_init() } as i32;
+                                    }
+                                    w[off..off + clen].copy_from_slice(chunk);
+                                    wide_opt = Some(w);
+                                }
+                            }
+                            off += clen;
                         }
                     }
-                    off += clen;
                 }
                 continue;
             }
@@ -2680,37 +3534,53 @@ mod simd_x86 {
             let c_base = cb << 3;
             let cnt = mb.count_ones() as usize;
             if wide_opt.is_none() && cursor.pos + cnt <= cursor.len {
-                dst_i16[c_base..c_base + 8].fill(0);
-                let src = &cursor.buf[cursor.pos..cursor.pos + cnt];
-                let mut or_b = 0i32;
-                let mut bits = mb;
-                let mut k = 0usize;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    let d = src[k];
-                    or_b |= d.wrapping_add(0x8000);
-                    dst_i16[c_base + bit] = d as i16;
-                    k += 1;
-                    bits &= bits - 1;
-                }
-                if (or_b & !0xFFFF) != 0 {
-                    let mut w = vec![0i32; width];
-                    for i in 0..c_base {
-                        w[i] = dst_i16[i] as i32;
+                if let Some(buf32) = cursor.active_i32_slice() {
+                    dst_i16[c_base..c_base + 8].fill(core::mem::MaybeUninit::new(0));
+                    let src = &buf32[cursor.pos..cursor.pos + cnt];
+                    let mut or_b = 0i32;
+                    let mut bits = mb;
+                    let mut k = 0usize;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let d = src[k];
+                        or_b |= d.wrapping_add(0x8000);
+                        dst_i16[c_base + bit].write(d as i16);
+                        k += 1;
+                        bits &= bits - 1;
                     }
-                    let mut bits2 = mb;
-                    let mut k2 = 0usize;
-                    while bits2 != 0 {
-                        let bit = bits2.trailing_zeros() as usize;
-                        w[c_base + bit] = src[k2];
-                        k2 += 1;
-                        bits2 &= bits2 - 1;
+                    if (or_b & !0xFFFF) != 0 {
+                        let mut w = vec![0i32; width];
+                        for i in 0..c_base {
+                            w[i] = unsafe { dst_i16[i].assume_init() } as i32;
+                        }
+                        let mut bits2 = mb;
+                        let mut k2 = 0usize;
+                        while bits2 != 0 {
+                            let bit = bits2.trailing_zeros() as usize;
+                            w[c_base + bit] = src[k2];
+                            k2 += 1;
+                            bits2 &= bits2 - 1;
+                        }
+                        wide_opt = Some(w);
                     }
-                    wide_opt = Some(w);
+                    cursor.pos += cnt;
+                    cb += 1;
+                    continue;
+                } else if let Some(buf16) = cursor.active_i16_slice() {
+                    dst_i16[c_base..c_base + 8].fill(core::mem::MaybeUninit::new(0));
+                    let src = &buf16[cursor.pos..cursor.pos + cnt];
+                    let mut bits = mb;
+                    let mut k = 0usize;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        dst_i16[c_base + bit].write(src[k]);
+                        k += 1;
+                        bits &= bits - 1;
+                    }
+                    cursor.pos += cnt;
+                    cb += 1;
+                    continue;
                 }
-                cursor.pos += cnt;
-                cb += 1;
-                continue;
             }
 
             if let Some(ref mut w) = wide_opt {
@@ -2722,7 +3592,7 @@ mod simd_x86 {
                     bits &= bits - 1;
                 }
             } else {
-                dst_i16[c_base..c_base + 8].fill(0);
+                dst_i16[c_base..c_base + 8].fill(core::mem::MaybeUninit::new(0));
                 let mut bits = mb;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
@@ -2730,7 +3600,7 @@ mod simd_x86 {
                     if !fits_i16(d) {
                         let mut w = vec![0i32; width];
                         for i in 0..(c_base + 8) {
-                            w[i] = dst_i16[i] as i32;
+                            w[i] = unsafe { dst_i16[i].assume_init() } as i32;
                         }
                         w[c_base + bit] = d;
                         bits &= bits - 1;
@@ -2742,7 +3612,7 @@ mod simd_x86 {
                         wide_opt = Some(w);
                         break;
                     }
-                    dst_i16[c_base + bit] = d as i16;
+                    dst_i16[c_base + bit].write(d as i16);
                     bits &= bits - 1;
                 }
             }
@@ -2756,7 +3626,7 @@ mod simd_x86 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconstruct_med2d_masked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         width: usize,
         height: usize,
@@ -2770,21 +3640,34 @@ mod simd_x86 {
         let mut r = 1usize;
 
         if avx2 && width >= 32 && height >= 17 {
-            let mut strip_res = vec![0i16; 16 * width];
+            let strip_cap = 16 * width;
+            let mut strip_res_vec: Vec<i16> = Vec::with_capacity(strip_cap);
+            let strip_res = &mut strip_res_vec.spare_capacity_mut()[..strip_cap];
             while r + 16 <= height {
                 let (d0_start, fc, sources) =
                     analyze_masked_strip_avx2(mask, r, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
+                    fill_uninit_u16(&mut frame[r * width..(r + 16) * width], zero_value);
                     r += 16;
                     continue;
                 }
                 if d0_start == 0 {
+                    let row_off = r * width;
+                    let (top, cur_half) = frame.split_at_mut(row_off);
+                    let prev = unsafe {
+                        core::slice::from_raw_parts(
+                            top.as_ptr().add(row_off - width).cast::<u16>(),
+                            width,
+                        )
+                    };
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
-                        frame,
+                        prev,
+                        &mut cur_half[..width],
                         mask,
                         r,
                         width,
+                        zero_value,
                         prev_row_first,
                         oor,
                     )?;
@@ -2797,7 +3680,13 @@ mod simd_x86 {
                 for k in 0..16usize {
                     let row_m = &mask[(r + k) * row_bytes..(r + k + 1) * row_bytes];
                     if fc[k].is_none() {
-                        strip_res[k * width..(k + 1) * width].fill(0);
+                        unsafe {
+                            core::ptr::write_bytes(
+                                strip_res.as_mut_ptr().add(k * width).cast::<i16>(),
+                                0,
+                                width,
+                            );
+                        }
                         if let Some(ref mut ws) = wide_strip {
                             ws[k * width..(k + 1) * width].fill(0);
                         }
@@ -2812,10 +3701,11 @@ mod simd_x86 {
                     };
                     if let Some(rw) = row_wide {
                         let ws = wide_strip.get_or_insert_with(|| {
-                            let mut v = vec![0i32; 16 * width];
+                            let mut v = vec![0i32; strip_cap];
                             for j in 0..k {
                                 for c in 0..width {
-                                    v[j * width + c] = strip_res[j * width + c] as i32;
+                                    v[j * width + c] =
+                                        unsafe { strip_res[j * width + c].assume_init() } as i32;
                                 }
                             }
                             v
@@ -2823,14 +3713,28 @@ mod simd_x86 {
                         ws[k * width..(k + 1) * width].copy_from_slice(&rw);
                     } else if let Some(ref mut ws) = wide_strip {
                         for c in 0..width {
-                            ws[k * width + c] = strip_res[k * width + c] as i32;
+                            ws[k * width + c] =
+                                unsafe { strip_res[k * width + c].assume_init() } as i32;
                         }
                     }
                 }
 
                 if let Some(ws) = wide_strip {
-                    reconstruct_masked_strip_from_i32(frame, mask, r, 16, width, &ws, prev_row_first, oor);
+                    reconstruct_masked_strip_from_i32(
+                        frame,
+                        mask,
+                        r,
+                        16,
+                        width,
+                        zero_value,
+                        &ws,
+                        prev_row_first,
+                        oor,
+                    );
                 } else {
+                    let strip_init = unsafe {
+                        core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                    };
                     unsafe {
                         reconstruct_med2d_masked_strip_avx2_16(
                             frame,
@@ -2839,7 +3743,7 @@ mod simd_x86 {
                             width,
                             zero_value,
                             d0_start,
-                            &strip_res,
+                            strip_init,
                             &fc,
                             &sources,
                             prev_row_first,
@@ -2858,13 +3762,20 @@ mod simd_x86 {
                 let (d0_start, fc, sources) =
                     analyze_masked_strip_avx2(&pad_mask, 1, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
+                    fill_uninit_u16(&mut frame[r * width..height * width], zero_value);
                     r = height;
                 } else if d0_start != 0 {
                     let mut wide_strip: Option<Vec<i32>> = None;
                     for k in 0..rem {
                         let row_m = &pad_mask[(1 + k) * row_bytes..(2 + k) * row_bytes];
                         if fc[k].is_none() {
-                            strip_res[k * width..(k + 1) * width].fill(0);
+                            unsafe {
+                                core::ptr::write_bytes(
+                                    strip_res.as_mut_ptr().add(k * width).cast::<i16>(),
+                                    0,
+                                    width,
+                                );
+                            }
                             if let Some(ref mut ws) = wide_strip {
                                 ws[k * width..(k + 1) * width].fill(0);
                             }
@@ -2882,7 +3793,9 @@ mod simd_x86 {
                                 let mut v = vec![0i32; rem * width];
                                 for j in 0..k {
                                     for c in 0..width {
-                                        v[j * width + c] = strip_res[j * width + c] as i32;
+                                        v[j * width + c] =
+                                            unsafe { strip_res[j * width + c].assume_init() }
+                                                as i32;
                                     }
                                 }
                                 v
@@ -2890,7 +3803,8 @@ mod simd_x86 {
                             ws[k * width..(k + 1) * width].copy_from_slice(&rw);
                         } else if let Some(ref mut ws) = wide_strip {
                             for c in 0..width {
-                                ws[k * width + c] = strip_res[k * width + c] as i32;
+                                ws[k * width + c] =
+                                    unsafe { strip_res[k * width + c].assume_init() } as i32;
                             }
                         }
                     }
@@ -2901,12 +3815,22 @@ mod simd_x86 {
                             r,
                             rem,
                             width,
+                            zero_value,
                             &ws,
                             prev_row_first,
                             oor,
                         );
                     } else {
-                        strip_res[rem * width..16 * width].fill(0);
+                        unsafe {
+                            core::ptr::write_bytes(
+                                strip_res.as_mut_ptr().add(rem * width).cast::<i16>(),
+                                0,
+                                strip_cap - rem * width,
+                            );
+                        }
+                        let strip_init = unsafe {
+                            core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                        };
                         unsafe {
                             reconstruct_med2d_masked_strip_avx2_16(
                                 &mut frame[(r - 1) * width..(r + 16) * width],
@@ -2915,7 +3839,7 @@ mod simd_x86 {
                                 width,
                                 zero_value,
                                 d0_start,
-                                &strip_res,
+                                strip_init,
                                 &fc,
                                 &sources,
                                 prev_row_first,
@@ -2929,21 +3853,34 @@ mod simd_x86 {
         }
 
         if width >= 16 && r + 8 <= height {
-            let mut strip_res = vec![0i16; 8 * width];
+            let strip_cap = 8 * width;
+            let mut strip_res_vec: Vec<i16> = Vec::with_capacity(strip_cap);
+            let strip_res = &mut strip_res_vec.spare_capacity_mut()[..strip_cap];
             while r + 8 <= height {
                 let (can_wave, fc, sources) =
                     analyze_masked_strip::<8>(mask, r, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
+                    fill_uninit_u16(&mut frame[r * width..(r + 8) * width], zero_value);
                     r += 8;
                     continue;
                 }
                 if !can_wave {
+                    let row_off = r * width;
+                    let (top, cur_half) = frame.split_at_mut(row_off);
+                    let prev = unsafe {
+                        core::slice::from_raw_parts(
+                            top.as_ptr().add(row_off - width).cast::<u16>(),
+                            width,
+                        )
+                    };
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
-                        frame,
+                        prev,
+                        &mut cur_half[..width],
                         mask,
                         r,
                         width,
+                        zero_value,
                         prev_row_first,
                         oor,
                     )?;
@@ -2955,7 +3892,13 @@ mod simd_x86 {
                 for k in 0..8usize {
                     let row_m = &mask[(r + k) * row_bytes..(r + k + 1) * row_bytes];
                     if fc[k].is_none() {
-                        strip_res[k * width..(k + 1) * width].fill(0);
+                        unsafe {
+                            core::ptr::write_bytes(
+                                strip_res.as_mut_ptr().add(k * width).cast::<i16>(),
+                                0,
+                                width,
+                            );
+                        }
                         if let Some(ref mut ws) = wide_strip {
                             ws[k * width..(k + 1) * width].fill(0);
                         }
@@ -2978,10 +3921,11 @@ mod simd_x86 {
                     };
                     if let Some(rw) = row_wide {
                         let ws = wide_strip.get_or_insert_with(|| {
-                            let mut v = vec![0i32; 8 * width];
+                            let mut v = vec![0i32; strip_cap];
                             for j in 0..k {
                                 for c in 0..width {
-                                    v[j * width + c] = strip_res[j * width + c] as i32;
+                                    v[j * width + c] =
+                                        unsafe { strip_res[j * width + c].assume_init() } as i32;
                                 }
                             }
                             v
@@ -2989,14 +3933,28 @@ mod simd_x86 {
                         ws[k * width..(k + 1) * width].copy_from_slice(&rw);
                     } else if let Some(ref mut ws) = wide_strip {
                         for c in 0..width {
-                            ws[k * width + c] = strip_res[k * width + c] as i32;
+                            ws[k * width + c] =
+                                unsafe { strip_res[k * width + c].assume_init() } as i32;
                         }
                     }
                 }
 
                 if let Some(ws) = wide_strip {
-                    reconstruct_masked_strip_from_i32(frame, mask, r, 8, width, &ws, prev_row_first, oor);
+                    reconstruct_masked_strip_from_i32(
+                        frame,
+                        mask,
+                        r,
+                        8,
+                        width,
+                        zero_value,
+                        &ws,
+                        prev_row_first,
+                        oor,
+                    );
                 } else {
+                    let strip_init = unsafe {
+                        core::slice::from_raw_parts(strip_res.as_ptr().cast::<i16>(), strip_cap)
+                    };
                     unsafe {
                         reconstruct_med2d_masked_strip_sse2_8(
                             frame,
@@ -3004,7 +3962,7 @@ mod simd_x86 {
                             r,
                             width,
                             zero_value,
-                            &strip_res,
+                            strip_init,
                             &fc,
                             &sources,
                             prev_row_first,
@@ -3017,7 +3975,22 @@ mod simd_x86 {
         }
 
         while r < height {
-            reconstruct_med2d_masked_row_scalar(cursor, frame, mask, r, width, prev_row_first, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_masked_row_scalar(
+                cursor,
+                prev,
+                &mut cur_half[..width],
+                mask,
+                r,
+                width,
+                zero_value,
+                prev_row_first,
+                oor,
+            )?;
             r += 1;
         }
         Ok(())
@@ -3038,7 +4011,7 @@ mod simd_x86 {
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn reconstruct_med2d_masked_strip_avx2_16(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         r0: usize,
         width: usize,
@@ -3054,6 +4027,7 @@ mod simd_x86 {
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 16];
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Staggered triangular prologue:
         //    Half A (k = 0..8):  row r0 + k, cols 0..(d0_start - k)
@@ -3067,7 +4041,7 @@ mod simd_x86 {
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
                     let kp_end = if kp < 8 { d0_start - kp } else { d0_start - 8 - kp };
                     if fcp < kp_end {
-                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                        *frame_ptr.add((r0 + kp) * width + fcp) as i32
                     } else {
                         0
                     }
@@ -3075,13 +4049,18 @@ mod simd_x86 {
             };
             let end_c = if k < 8 { d0_start - k } else { d0_start - 8 - k };
             let start_c = fc[k].unwrap_or(end_c).min(end_c);
+            for col in 0..start_c {
+                frame_ptr.add(row_off + col).write(zero_value);
+            }
             for col in start_c..end_c {
                 if mask_is_valid(mask, row_off + col) {
-                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                     let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    frame_ptr.add(row_off + col).write(val as u16);
                     last_valid = val;
+                } else {
+                    frame_ptr.add(row_off + col).write(zero_value);
                 }
             }
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
@@ -3095,7 +4074,7 @@ mod simd_x86 {
         let d_b_start = d0_start - 16;
         for k in 0..8usize {
             let col_a = d0_start - 1 - k;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col_a) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + k) * width + col_a) {
                 a_ok_bits |= 1u16 << k;
             }
@@ -3104,7 +4083,7 @@ mod simd_x86 {
             }
             let col_b = d_b_start - 1 - k;
             c_init[8 + k] =
-                (*frame.get_unchecked((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
+                (*frame_ptr.add((r0 + 7 + k) * width + col_b) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + 8 + k) * width + col_b) {
                 a_ok_bits |= 1u16 << (8 + k);
             }
@@ -3122,10 +4101,10 @@ mod simd_x86 {
         let mut m_c = expand_u16_mask_to_i16x16_avx2(c_ok_bits, bit_masks);
         let sign16 = _mm256_set1_epi16(i16::MIN);
         let zero_val_biased = _mm256_set1_epi16((zero_value ^ 0x8000) as i16);
+        let zero_val_128 = _mm_set1_epi16(zero_value as i16);
         let mut oor_v = _mm256_setzero_si256();
         let mask8_tbl = MASK8_TO_I16X8.as_ptr();
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_a_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let top_b_ptr = frame_ptr.add((r0 + 7) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
@@ -3157,12 +4136,19 @@ mod simd_x86 {
                 mb_w1 |= ((w >> (8 - j)) as u8 as u64) << (j * 8);
             }
 
-            // Fast skip: completely empty 16x8 tile (e.g., sky band)
+            // Fast skip: completely empty 16x8 tile (e.g., sky band) — write zero_value directly
             if (mb_w0 | mb_w1) == 0
                 && top_m_a == 0
                 && top_m_b == 0
                 && _mm256_movemask_epi8(_mm256_or_si256(m_a, m_c)) == 0
             {
+                let fp0 = f_ptr.add(d0);
+                let fp1 = f_ptr.add(8 * width + d_b);
+                for k in 0..8usize {
+                    let off = k * diag_stride;
+                    _mm_storeu_si128(fp0.add(off) as *mut __m128i, zero_val_128);
+                    _mm_storeu_si128(fp1.add(off) as *mut __m128i, zero_val_128);
+                }
                 d0 += 8;
                 continue;
             }
@@ -3316,11 +4302,13 @@ mod simd_x86 {
                 let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
                 for col in start_c..width {
                     if mask_is_valid(mask, row_off + col) {
-                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                         let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                         o |= val;
-                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        frame_ptr.add(row_off + col).write(val as u16);
                         last_valid = val;
+                    } else {
+                        frame_ptr.add(row_off + col).write(zero_value);
                     }
                 }
             }
@@ -3329,7 +4317,7 @@ mod simd_x86 {
         // Update prev_row_first from the last non-empty row in this strip
         for k in (0..16usize).rev() {
             if let Some(c0) = fc[k] {
-                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                *prev_row_first = *frame_ptr.add((r0 + k) * width + c0) as i32;
                 break;
             }
         }
@@ -3340,7 +4328,7 @@ mod simd_x86 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn reconstruct_med2d_masked_strip_sse2_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         r0: usize,
         width: usize,
@@ -3355,6 +4343,7 @@ mod simd_x86 {
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 8];
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..=(7 - k)
         for k in 0..8usize {
@@ -3365,7 +4354,7 @@ mod simd_x86 {
                 PrevRowSource::Known(v) => v,
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
                     if fcp < 8 - kp {
-                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                        *frame_ptr.add((r0 + kp) * width + fcp) as i32
                     } else {
                         0
                     }
@@ -3374,11 +4363,13 @@ mod simd_x86 {
             let end_c = 8 - k;
             for col in 0..end_c {
                 if mask_is_valid(mask, row_off + col) {
-                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                     let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    frame_ptr.add(row_off + col).write(val as u16);
                     last_valid = val;
+                } else {
+                    frame_ptr.add(row_off + col).write(zero_value);
                 }
             }
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
@@ -3390,8 +4381,8 @@ mod simd_x86 {
         let mut c_ok_bits = 0u8;
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + k) * width + col) {
                 a_ok_bits |= 1u8 << k;
             }
@@ -3407,8 +4398,8 @@ mod simd_x86 {
         let zero_val_v = _mm_set1_epi16(zero_value as i16);
         let mut oor_v = _mm_setzero_si128();
 
-        let top_ptr = frame.as_ptr().add((r0 - 1) * width);
-        let f_ptr = frame.as_mut_ptr().add(r0 * width);
+        let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
+        let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
         let m_ptr = mask.as_ptr();
 
@@ -3427,6 +4418,9 @@ mod simd_x86 {
             let mb_u64 = u64::from_le_bytes(row_mb);
 
             if mb_u64 == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+                for k in 0..8usize {
+                    _mm_storeu_si128(f_ptr.add(k * width + (d0 - k)) as *mut __m128i, zero_val_v);
+                }
                 d0 += 8;
                 continue;
             }
@@ -3541,11 +4535,13 @@ mod simd_x86 {
                 let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
                 for col in start_c..width {
                     if mask_is_valid(mask, row_off + col) {
-                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                         let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                         o |= val;
-                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        frame_ptr.add(row_off + col).write(val as u16);
                         last_valid = val;
+                    } else {
+                        frame_ptr.add(row_off + col).write(zero_value);
                     }
                 }
             }
@@ -3553,7 +4549,7 @@ mod simd_x86 {
 
         for k in (0..8usize).rev() {
             if let Some(c0) = fc[k] {
-                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                *prev_row_first = *frame_ptr.add((r0 + k) * width + c0) as i32;
                 break;
             }
         }
@@ -3575,10 +4571,10 @@ mod simd_neon {
     use core::arch::aarch64::*;
 
     use super::{
-        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
-        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
-        reconstruct_unmasked_strip_from_i32, transpose_8x8_bits_u64, zigzag_encode, PrevRowSource,
-        ResidualCursor, EXPAND_SHUF_I16,
+        analyze_masked_strip, fill_uninit_u16, fits_i16, med2d, med2d_masked_ptr,
+        reconstruct_masked_strip_from_i32, reconstruct_med2d_masked_row_scalar,
+        reconstruct_med2d_unmasked_row_scalar, reconstruct_unmasked_strip_from_i32,
+        transpose_8x8_bits_u64, zigzag_encode, PrevRowSource, ResidualCursor, EXPAND_SHUF_I16,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -3592,7 +4588,7 @@ mod simd_neon {
     #[inline(never)]
     pub(super) fn horiz_prefix_sum_u16(
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
@@ -3605,7 +4601,7 @@ mod simd_neon {
             let mut oor_v = zero;
             let mut i = 0usize;
             let r_ptr = res.as_ptr();
-            let d_ptr = dst.as_mut_ptr();
+            let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
             while i + 8 <= n {
                 let d0 = vld1q_s32(r_ptr.add(i));
@@ -3652,7 +4648,7 @@ mod simd_neon {
     pub(super) fn temporal_add_u16(
         prev: &[u16],
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         let n = res.len();
@@ -3664,7 +4660,7 @@ mod simd_neon {
             let mut i = 0usize;
             let p_ptr = prev.as_ptr();
             let r_ptr = res.as_ptr();
-            let d_ptr = dst.as_mut_ptr();
+            let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
             while i + 8 <= n {
                 let p16 = vld1q_u16(p_ptr.add(i));
@@ -4204,7 +5200,7 @@ mod simd_neon {
 
     pub(super) fn reconstruct_med2d_unmasked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         width: usize,
         height: usize,
         oor: &mut i32,
@@ -4245,7 +5241,12 @@ mod simd_neon {
         }
 
         while r < height {
-            reconstruct_med2d_unmasked_row_scalar(cursor, frame, r, width, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_unmasked_row_scalar(cursor, prev, &mut cur_half[..width], oor)?;
             r += 1;
         }
         Ok(())
@@ -4253,7 +5254,7 @@ mod simd_neon {
 
     #[inline(never)]
     unsafe fn reconstruct_med2d_unmasked_strip_neon_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         r0: usize,
         width: usize,
         strip_res: &[i16],
@@ -4261,24 +5262,24 @@ mod simd_neon {
     ) {
         debug_assert!(r0 >= 1 && width >= 16);
         let mut o = *oor;
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..(8 - k)
         for k in 0..8usize {
             let r = r0 + k;
             let row_res = &strip_res[k * width..(k + 1) * width];
-            let (top_half, cur_half) = frame.split_at_mut(r * width);
-            let prev = &top_half[(r - 1) * width..];
-            let cur = &mut cur_half[..width];
-            let mut up_left = *prev.get_unchecked(0) as i32;
+            let prev = frame_ptr.add((r - 1) * width) as *const u16;
+            let cur = frame_ptr.add(r * width);
+            let mut up_left = *prev as i32;
             let mut left = up_left.wrapping_add(*row_res.get_unchecked(0) as i32);
             o |= left;
-            *cur.get_unchecked_mut(0) = left as u16;
+            cur.write(left as u16);
             let end_c = 8 - k;
             for col in 1..end_c {
-                let up = *prev.get_unchecked(col) as i32;
+                let up = *prev.add(col) as i32;
                 let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                 o |= val;
-                *cur.get_unchecked_mut(col) = val as u16;
+                cur.add(col).write(val as u16);
                 left = val;
                 up_left = up;
             }
@@ -4288,15 +5289,14 @@ mod simd_neon {
         let mut c_init = [0i16; 8];
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
         }
         let mut a = vld1q_s16(a_init.as_ptr());
         let mut c = vld1q_s16(c_init.as_ptr());
         let sign16 = vdupq_n_s16(i16::MIN);
         let mut oor_v = vdupq_n_s16(0);
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
@@ -4350,16 +5350,15 @@ mod simd_neon {
             let start_c = d0 - k;
             if start_c < width {
                 let row_res = &strip_res[k * width..(k + 1) * width];
-                let (top_half, cur_half) = frame.split_at_mut(r * width);
-                let prev = &top_half[(r - 1) * width..];
-                let cur = &mut cur_half[..width];
-                let mut left = *cur.get_unchecked(start_c - 1) as i32;
-                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                let prev = frame_ptr.add((r - 1) * width) as *const u16;
+                let cur = frame_ptr.add(r * width);
+                let mut left = *cur.add(start_c - 1) as i32;
+                let mut up_left = *prev.add(start_c - 1) as i32;
                 for col in start_c..width {
-                    let up = *prev.get_unchecked(col) as i32;
+                    let up = *prev.add(col) as i32;
                     let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *cur.get_unchecked_mut(col) = val as u16;
+                    cur.add(col).write(val as u16);
                     left = val;
                     up_left = up;
                 }
@@ -4434,24 +5433,26 @@ mod simd_neon {
             let c_base = cb << 3;
             let cnt = mb.count_ones() as usize;
             if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
-                let d0 = vld1q_s32(cursor.buf.as_ptr().add(cursor.pos));
-                let d1 = vld1q_s32(cursor.buf.as_ptr().add(cursor.pos + 4));
-                let or_v = vorrq_s32(vaddq_s32(d0, bias32), vaddq_s32(d1, bias32));
-                let or_s = vgetq_lane_s32::<0>(or_v)
-                    | vgetq_lane_s32::<1>(or_v)
-                    | vgetq_lane_s32::<2>(or_v)
-                    | vgetq_lane_s32::<3>(or_v);
-                if (or_s & !0xFFFF) == 0 {
-                    let p16 = vcombine_s16(vqmovn_s32(d0), vqmovn_s32(d1));
-                    let shuf = vld1q_u8(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr());
-                    let scattered = vreinterpretq_s16_u8(vqtbl1q_u8(
-                        vreinterpretq_u8_s16(p16),
-                        shuf,
-                    ));
-                    vst1q_s16(d_ptr.add(c_base), scattered);
-                    cursor.pos += cnt;
-                    cb += 1;
-                    continue;
+                if let Some(buf32) = cursor.active_i32_slice() {
+                    let d0 = vld1q_s32(buf32.as_ptr().add(cursor.pos));
+                    let d1 = vld1q_s32(buf32.as_ptr().add(cursor.pos + 4));
+                    let or_v = vorrq_s32(vaddq_s32(d0, bias32), vaddq_s32(d1, bias32));
+                    let or_s = vgetq_lane_s32::<0>(or_v)
+                        | vgetq_lane_s32::<1>(or_v)
+                        | vgetq_lane_s32::<2>(or_v)
+                        | vgetq_lane_s32::<3>(or_v);
+                    if (or_s & !0xFFFF) == 0 {
+                        let p16 = vcombine_s16(vqmovn_s32(d0), vqmovn_s32(d1));
+                        let shuf = vld1q_u8(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr());
+                        let scattered = vreinterpretq_s16_u8(vqtbl1q_u8(
+                            vreinterpretq_u8_s16(p16),
+                            shuf,
+                        ));
+                        vst1q_s16(d_ptr.add(c_base), scattered);
+                        cursor.pos += cnt;
+                        cb += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -4499,7 +5500,7 @@ mod simd_neon {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconstruct_med2d_masked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         width: usize,
         height: usize,
@@ -4517,16 +5518,27 @@ mod simd_neon {
                 let (can_wave, fc, sources) =
                     analyze_masked_strip::<8>(mask, r, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
+                    fill_uninit_u16(&mut frame[r * width..(r + 8) * width], zero_value);
                     r += 8;
                     continue;
                 }
                 if !can_wave {
+                    let row_off = r * width;
+                    let (top, cur_half) = frame.split_at_mut(row_off);
+                    let prev = unsafe {
+                        core::slice::from_raw_parts(
+                            top.as_ptr().add(row_off - width).cast::<u16>(),
+                            width,
+                        )
+                    };
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
-                        frame,
+                        prev,
+                        &mut cur_half[..width],
                         mask,
                         r,
                         width,
+                        zero_value,
                         prev_row_first,
                         oor,
                     )?;
@@ -4576,6 +5588,7 @@ mod simd_neon {
                         r,
                         8,
                         width,
+                        zero_value,
                         &ws,
                         prev_row_first,
                         oor,
@@ -4601,7 +5614,22 @@ mod simd_neon {
         }
 
         while r < height {
-            reconstruct_med2d_masked_row_scalar(cursor, frame, mask, r, width, prev_row_first, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_masked_row_scalar(
+                cursor,
+                prev,
+                &mut cur_half[..width],
+                mask,
+                r,
+                width,
+                zero_value,
+                prev_row_first,
+                oor,
+            )?;
             r += 1;
         }
         Ok(())
@@ -4610,7 +5638,7 @@ mod simd_neon {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn reconstruct_med2d_masked_strip_neon_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         r0: usize,
         width: usize,
@@ -4625,6 +5653,7 @@ mod simd_neon {
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 8];
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..(8 - k)
         for k in 0..8usize {
@@ -4635,7 +5664,7 @@ mod simd_neon {
                 PrevRowSource::Known(v) => v,
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
                     if fcp < 8 - kp {
-                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                        *frame_ptr.add((r0 + kp) * width + fcp) as i32
                     } else {
                         0
                     }
@@ -4644,11 +5673,13 @@ mod simd_neon {
             let end_c = 8 - k;
             for col in 0..end_c {
                 if mask_is_valid(mask, row_off + col) {
-                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                     let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    frame_ptr.add(row_off + col).write(val as u16);
                     last_valid = val;
+                } else {
+                    frame_ptr.add(row_off + col).write(zero_value);
                 }
             }
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
@@ -4660,8 +5691,8 @@ mod simd_neon {
         let mut c_ok_bits = 0u8;
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + k) * width + col) {
                 a_ok_bits |= 1u8 << k;
             }
@@ -4678,7 +5709,6 @@ mod simd_neon {
         let bit_masks = vld1q_u16(BIT_MASKS_U16.as_ptr());
         let mut oor_v = vdupq_n_s16(0);
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
@@ -4697,6 +5727,10 @@ mod simd_neon {
             }
 
             if mb_u64 == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+                let zv_u16 = vreinterpretq_u16_s16(zero_val_v);
+                for k in 0..8usize {
+                    vst1q_u16(f_ptr.add(k * width + (d0 - k)), zv_u16);
+                }
                 d0 += 8;
                 continue;
             }
@@ -4807,11 +5841,13 @@ mod simd_neon {
                 let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
                 for col in start_c..width {
                     if mask_is_valid(mask, row_off + col) {
-                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                         let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                         o |= val;
-                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        frame_ptr.add(row_off + col).write(val as u16);
                         last_valid = val;
+                    } else {
+                        frame_ptr.add(row_off + col).write(zero_value);
                     }
                 }
             }
@@ -4819,7 +5855,7 @@ mod simd_neon {
 
         for k in (0..8usize).rev() {
             if let Some(c0) = fc[k] {
-                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                *prev_row_first = *frame_ptr.add((r0 + k) * width + c0) as i32;
                 break;
             }
         }
@@ -4841,10 +5877,10 @@ mod simd_wasm {
     use core::arch::wasm32::*;
 
     use super::{
-        analyze_masked_strip, fits_i16, med2d, med2d_masked, reconstruct_masked_strip_from_i32,
-        reconstruct_med2d_masked_row_scalar, reconstruct_med2d_unmasked_row_scalar,
-        reconstruct_unmasked_strip_from_i32, zigzag_encode, PrevRowSource, ResidualCursor,
-        EXPAND_SHUF_I16,
+        analyze_masked_strip, fill_uninit_u16, fits_i16, med2d, med2d_masked_ptr,
+        reconstruct_masked_strip_from_i32, reconstruct_med2d_masked_row_scalar,
+        reconstruct_med2d_unmasked_row_scalar, reconstruct_unmasked_strip_from_i32, zigzag_encode,
+        PrevRowSource, ResidualCursor, EXPAND_SHUF_I16,
     };
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
@@ -4856,7 +5892,7 @@ mod simd_wasm {
     #[inline(never)]
     pub(super) fn horiz_prefix_sum_u16(
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         left: &mut i32,
         oor: &mut i32,
     ) {
@@ -4869,7 +5905,7 @@ mod simd_wasm {
             let mut oor_v = zero;
             let mut i = 0usize;
             let r_ptr = res.as_ptr();
-            let d_ptr = dst.as_mut_ptr();
+            let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
             while i + 8 <= n {
                 let d0 = v128_load(r_ptr.add(i).cast());
@@ -4912,7 +5948,7 @@ mod simd_wasm {
     pub(super) fn temporal_add_u16(
         prev: &[u16],
         res: &[i32],
-        dst: &mut [u16],
+        dst: &mut [core::mem::MaybeUninit<u16>],
         oor: &mut i32,
     ) {
         let n = res.len();
@@ -4924,7 +5960,7 @@ mod simd_wasm {
             let mut i = 0usize;
             let p_ptr = prev.as_ptr();
             let r_ptr = res.as_ptr();
-            let d_ptr = dst.as_mut_ptr();
+            let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
             while i + 8 <= n {
                 let p16 = v128_load(p_ptr.add(i).cast());
@@ -5365,7 +6401,7 @@ mod simd_wasm {
 
     pub(super) fn reconstruct_med2d_unmasked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         width: usize,
         height: usize,
         oor: &mut i32,
@@ -5406,7 +6442,12 @@ mod simd_wasm {
         }
 
         while r < height {
-            reconstruct_med2d_unmasked_row_scalar(cursor, frame, r, width, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_unmasked_row_scalar(cursor, prev, &mut cur_half[..width], oor)?;
             r += 1;
         }
         Ok(())
@@ -5414,7 +6455,7 @@ mod simd_wasm {
 
     #[inline(never)]
     unsafe fn reconstruct_med2d_unmasked_strip_wasm_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         r0: usize,
         width: usize,
         strip_res: &[i16],
@@ -5422,24 +6463,24 @@ mod simd_wasm {
     ) {
         debug_assert!(r0 >= 1 && width >= 16);
         let mut o = *oor;
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..(8 - k)
         for k in 0..8usize {
             let r = r0 + k;
             let row_res = &strip_res[k * width..(k + 1) * width];
-            let (top_half, cur_half) = frame.split_at_mut(r * width);
-            let prev = &top_half[(r - 1) * width..];
-            let cur = &mut cur_half[..width];
-            let mut up_left = *prev.get_unchecked(0) as i32;
+            let prev = frame_ptr.add((r - 1) * width) as *const u16;
+            let cur = frame_ptr.add(r * width);
+            let mut up_left = *prev as i32;
             let mut left = up_left.wrapping_add(*row_res.get_unchecked(0) as i32);
             o |= left;
-            *cur.get_unchecked_mut(0) = left as u16;
+            cur.write(left as u16);
             let end_c = 8 - k;
             for col in 1..end_c {
-                let up = *prev.get_unchecked(col) as i32;
+                let up = *prev.add(col) as i32;
                 let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                 o |= val;
-                *cur.get_unchecked_mut(col) = val as u16;
+                cur.add(col).write(val as u16);
                 left = val;
                 up_left = up;
             }
@@ -5449,15 +6490,14 @@ mod simd_wasm {
         let mut c_init = [0i16; 8];
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
         }
         let mut a = v128_load(a_init.as_ptr().cast());
         let mut c = v128_load(c_init.as_ptr().cast());
         let sign16 = i16x8_splat(i16::MIN);
         let mut oor_v = i16x8_splat(0);
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
@@ -5511,16 +6551,15 @@ mod simd_wasm {
             let start_c = d0 - k;
             if start_c < width {
                 let row_res = &strip_res[k * width..(k + 1) * width];
-                let (top_half, cur_half) = frame.split_at_mut(r * width);
-                let prev = &top_half[(r - 1) * width..];
-                let cur = &mut cur_half[..width];
-                let mut left = *cur.get_unchecked(start_c - 1) as i32;
-                let mut up_left = *prev.get_unchecked(start_c - 1) as i32;
+                let prev = frame_ptr.add((r - 1) * width) as *const u16;
+                let cur = frame_ptr.add(r * width);
+                let mut left = *cur.add(start_c - 1) as i32;
+                let mut up_left = *prev.add(start_c - 1) as i32;
                 for col in start_c..width {
-                    let up = *prev.get_unchecked(col) as i32;
+                    let up = *prev.add(col) as i32;
                     let val = med2d(left, up, up_left).wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *cur.get_unchecked_mut(col) = val as u16;
+                    cur.add(col).write(val as u16);
                     left = val;
                     up_left = up;
                 }
@@ -5595,20 +6634,23 @@ mod simd_wasm {
             let c_base = cb << 3;
             let cnt = mb.count_ones() as usize;
             if wide_opt.is_none() && cursor.pos + 8 <= cursor.len {
-                let d0 = v128_load(cursor.buf.as_ptr().add(cursor.pos).cast());
-                let d1 = v128_load(cursor.buf.as_ptr().add(cursor.pos + 4).cast());
-                let or_v = v128_or(i32x4_add(d0, bias32), i32x4_add(d1, bias32));
-                let or_s = i32x4_extract_lane::<0>(or_v)
-                    | i32x4_extract_lane::<1>(or_v)
-                    | i32x4_extract_lane::<2>(or_v)
-                    | i32x4_extract_lane::<3>(or_v);
-                if (or_s & !0xFFFF) == 0 {
-                    let p16 = i16x8_narrow_i32x4(d0, d1);
-                    let shuf = v128_load(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr().cast());
-                    v128_store(d_ptr.add(c_base).cast(), i8x16_swizzle(p16, shuf));
-                    cursor.pos += cnt;
-                    cb += 1;
-                    continue;
+                if let Some(buf32) = cursor.active_i32_slice() {
+                    let d0 = v128_load(buf32.as_ptr().add(cursor.pos).cast());
+                    let d1 = v128_load(buf32.as_ptr().add(cursor.pos + 4).cast());
+                    let or_v = v128_or(i32x4_add(d0, bias32), i32x4_add(d1, bias32));
+                    let or_s = i32x4_extract_lane::<0>(or_v)
+                        | i32x4_extract_lane::<1>(or_v)
+                        | i32x4_extract_lane::<2>(or_v)
+                        | i32x4_extract_lane::<3>(or_v);
+                    if (or_s & !0xFFFF) == 0 {
+                        let p16 = i16x8_narrow_i32x4(d0, d1);
+                        let shuf =
+                            v128_load(EXPAND_SHUF_I16.get_unchecked(mb as usize).as_ptr().cast());
+                        v128_store(d_ptr.add(c_base).cast(), i8x16_swizzle(p16, shuf));
+                        cursor.pos += cnt;
+                        cb += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -5656,7 +6698,7 @@ mod simd_wasm {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconstruct_med2d_masked_rows(
         cursor: &mut ResidualCursor<'_>,
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         width: usize,
         height: usize,
@@ -5674,16 +6716,27 @@ mod simd_wasm {
                 let (can_wave, fc, sources) =
                     analyze_masked_strip::<8>(mask, r, width, *prev_row_first);
                 if fc.iter().all(Option::is_none) {
+                    fill_uninit_u16(&mut frame[r * width..(r + 8) * width], zero_value);
                     r += 8;
                     continue;
                 }
                 if !can_wave {
+                    let row_off = r * width;
+                    let (top, cur_half) = frame.split_at_mut(row_off);
+                    let prev = unsafe {
+                        core::slice::from_raw_parts(
+                            top.as_ptr().add(row_off - width).cast::<u16>(),
+                            width,
+                        )
+                    };
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
-                        frame,
+                        prev,
+                        &mut cur_half[..width],
                         mask,
                         r,
                         width,
+                        zero_value,
                         prev_row_first,
                         oor,
                     )?;
@@ -5733,6 +6786,7 @@ mod simd_wasm {
                         r,
                         8,
                         width,
+                        zero_value,
                         &ws,
                         prev_row_first,
                         oor,
@@ -5758,7 +6812,22 @@ mod simd_wasm {
         }
 
         while r < height {
-            reconstruct_med2d_masked_row_scalar(cursor, frame, mask, r, width, prev_row_first, oor)?;
+            let row_off = r * width;
+            let (top, cur_half) = frame.split_at_mut(row_off);
+            let prev = unsafe {
+                core::slice::from_raw_parts(top.as_ptr().add(row_off - width).cast::<u16>(), width)
+            };
+            reconstruct_med2d_masked_row_scalar(
+                cursor,
+                prev,
+                &mut cur_half[..width],
+                mask,
+                r,
+                width,
+                zero_value,
+                prev_row_first,
+                oor,
+            )?;
             r += 1;
         }
         Ok(())
@@ -5767,7 +6836,7 @@ mod simd_wasm {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn reconstruct_med2d_masked_strip_wasm_8(
-        frame: &mut [u16],
+        frame: &mut [core::mem::MaybeUninit<u16>],
         mask: &[u8],
         r0: usize,
         width: usize,
@@ -5782,6 +6851,7 @@ mod simd_wasm {
         let row_bytes = width >> 3;
         let mut o = *oor;
         let mut lv_init = [0i16; 8];
+        let frame_ptr = frame.as_mut_ptr().cast::<u16>();
 
         // 1. Prologue: row r0 + k, cols 0..(8 - k)
         for k in 0..8usize {
@@ -5792,7 +6862,7 @@ mod simd_wasm {
                 PrevRowSource::Known(v) => v,
                 PrevRowSource::InStrip { k: kp, fc: fcp } => {
                     if fcp < 8 - kp {
-                        *frame.get_unchecked((r0 + kp) * width + fcp) as i32
+                        *frame_ptr.add((r0 + kp) * width + fcp) as i32
                     } else {
                         0
                     }
@@ -5801,11 +6871,13 @@ mod simd_wasm {
             let end_c = 8 - k;
             for col in 0..end_c {
                 if mask_is_valid(mask, row_off + col) {
-                    let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                    let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                     let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                     o |= val;
-                    *frame.get_unchecked_mut(row_off + col) = val as u16;
+                    frame_ptr.add(row_off + col).write(val as u16);
                     last_valid = val;
+                } else {
+                    frame_ptr.add(row_off + col).write(zero_value);
                 }
             }
             lv_init[k] = ((last_valid as u16) ^ 0x8000) as i16;
@@ -5817,8 +6889,8 @@ mod simd_wasm {
         let mut c_ok_bits = 0u8;
         for k in 0..8usize {
             let col = 7 - k;
-            a_init[k] = (*frame.get_unchecked((r0 + k) * width + col) ^ 0x8000) as i16;
-            c_init[k] = (*frame.get_unchecked((r0 + k - 1) * width + col) ^ 0x8000) as i16;
+            a_init[k] = (*frame_ptr.add((r0 + k) * width + col) ^ 0x8000) as i16;
+            c_init[k] = (*frame_ptr.add((r0 + k - 1) * width + col) ^ 0x8000) as i16;
             if mask_is_valid(mask, (r0 + k) * width + col) {
                 a_ok_bits |= 1u8 << k;
             }
@@ -5835,7 +6907,6 @@ mod simd_wasm {
         let bit_masks = u16x8(1, 2, 4, 8, 16, 32, 64, 128);
         let mut oor_v = i16x8_splat(0);
 
-        let frame_ptr = frame.as_mut_ptr();
         let top_ptr = frame_ptr.add((r0 - 1) * width) as *const u16;
         let f_ptr = frame_ptr.add(r0 * width);
         let res_ptr = strip_res.as_ptr();
@@ -5854,6 +6925,9 @@ mod simd_wasm {
             }
 
             if mb_u64 == 0 && top_m == 0 && a_ok_bits == 0 && c_ok_bits == 0 {
+                for k in 0..8usize {
+                    v128_store(f_ptr.add(k * width + (d0 - k)).cast(), zero_val_v);
+                }
                 d0 += 8;
                 continue;
             }
@@ -5972,11 +7046,13 @@ mod simd_wasm {
                 let mut last_valid = ((lv_end[k] as u16) ^ 0x8000) as i32;
                 for col in start_c..width {
                     if mask_is_valid(mask, row_off + col) {
-                        let pred = med2d_masked(frame, mask, width, r, col, last_valid);
+                        let pred = med2d_masked_ptr(frame_ptr, mask, width, r, col, last_valid);
                         let val = pred.wrapping_add(*row_res.get_unchecked(col) as i32);
                         o |= val;
-                        *frame.get_unchecked_mut(row_off + col) = val as u16;
+                        frame_ptr.add(row_off + col).write(val as u16);
                         last_valid = val;
+                    } else {
+                        frame_ptr.add(row_off + col).write(zero_value);
                     }
                 }
             }
@@ -5984,7 +7060,7 @@ mod simd_wasm {
 
         for k in (0..8usize).rev() {
             if let Some(c0) = fc[k] {
-                *prev_row_first = *frame.get_unchecked((r0 + k) * width + c0) as i32;
+                *prev_row_first = *frame_ptr.add((r0 + k) * width + c0) as i32;
                 break;
             }
         }
@@ -6008,13 +7084,18 @@ mod simd_wasm {
     ))
 ))]
 #[inline(always)]
-fn horiz_prefix_sum_u16_scalar(res: &[i32], dst: &mut [u16], left: &mut i32, oor: &mut i32) {
+fn horiz_prefix_sum_u16_scalar<S: PixelSlot>(
+    res: &[i32],
+    dst: &mut [S],
+    left: &mut i32,
+    oor: &mut i32,
+) {
     let mut l = *left;
     let mut o = *oor;
     for (&d, slot) in res.iter().zip(dst.iter_mut()) {
         l = l.wrapping_add(d);
         o |= l;
-        *slot = l as u16;
+        slot.set_u16(l as u16);
     }
     *left = l;
     *oor = o;
@@ -6032,130 +7113,222 @@ fn horiz_prefix_sum_u16_scalar(res: &[i32], dst: &mut [u16], left: &mut i32, oor
     ))
 ))]
 #[inline(always)]
-fn temporal_add_u16_scalar(prev: &[u16], res: &[i32], dst: &mut [u16], oor: &mut i32) {
+fn temporal_add_u16_scalar<S: PixelSlot>(
+    prev: &[u16],
+    res: &[i32],
+    dst: &mut [S],
+    oor: &mut i32,
+) {
     let mut o = *oor;
     for ((&p, &d), slot) in prev.iter().zip(res.iter()).zip(dst.iter_mut()) {
         let v = (p as i32).wrapping_add(d);
         o |= v;
-        *slot = v as u16;
+        slot.set_u16(v as u16);
     }
     *oor = o;
 }
 
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
 #[inline(always)]
 fn horiz_prefix_sum_row_stream(
     cursor: &mut ResidualCursor<'_>,
-    dst: &mut [u16],
+    dst: &mut [core::mem::MaybeUninit<u16>],
     left: &mut i32,
     oor: &mut i32,
 ) -> Result<(), DepthError> {
     let mut off = 0usize;
     let n = dst.len();
     while off < n {
-        let res = cursor.take_chunk(n - off)?;
-        let len = res.len();
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "x86_64", target_feature = "sse2"),
-                all(target_arch = "aarch64", target_feature = "neon"),
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )
-        ))]
-        simd_arch::horiz_prefix_sum_u16(res, &mut dst[off..off + len], left, oor);
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "x86_64", target_feature = "sse2"),
-                all(target_arch = "aarch64", target_feature = "neon"),
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )
-        )))]
-        horiz_prefix_sum_u16_scalar(res, &mut dst[off..off + len], left, oor);
-        off += len;
+        match cursor.take_chunk_adaptive(n - off)? {
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualChunk::I16(res16) => {
+                let len = res16.len();
+                simd_arch::horiz_prefix_sum_u16_i16(res16, &mut dst[off..off + len], left, oor);
+                off += len;
+            }
+            ResidualChunk::I32(res) => {
+                let len = res.len();
+                simd_arch::horiz_prefix_sum_u16(res, &mut dst[off..off + len], left, oor);
+                off += len;
+            }
+        }
     }
     Ok(())
 }
 
+#[cfg(not(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+)))]
 #[inline(always)]
-fn temporal_add_row_stream(
+fn horiz_prefix_sum_row_stream<S: PixelSlot>(
     cursor: &mut ResidualCursor<'_>,
-    prev: &[u16],
-    dst: &mut [u16],
+    dst: &mut [S],
+    left: &mut i32,
     oor: &mut i32,
 ) -> Result<(), DepthError> {
     let mut off = 0usize;
     let n = dst.len();
     while off < n {
-        let res = cursor.take_chunk(n - off)?;
-        let len = res.len();
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "x86_64", target_feature = "sse2"),
-                all(target_arch = "aarch64", target_feature = "neon"),
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )
-        ))]
-        simd_arch::temporal_add_u16(&prev[off..off + len], res, &mut dst[off..off + len], oor);
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "x86_64", target_feature = "sse2"),
-                all(target_arch = "aarch64", target_feature = "neon"),
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )
-        )))]
-        temporal_add_u16_scalar(&prev[off..off + len], res, &mut dst[off..off + len], oor);
-        off += len;
+        match cursor.take_chunk_adaptive(n - off)? {
+            ResidualChunk::I32(res) => {
+                let len = res.len();
+                horiz_prefix_sum_u16_scalar(res, &mut dst[off..off + len], left, oor);
+                off += len;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+#[inline(always)]
+fn temporal_add_row_stream(
+    cursor: &mut ResidualCursor<'_>,
+    prev: &[u16],
+    dst: &mut [core::mem::MaybeUninit<u16>],
+    oor: &mut i32,
+) -> Result<(), DepthError> {
+    let mut off = 0usize;
+    let n = dst.len();
+    while off < n {
+        match cursor.take_chunk_adaptive(n - off)? {
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualChunk::I16(res16) => {
+                let len = res16.len();
+                simd_arch::temporal_add_u16_i16(
+                    &prev[off..off + len],
+                    res16,
+                    &mut dst[off..off + len],
+                    oor,
+                );
+                off += len;
+            }
+            ResidualChunk::I32(res) => {
+                let len = res.len();
+                simd_arch::temporal_add_u16(
+                    &prev[off..off + len],
+                    res,
+                    &mut dst[off..off + len],
+                    oor,
+                );
+                off += len;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+)))]
+#[inline(always)]
+fn temporal_add_row_stream<S: PixelSlot>(
+    cursor: &mut ResidualCursor<'_>,
+    prev: &[u16],
+    dst: &mut [S],
+    oor: &mut i32,
+) -> Result<(), DepthError> {
+    let mut off = 0usize;
+    let n = dst.len();
+    while off < n {
+        match cursor.take_chunk_adaptive(n - off)? {
+            ResidualChunk::I32(res) => {
+                let len = res.len();
+                temporal_add_u16_scalar(&prev[off..off + len], res, &mut dst[off..off + len], oor);
+                off += len;
+            }
+        }
     }
     Ok(())
 }
 
 #[inline]
-fn reconstruct_med2d_unmasked_row_scalar(
+fn reconstruct_med2d_unmasked_row_scalar<S: PixelSlot>(
     cursor: &mut ResidualCursor<'_>,
-    frame: &mut [u16],
-    r: usize,
-    width: usize,
+    prev: &[u16],
+    cur: &mut [S],
     oor: &mut i32,
 ) -> Result<(), DepthError> {
-    let (top_half, cur_half) = frame.split_at_mut(r * width);
-    let prev = &top_half[(r - 1) * width..];
-    let cur = &mut cur_half[..width];
+    let width = cur.len();
     let mut o = *oor;
 
     let mut up_left = prev[0] as i32;
     let mut left = up_left.wrapping_add(cursor.next_res()?);
     o |= left;
-    cur[0] = left as u16;
+    cur[0].set_u16(left as u16);
 
     let mut c = 1usize;
     while c < width {
-        let res = cursor.take_chunk(width - c)?;
-        let ps = &prev[c..c + res.len()];
-        let cs = &mut cur[c..c + res.len()];
-        for k in 0..res.len() {
-            let up = ps[k] as i32;
-            let val = med2d(left, up, up_left).wrapping_add(res[k]);
-            o |= val;
-            cs[k] = val as u16;
-            left = val;
-            up_left = up;
+        match cursor.take_chunk_adaptive(width - c)? {
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            ResidualChunk::I16(res16) => {
+                let len = res16.len();
+                let ps = &prev[c..c + len];
+                let cs = &mut cur[c..c + len];
+                for k in 0..len {
+                    let up = ps[k] as i32;
+                    let val = med2d(left, up, up_left).wrapping_add(res16[k] as i32);
+                    o |= val;
+                    cs[k].set_u16(val as u16);
+                    left = val;
+                    up_left = up;
+                }
+                c += len;
+            }
+            ResidualChunk::I32(res) => {
+                let len = res.len();
+                let ps = &prev[c..c + len];
+                let cs = &mut cur[c..c + len];
+                for k in 0..len {
+                    let up = ps[k] as i32;
+                    let val = med2d(left, up, up_left).wrapping_add(res[k]);
+                    o |= val;
+                    cs[k].set_u16(val as u16);
+                    left = val;
+                    up_left = up;
+                }
+                c += len;
+            }
         }
-        c += res.len();
     }
     *oor = o;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn reconstruct_med2d_masked_row_scalar(
+fn reconstruct_med2d_masked_row_scalar<S: PixelSlot>(
     cursor: &mut ResidualCursor<'_>,
-    frame: &mut [u16],
+    prev_row: &[u16],
+    cur_row: &mut [S],
     m: &[u8],
     r: usize,
     width: usize,
+    zero_value: u16,
     prev_row_first: &mut i32,
     oor: &mut i32,
 ) -> Result<(), DepthError> {
@@ -6168,52 +7341,53 @@ fn reconstruct_med2d_masked_row_scalar(
 
     for cb in 0..(width >> 3) {
         let mb = m[row_byte_off + cb];
+        let c_base = cb * 8;
         if mb == 0 {
+            for slot in &mut cur_row[c_base..c_base + 8] {
+                slot.set_u16(zero_value);
+            }
             continue;
         }
-        let c_base = cb * 8;
         let pmb = m[prev_byte_off + cb];
         let a_in = cb > 0 && (m[row_byte_off + cb - 1] & 0x80) != 0;
         let c_in = cb > 0 && (m[prev_byte_off + cb - 1] & 0x80) != 0;
 
         if mb == 0xFF && pmb == 0xFF && a_in && c_in {
             let ds = cursor.next_8()?;
-            let (top_half, cur_half) = frame.split_at_mut(row_off);
-            let prev_row = &top_half[row_off - width..];
-            let mut left = cur_half[c_base - 1] as i32;
+            let mut left = (last_valid as u16) as i32;
             let mut up_left = prev_row[c_base - 1] as i32;
             let ps = &prev_row[c_base..c_base + 8];
-            let cs = &mut cur_half[c_base..c_base + 8];
+            let cs = &mut cur_row[c_base..c_base + 8];
+            let mut first_val = 0i32;
             for k in 0..8 {
                 let up = ps[k] as i32;
                 let val = med2d(left, up, up_left).wrapping_add(ds[k]);
                 o |= val;
-                cs[k] = val as u16;
+                cs[k].set_u16(val as u16);
+                if k == 0 {
+                    first_val = val;
+                }
                 left = val;
                 up_left = up;
             }
             if !saw_first {
-                *prev_row_first = cs[0] as i32;
+                *prev_row_first = (first_val as u16) as i32;
                 saw_first = true;
             }
             last_valid = left;
         } else {
             let mut a_ok = a_in;
             let mut c_ok = c_in;
-            let mut left = if a_ok {
-                frame[row_off + c_base - 1] as i32
-            } else {
-                0
-            };
+            let mut left = if a_ok { (last_valid as u16) as i32 } else { 0 };
             let mut up_left = if c_ok {
-                frame[row_off - width + c_base - 1] as i32
+                prev_row[c_base - 1] as i32
             } else {
                 0
             };
             for bit in 0..8 {
                 let cur_valid = ((mb >> bit) & 1) != 0;
                 let b_ok = ((pmb >> bit) & 1) != 0;
-                let up = frame[row_off - width + c_base + bit] as i32;
+                let up = prev_row[c_base + bit] as i32;
                 if cur_valid {
                     let pred = if a_ok && b_ok && c_ok {
                         med2d(left, up, up_left)
@@ -6230,13 +7404,15 @@ fn reconstruct_med2d_masked_row_scalar(
                     };
                     let val = pred.wrapping_add(cursor.next_res()?);
                     o |= val;
-                    frame[row_off + c_base + bit] = val as u16;
+                    cur_row[c_base + bit].set_u16(val as u16);
                     if !saw_first {
                         *prev_row_first = val;
                         saw_first = true;
                     }
                     last_valid = val;
                     left = val;
+                } else {
+                    cur_row[c_base + bit].set_u16(zero_value);
                 }
                 a_ok = cur_valid;
                 c_ok = b_ok;
@@ -7151,7 +8327,8 @@ fn reconstruct_u16(pred: i32, delta: i32) -> Result<u16, DepthError> {
     Ok(val as u16)
 }
 
-/// Reconstruct an intra-frame directly from a streaming residual cursor.
+/// Reconstruct an intra-frame directly from a streaming residual cursor into a fresh `Vec<u16>`.
+#[cfg(test)]
 pub(crate) fn reconstruct_intra_stream(
     cursor: &mut ResidualCursor<'_>,
     mask: Option<&[u8]>,
@@ -7160,33 +8337,68 @@ pub(crate) fn reconstruct_intra_stream(
     zero_value: u16,
     use_med2d: bool,
 ) -> Result<Vec<u16>, DepthError> {
+    let mut dst = Vec::new();
+    reconstruct_intra_stream_into(cursor, mask, width, height, zero_value, use_med2d, &mut dst)?;
+    Ok(dst)
+}
+
+/// Reconstruct an intra-frame directly from a streaming residual cursor into caller buffer `dst`,
+/// reusing `dst`'s capacity without reallocation when sufficient.
+pub(crate) fn reconstruct_intra_stream_into(
+    cursor: &mut ResidualCursor<'_>,
+    mask: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    zero_value: u16,
+    use_med2d: bool,
+    dst: &mut Vec<u16>,
+) -> Result<(), DepthError> {
     let pixel_count = width * height;
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     let pad_rows = if use_med2d && width >= 32 && height >= 17 {
         let rem = (height - 1) & 15;
-        if rem >= 5 { 16 - rem } else { 0 }
+        let want = if rem >= 5 { 16 - rem } else { 0 };
+        // Preserve caller capacity stability when reusing an exact-sized pre-allocated buffer.
+        if want > 0 && dst.capacity() >= pixel_count && dst.capacity() < pixel_count + want * width {
+            0
+        } else {
+            want
+        }
     } else {
         0
     };
     #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     let pad_rows = 0usize;
-    let mut frame = vec![zero_value; pixel_count + pad_rows * width];
+    let mut frame = FrameBuf::from_vec(dst, pixel_count + pad_rows * width, zero_value);
     let mut prev_row_first = 0i32;
     let mut oor = 0i32;
 
     match (mask, use_med2d) {
         (None, false) => {
             for r in 0..height {
-                let row = &mut frame[r * width..(r + 1) * width];
+                let row_off = r * width;
                 let mut left = prev_row_first;
-                horiz_prefix_sum_row_stream(cursor, row, &mut left, &mut oor)?;
-                prev_row_first = row[0] as i32;
+                horiz_prefix_sum_row_stream(
+                    cursor,
+                    frame.slice_mut(row_off, width),
+                    &mut left,
+                    &mut oor,
+                )?;
+                #[cfg(feature = "simd")]
+                {
+                    // SAFETY: `horiz_prefix_sum_row_stream` initialized `row_off..row_off + width`.
+                    prev_row_first = unsafe { frame.read_init(row_off) } as i32;
+                }
+                #[cfg(not(feature = "simd"))]
+                {
+                    prev_row_first = frame.read_init(row_off) as i32;
+                }
             }
         }
         (None, true) => {
             // Row 0: horizontal prefix sum starting from 0
             let mut left0 = 0i32;
-            horiz_prefix_sum_row_stream(cursor, &mut frame[..width], &mut left0, &mut oor)?;
+            horiz_prefix_sum_row_stream(cursor, frame.slice_mut(0, width), &mut left0, &mut oor)?;
 
             #[cfg(all(
                 feature = "simd",
@@ -7196,7 +8408,13 @@ pub(crate) fn reconstruct_intra_stream(
                     all(target_arch = "wasm32", target_feature = "simd128")
                 )
             ))]
-            simd_arch::reconstruct_med2d_unmasked_rows(cursor, &mut frame, width, height, &mut oor)?;
+            simd_arch::reconstruct_med2d_unmasked_rows(
+                cursor,
+                frame.spare_all_mut(),
+                width,
+                height,
+                &mut oor,
+            )?;
 
             #[cfg(not(all(
                 feature = "simd",
@@ -7208,7 +8426,11 @@ pub(crate) fn reconstruct_intra_stream(
             )))]
             {
                 for r in 1..height {
-                    reconstruct_med2d_unmasked_row_scalar(cursor, &mut frame, r, width, &mut oor)?;
+                    #[cfg(feature = "simd")]
+                    let (prev, cur) = unsafe { frame.split_prev_cur(r * width, width) };
+                    #[cfg(not(feature = "simd"))]
+                    let (prev, cur) = frame.split_prev_cur(r * width, width);
+                    reconstruct_med2d_unmasked_row_scalar(cursor, prev, cur, &mut oor)?;
                 }
             }
         }
@@ -7221,13 +8443,25 @@ pub(crate) fn reconstruct_intra_stream(
                     let row_m = &m[r * row_bytes..(r + 1) * row_bytes];
                     let state = mask_row_state(row_m);
                     if state == 0 {
+                        frame.fill_zero(row_off, width, zero_value);
                         continue;
                     }
                     if state == 1 {
-                        let row = &mut frame[row_off..row_off + width];
                         let mut left = prev_row_first;
-                        horiz_prefix_sum_row_stream(cursor, row, &mut left, &mut oor)?;
-                        prev_row_first = row[0] as i32;
+                        horiz_prefix_sum_row_stream(
+                            cursor,
+                            frame.slice_mut(row_off, width),
+                            &mut left,
+                            &mut oor,
+                        )?;
+                        #[cfg(feature = "simd")]
+                        {
+                            prev_row_first = unsafe { frame.read_init(row_off) } as i32;
+                        }
+                        #[cfg(not(feature = "simd"))]
+                        {
+                            prev_row_first = frame.read_init(row_off) as i32;
+                        }
                         continue;
                     }
                     let mut left = prev_row_first;
@@ -7236,7 +8470,15 @@ pub(crate) fn reconstruct_intra_stream(
                     while cb < row_bytes {
                         let mb = row_m[cb];
                         if mb == 0 {
-                            cb += 1;
+                            let run_start = cb;
+                            while cb < row_bytes && row_m[cb] == 0 {
+                                cb += 1;
+                            }
+                            frame.fill_zero(
+                                row_off + (run_start << 3),
+                                (cb - run_start) << 3,
+                                zero_value,
+                            );
                             continue;
                         }
                         if mb == 0xFF {
@@ -7246,21 +8488,34 @@ pub(crate) fn reconstruct_intra_stream(
                             }
                             let c0 = run_start << 3;
                             let c1 = cb << 3;
-                            let dst = &mut frame[row_off + c0..row_off + c1];
-                            horiz_prefix_sum_row_stream(cursor, dst, &mut left, &mut oor)?;
+                            horiz_prefix_sum_row_stream(
+                                cursor,
+                                frame.slice_mut(row_off + c0, c1 - c0),
+                                &mut left,
+                                &mut oor,
+                            )?;
                             if !saw_first {
-                                prev_row_first = dst[0] as i32;
+                                #[cfg(feature = "simd")]
+                                {
+                                    prev_row_first =
+                                        unsafe { frame.read_init(row_off + c0) } as i32;
+                                }
+                                #[cfg(not(feature = "simd"))]
+                                {
+                                    prev_row_first = frame.read_init(row_off + c0) as i32;
+                                }
                                 saw_first = true;
                             }
                             continue;
                         }
                         let c_base = cb << 3;
+                        frame.fill_zero(row_off + c_base, 8, zero_value);
                         let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
                             left = left.wrapping_add(cursor.next_res()?);
                             oor |= left;
-                            frame[row_off + c_base + bit] = left as u16;
+                            frame.write(row_off + c_base + bit, left as u16);
                             if !saw_first {
                                 prev_row_first = left;
                                 saw_first = true;
@@ -7280,11 +8535,13 @@ pub(crate) fn reconstruct_intra_stream(
                         if mask_is_valid(m, idx) {
                             left = left.wrapping_add(cursor.next_res()?);
                             oor |= left;
-                            frame[idx] = left as u16;
+                            frame.write(idx, left as u16);
                             if !saw_first {
                                 prev_row_first = left;
                                 saw_first = true;
                             }
+                        } else {
+                            frame.write(idx, zero_value);
                         }
                     }
                 }
@@ -7300,19 +8557,26 @@ pub(crate) fn reconstruct_intra_stream(
                     let mut saw_first = false;
                     let row_m0 = &m[0..row_bytes];
                     for (cb, &mb) in row_m0.iter().enumerate() {
-                        let mut bits = mb;
                         let c_base = cb << 3;
+                        if mb == 0 {
+                            frame.fill_zero(c_base, 8, zero_value);
+                            continue;
+                        }
+                        if mb != 0xFF {
+                            frame.fill_zero(c_base, 8, zero_value);
+                        }
+                        let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
                             let c = c_base + bit;
                             let pred = if c > 0 && mask_is_valid(m, c - 1) {
-                                frame[c - 1] as i32
+                                (last_valid as u16) as i32
                             } else {
                                 last_valid
                             };
                             let val = pred.wrapping_add(cursor.next_res()?);
                             oor |= val;
-                            frame[c] = val as u16;
+                            frame.write(c, val as u16);
                             if !saw_first {
                                 prev_row_first = val;
                                 saw_first = true;
@@ -7334,7 +8598,7 @@ pub(crate) fn reconstruct_intra_stream(
                 ))]
                 simd_arch::reconstruct_med2d_masked_rows(
                     cursor,
-                    &mut frame,
+                    frame.spare_all_mut(),
                     m,
                     width,
                     height,
@@ -7353,12 +8617,18 @@ pub(crate) fn reconstruct_intra_stream(
                 )))]
                 {
                     for r in 1..height {
+                        #[cfg(feature = "simd")]
+                        let (prev, cur) = unsafe { frame.split_prev_cur(r * width, width) };
+                        #[cfg(not(feature = "simd"))]
+                        let (prev, cur) = frame.split_prev_cur(r * width, width);
                         reconstruct_med2d_masked_row_scalar(
                             cursor,
-                            &mut frame,
+                            prev,
+                            cur,
                             m,
                             r,
                             width,
+                            zero_value,
                             &mut prev_row_first,
                             &mut oor,
                         )?;
@@ -7372,15 +8642,23 @@ pub(crate) fn reconstruct_intra_stream(
                     for c in 0..width {
                         let idx = row_off + c;
                         if mask_is_valid(m, idx) {
-                            let pred = med2d_masked(&frame, m, width, r, c, last_valid);
+                            #[cfg(feature = "simd")]
+                            let prev_row = (r > 0).then(|| unsafe {
+                                frame.row_init(row_off - width, width)
+                            });
+                            #[cfg(not(feature = "simd"))]
+                            let prev_row = (r > 0).then(|| frame.row_init(row_off - width, width));
+                            let pred = med2d_masked_with_prev(prev_row, m, width, r, c, last_valid);
                             let val = pred.wrapping_add(cursor.next_res()?);
                             oor |= val;
-                            frame[idx] = val as u16;
+                            frame.write(idx, val as u16);
                             if !saw_first {
                                 prev_row_first = val;
                                 saw_first = true;
                             }
                             last_valid = val;
+                        } else {
+                            frame.write(idx, zero_value);
                         }
                     }
                 }
@@ -7393,11 +8671,21 @@ pub(crate) fn reconstruct_intra_stream(
             "reconstructed pixel out of u16 range",
         ));
     }
-    frame.truncate(pixel_count);
-    Ok(frame)
+    #[cfg(feature = "simd")]
+    {
+        // SAFETY: every branch above initializes every pixel `0..pixel_count` before reaching here.
+        unsafe { frame.finish(pixel_count) };
+        Ok(())
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        frame.finish(pixel_count);
+        Ok(())
+    }
 }
 
-/// Reconstruct a P-frame directly from a streaming residual cursor.
+/// Reconstruct a P-frame directly from a streaming residual cursor into a fresh `Vec<u16>`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_pframe_stream(
     cursor: &mut ResidualCursor<'_>,
@@ -7410,6 +8698,37 @@ pub(crate) fn reconstruct_pframe_stream(
     zero_value: u16,
     use_med2d: bool,
 ) -> Result<Vec<u16>, DepthError> {
+    let mut dst = Vec::new();
+    reconstruct_pframe_stream_into(
+        cursor,
+        mask,
+        row_modes,
+        prev_frame,
+        prev_mask,
+        width,
+        height,
+        zero_value,
+        use_med2d,
+        &mut dst,
+    )?;
+    Ok(dst)
+}
+
+/// Reconstruct a P-frame directly from a streaming residual cursor into caller buffer `dst`,
+/// reusing `dst`'s capacity without reallocation when sufficient.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_pframe_stream_into(
+    cursor: &mut ResidualCursor<'_>,
+    mask: Option<&[u8]>,
+    row_modes: &[u8],
+    prev_frame: &[u16],
+    prev_mask: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    zero_value: u16,
+    use_med2d: bool,
+    dst: &mut Vec<u16>,
+) -> Result<(), DepthError> {
     let expected_row_bytes = height.div_ceil(8);
     if row_modes.len() != expected_row_bytes {
         return Err(DepthError::CorruptStream("row_mode length mismatch"));
@@ -7425,7 +8744,7 @@ pub(crate) fn reconstruct_pframe_stream(
     }
 
     let pixel_count = width * height;
-    let mut frame = vec![zero_value; pixel_count];
+    let mut frame = FrameBuf::from_vec(dst, pixel_count, zero_value);
     let mut prev_row_first = 0i32;
     let byte_aligned = (width & 7) == 0;
     let row_bytes = width >> 3;
@@ -7442,6 +8761,7 @@ pub(crate) fn reconstruct_pframe_stream(
             Some(_) => 2u8,
         };
         if cur_state == 0 {
+            frame.fill_zero(row_off, width, zero_value);
             continue;
         }
         let prev_state = if !is_temporal {
@@ -7457,28 +8777,61 @@ pub(crate) fn reconstruct_pframe_stream(
         // 1. Whole-row all-valid temporal row (both current & prev valid)
         if cur_state == 1 && is_temporal && prev_state == 1 {
             let prev_row = &prev_frame[row_off..row_off + width];
-            let cur_row = &mut frame[row_off..row_off + width];
-            temporal_add_row_stream(cursor, prev_row, cur_row, &mut oor)?;
-            prev_row_first = cur_row[0] as i32;
+            temporal_add_row_stream(
+                cursor,
+                prev_row,
+                frame.slice_mut(row_off, width),
+                &mut oor,
+            )?;
+            #[cfg(feature = "simd")]
+            {
+                prev_row_first = unsafe { frame.read_init(row_off) } as i32;
+            }
+            #[cfg(not(feature = "simd"))]
+            {
+                prev_row_first = frame.read_init(row_off) as i32;
+            }
             continue;
         }
 
         // 2. Whole-row all-valid horizontal-delta intra row (59.4% of LiDAR P-frames!)
         if cur_state == 1 && !use_med2d && (!is_temporal || prev_state == 0) {
-            let cur_row = &mut frame[row_off..row_off + width];
             let mut left = prev_row_first;
-            horiz_prefix_sum_row_stream(cursor, cur_row, &mut left, &mut oor)?;
-            prev_row_first = cur_row[0] as i32;
+            horiz_prefix_sum_row_stream(
+                cursor,
+                frame.slice_mut(row_off, width),
+                &mut left,
+                &mut oor,
+            )?;
+            #[cfg(feature = "simd")]
+            {
+                prev_row_first = unsafe { frame.read_init(row_off) } as i32;
+            }
+            #[cfg(not(feature = "simd"))]
+            {
+                prev_row_first = frame.read_init(row_off) as i32;
+            }
             continue;
         }
 
         // 3. Whole-row all-valid MED_2D intra row (unmasked or all-valid prev row)
         if cur_state == 1 && use_med2d && (!is_temporal || prev_state == 0) {
             if r == 0 {
-                let cur_row = &mut frame[0..width];
                 let mut left = 0i32;
-                horiz_prefix_sum_row_stream(cursor, cur_row, &mut left, &mut oor)?;
-                prev_row_first = cur_row[0] as i32;
+                horiz_prefix_sum_row_stream(
+                    cursor,
+                    frame.slice_mut(0, width),
+                    &mut left,
+                    &mut oor,
+                )?;
+                #[cfg(feature = "simd")]
+                {
+                    prev_row_first = unsafe { frame.read_init(0) } as i32;
+                }
+                #[cfg(not(feature = "simd"))]
+                {
+                    prev_row_first = frame.read_init(0) as i32;
+                }
                 continue;
             }
             let prev_cur_row_all_valid = match mask {
@@ -7486,8 +8839,19 @@ pub(crate) fn reconstruct_pframe_stream(
                 Some(m) => mask_row_state(&m[(r - 1) * row_bytes..r * row_bytes]) == 1,
             };
             if prev_cur_row_all_valid {
-                reconstruct_med2d_unmasked_row_scalar(cursor, &mut frame, r, width, &mut oor)?;
-                prev_row_first = frame[row_off] as i32;
+                #[cfg(feature = "simd")]
+                let (prev, cur) = unsafe { frame.split_prev_cur(row_off, width) };
+                #[cfg(not(feature = "simd"))]
+                let (prev, cur) = frame.split_prev_cur(row_off, width);
+                reconstruct_med2d_unmasked_row_scalar(cursor, prev, cur, &mut oor)?;
+                #[cfg(feature = "simd")]
+                {
+                    prev_row_first = unsafe { frame.read_init(row_off) } as i32;
+                }
+                #[cfg(not(feature = "simd"))]
+                {
+                    prev_row_first = frame.read_init(row_off) as i32;
+                }
                 continue;
             }
         }
@@ -7503,7 +8867,15 @@ pub(crate) fn reconstruct_pframe_stream(
                     while cb < row_bytes {
                         let mb = row_m[cb];
                         if mb == 0 {
-                            cb += 1;
+                            let run_start = cb;
+                            while cb < row_bytes && row_m[cb] == 0 {
+                                cb += 1;
+                            }
+                            frame.fill_zero(
+                                row_off + (run_start << 3),
+                                (cb - run_start) << 3,
+                                zero_value,
+                            );
                             continue;
                         }
                         if mb == 0xFF {
@@ -7513,21 +8885,34 @@ pub(crate) fn reconstruct_pframe_stream(
                             }
                             let c0 = run_start << 3;
                             let c1 = cb << 3;
-                            let dst = &mut frame[row_off + c0..row_off + c1];
-                            horiz_prefix_sum_row_stream(cursor, dst, &mut left, &mut oor)?;
+                            horiz_prefix_sum_row_stream(
+                                cursor,
+                                frame.slice_mut(row_off + c0, c1 - c0),
+                                &mut left,
+                                &mut oor,
+                            )?;
                             if !saw_first {
-                                prev_row_first = dst[0] as i32;
+                                #[cfg(feature = "simd")]
+                                {
+                                    prev_row_first =
+                                        unsafe { frame.read_init(row_off + c0) } as i32;
+                                }
+                                #[cfg(not(feature = "simd"))]
+                                {
+                                    prev_row_first = frame.read_init(row_off + c0) as i32;
+                                }
                                 saw_first = true;
                             }
                             continue;
                         }
                         let c_base = cb << 3;
+                        frame.fill_zero(row_off + c_base, 8, zero_value);
                         let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
                             left = left.wrapping_add(cursor.next_res()?);
                             oor |= left;
-                            frame[row_off + c_base + bit] = left as u16;
+                            frame.write(row_off + c_base + bit, left as u16);
                             if !saw_first {
                                 prev_row_first = left;
                                 saw_first = true;
@@ -7542,12 +8927,18 @@ pub(crate) fn reconstruct_pframe_stream(
 
             if !is_temporal && use_med2d && r > 0 {
                 if let Some(m) = mask {
+                    #[cfg(feature = "simd")]
+                    let (prev, cur) = unsafe { frame.split_prev_cur(row_off, width) };
+                    #[cfg(not(feature = "simd"))]
+                    let (prev, cur) = frame.split_prev_cur(row_off, width);
                     reconstruct_med2d_masked_row_scalar(
                         cursor,
-                        &mut frame,
+                        prev,
+                        cur,
                         m,
                         r,
                         width,
+                        zero_value,
                         &mut prev_row_first,
                         &mut oor,
                     )?;
@@ -7565,7 +8956,15 @@ pub(crate) fn reconstruct_pframe_stream(
                     while cb < row_bytes {
                         let mb = row_m[cb];
                         if mb == 0 {
-                            cb += 1;
+                            let run_start = cb;
+                            while cb < row_bytes && row_m[cb] == 0 {
+                                cb += 1;
+                            }
+                            frame.fill_zero(
+                                row_off + (run_start << 3),
+                                (cb - run_start) << 3,
+                                zero_value,
+                            );
                             continue;
                         }
                         if mb == 0xFF && prev_m[cb] == 0xFF {
@@ -7576,17 +8975,39 @@ pub(crate) fn reconstruct_pframe_stream(
                             let c0 = run_start << 3;
                             let c1 = cb << 3;
                             let ps = &prev_frame[row_off + c0..row_off + c1];
-                            let cs = &mut frame[row_off + c0..row_off + c1];
-                            temporal_add_row_stream(cursor, ps, cs, &mut oor)?;
+                            temporal_add_row_stream(
+                                cursor,
+                                ps,
+                                frame.slice_mut(row_off + c0, c1 - c0),
+                                &mut oor,
+                            )?;
                             if !saw_first {
-                                prev_row_first = cs[0] as i32;
+                                #[cfg(feature = "simd")]
+                                {
+                                    prev_row_first =
+                                        unsafe { frame.read_init(row_off + c0) } as i32;
+                                }
+                                #[cfg(not(feature = "simd"))]
+                                {
+                                    prev_row_first = frame.read_init(row_off + c0) as i32;
+                                }
                                 saw_first = true;
                             }
-                            last_valid = cs[cs.len() - 1] as i32;
+                            #[cfg(feature = "simd")]
+                            {
+                                last_valid = unsafe { frame.read_init(row_off + c1 - 1) } as i32;
+                            }
+                            #[cfg(not(feature = "simd"))]
+                            {
+                                last_valid = frame.read_init(row_off + c1 - 1) as i32;
+                            }
                             continue;
                         }
                         let pmb = prev_m[cb];
                         let c_base = cb << 3;
+                        if mb != 0xFF {
+                            frame.fill_zero(row_off + c_base, 8, zero_value);
+                        }
                         let mut bits = mb;
                         while bits != 0 {
                             let bit = bits.trailing_zeros() as usize;
@@ -7595,13 +9016,20 @@ pub(crate) fn reconstruct_pframe_stream(
                             let pred = if ((pmb >> bit) & 1) != 0 {
                                 prev_frame[idx] as i32
                             } else if use_med2d {
-                                med2d_masked(&frame, m, width, r, c, last_valid)
+                                #[cfg(feature = "simd")]
+                                let prev_row = (r > 0).then(|| unsafe {
+                                    frame.row_init(row_off - width, width)
+                                });
+                                #[cfg(not(feature = "simd"))]
+                                let prev_row =
+                                    (r > 0).then(|| frame.row_init(row_off - width, width));
+                                med2d_masked_with_prev(prev_row, m, width, r, c, last_valid)
                             } else {
                                 last_valid
                             };
                             let val = pred.wrapping_add(cursor.next_res()?);
                             oor |= val;
-                            frame[idx] = val as u16;
+                            frame.write(idx, val as u16);
                             if !saw_first {
                                 prev_row_first = val;
                                 saw_first = true;
@@ -7626,6 +9054,7 @@ pub(crate) fn reconstruct_pframe_stream(
                 Some(m) => mask_is_valid(m, idx),
             };
             if !cur_valid {
+                frame.write(idx, zero_value);
                 continue;
             }
 
@@ -7642,25 +9071,39 @@ pub(crate) fn reconstruct_pframe_stream(
                         if r == 0 && c == 0 {
                             0
                         } else if r == 0 {
-                            frame[row_off + c - 1] as i32
+                            last_valid
                         } else if c == 0 {
-                            frame[row_off - width] as i32
+                            #[cfg(feature = "simd")]
+                            {
+                                unsafe { frame.read_init(row_off - width) as i32 }
+                            }
+                            #[cfg(not(feature = "simd"))]
+                            {
+                                frame.read_init(row_off - width) as i32
+                            }
                         } else {
-                            med2d(
-                                frame[row_off + c - 1] as i32,
-                                frame[row_off - width + c] as i32,
-                                frame[row_off - width + c - 1] as i32,
-                            )
+                            #[cfg(feature = "simd")]
+                            let pr = unsafe { frame.row_init(row_off - width, width) };
+                            #[cfg(not(feature = "simd"))]
+                            let pr = frame.row_init(row_off - width, width);
+                            med2d(last_valid, pr[c] as i32, pr[c - 1] as i32)
                         }
                     }
-                    Some(m) => med2d_masked(&frame, m, width, r, c, last_valid),
+                    Some(m) => {
+                        #[cfg(feature = "simd")]
+                        let prev_row =
+                            (r > 0).then(|| unsafe { frame.row_init(row_off - width, width) });
+                        #[cfg(not(feature = "simd"))]
+                        let prev_row = (r > 0).then(|| frame.row_init(row_off - width, width));
+                        med2d_masked_with_prev(prev_row, m, width, r, c, last_valid)
+                    }
                 }
             } else {
                 last_valid
             };
 
             let v = reconstruct_u16(pred, d)?;
-            frame[idx] = v;
+            frame.write(idx, v);
             let x = v as i32;
             if !saw_first {
                 prev_row_first = x;
@@ -7675,7 +9118,17 @@ pub(crate) fn reconstruct_pframe_stream(
             "reconstructed pixel out of u16 range",
         ));
     }
-    Ok(frame)
+    #[cfg(feature = "simd")]
+    {
+        // SAFETY: every row `0..height` initializes all `width` pixels before reaching here.
+        unsafe { frame.finish(pixel_count) };
+        Ok(())
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        frame.finish(pixel_count);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -8002,11 +9455,12 @@ mod tests {
         let sc_t_i32: Vec<i32> = sc_tvec.iter().map(|&z| zigzag_decode(z)).collect();
 
         let mut out_sc = vec![0u16; w];
-        let mut out_s2 = vec![0u16; w];
+        let mut out_s2_u = vec![core::mem::MaybeUninit::<u16>::uninit(); w];
         let (mut l1, mut o1) = (1234i32, 0i32);
         let (mut l2, mut o2) = (1234i32, 0i32);
         horiz_prefix_sum_u16_scalar(&sc_h_i32, &mut out_sc, &mut l1, &mut o1);
-        unsafe { simd_x86::horiz_prefix_sum_u16_sse2(&sc_h_i32, &mut out_s2, &mut l2, &mut o2) };
+        unsafe { simd_x86::horiz_prefix_sum_u16_sse2(&sc_h_i32, &mut out_s2_u, &mut l2, &mut o2) };
+        let out_s2: Vec<u16> = out_s2_u.iter().map(|v| unsafe { v.assume_init() }).collect();
         assert_eq!(out_s2, cur[..w]);
         assert_eq!((out_s2, l2), (out_sc, l1));
         assert_eq!(o2 & !0xFFFF, 0);
@@ -8014,9 +9468,12 @@ mod tests {
         let mut tout_sc = vec![0u16; w];
         let mut to1 = 0i32;
         temporal_add_u16_scalar(&prev[..w], &sc_t_i32, &mut tout_sc, &mut to1);
-        let mut tout_s2 = vec![0u16; w];
+        let mut tout_s2_u = vec![core::mem::MaybeUninit::<u16>::uninit(); w];
         let mut to2 = 0i32;
-        unsafe { simd_x86::temporal_add_u16_sse2(&prev[..w], &sc_t_i32, &mut tout_s2, &mut to2) };
+        unsafe {
+            simd_x86::temporal_add_u16_sse2(&prev[..w], &sc_t_i32, &mut tout_s2_u, &mut to2)
+        };
+        let tout_s2: Vec<u16> = tout_s2_u.iter().map(|v| unsafe { v.assume_init() }).collect();
         assert_eq!(tout_s2, tout_sc);
         assert_eq!(tout_s2, cur[..w]);
         assert_eq!(to2 & !0xFFFF, 0);
@@ -8043,16 +9500,22 @@ mod tests {
             .iter()
             .map(|&z| zigzag_decode(z) as i16)
             .collect();
-        let mut dec = vec![0u16; h * w];
-        dec[..w].copy_from_slice(&smooth_cur[..w]);
+        let mut dec_u = vec![core::mem::MaybeUninit::<u16>::uninit(); h * w];
+        for (slot, &v) in dec_u[..w].iter_mut().zip(&smooth_cur[..w]) {
+            slot.write(v);
+        }
         let mut oor = 0i32;
         unsafe {
             simd_x86::reconstruct_med2d_unmasked_strip_sse2_8(
-                &mut dec, 1, w, &strip_res, &mut oor,
+                &mut dec_u, 1, w, &strip_res, &mut oor,
             );
         }
         assert_eq!(oor & !0xFFFF, 0);
-        assert_eq!(&dec[w..9 * w], &smooth_cur[w..9 * w]);
+        let dec: Vec<u16> = dec_u[w..9 * w]
+            .iter()
+            .map(|v| unsafe { v.assume_init() })
+            .collect();
+        assert_eq!(dec, smooth_cur[w..9 * w]);
 
         if simd_x86::has_avx2() {
             let (a2_i, a2_t) = unsafe { simd_x86::pframe_row_sar_avx2(&cur[..w], &prev[..w], 1234) };
@@ -8066,6 +9529,88 @@ mod tests {
             let mut m2_a2 = Vec::new();
             unsafe { simd_x86::emit_med2d_unmasked_row_avx2(&cur[w..2 * w], &cur[..w], &mut m2_a2) };
             assert_eq!(m2_a2, ref_m2[w..]);
+
+            // Verify AVX2 direct-i16 horiz_prefix_sum (smooth, +/-2048 edges, +/-13700 pole jumps,
+            // cumulative >32767 jumps, and corrupt OOR detection) and temporal_add.
+            let mut h_res16 = vec![0i16; 128];
+            let mut cur_v = 14_000i32;
+            for (idx, slot) in h_res16.iter_mut().enumerate() {
+                let d: i16 = match idx {
+                    17 => -2048,
+                    18 => 2047,
+                    33 => -10_200, // pole entry
+                    47 => 10_200,  // pole exit
+                    64..=66 => 15_000, // +45,000 cumulative jump across 3 pixels
+                    67..=69 => -15_000,
+                    _ => ((idx as i32 * 7) % 11 - 5) as i16,
+                };
+                cur_v += d as i32;
+                assert!((0..=65535).contains(&cur_v));
+                *slot = d;
+            }
+            let h_res32: Vec<i32> = h_res16.iter().map(|&x| x as i32).collect();
+            let mut h_sc = vec![0u16; 128];
+            let mut h_avx_u = vec![core::mem::MaybeUninit::<u16>::uninit(); 128];
+            let (mut lh1, mut oh1) = (14_000i32, 0i32);
+            let (mut lh2, mut oh2) = (14_000i32, 0i32);
+            horiz_prefix_sum_u16_scalar(&h_res32, &mut h_sc, &mut lh1, &mut oh1);
+            unsafe {
+                simd_x86::horiz_prefix_sum_u16_i16_avx2(&h_res16, &mut h_avx_u, &mut lh2, &mut oh2);
+            }
+            let h_avx: Vec<u16> = h_avx_u.iter().map(|v| unsafe { v.assume_init() }).collect();
+            assert_eq!(h_avx, h_sc);
+            assert_eq!(lh2, lh1);
+            assert_eq!(oh2 & !0xFFFF, 0);
+
+            // Corrupt OOR in i16 horizontal prefix sum (< 0 and > 65535)
+            for &(start, delta) in &[(10i32, -11i16), (65_530i32, 6i16), (10i32, -5000i16)] {
+                let mut bad = vec![0i16; 32];
+                bad[7] = delta;
+                bad[8] = -delta; // returns to valid range on next pixel — OOR MUST still fire!
+                let mut dst_u = vec![core::mem::MaybeUninit::<u16>::uninit(); 32];
+                let (mut l, mut o) = (start, 0i32);
+                unsafe {
+                    simd_x86::horiz_prefix_sum_u16_i16_avx2(&bad, &mut dst_u, &mut l, &mut o);
+                }
+                assert_ne!(o & !0xFFFF, 0, "missed OOR for start={start} delta={delta}");
+            }
+
+            // Direct-i16 temporal_add (valid extremes + OOR)
+            let prev_t: Vec<u16> = (0..71).map(|i| ((i * 937) & 0xFFFF) as u16).collect();
+            let res_t16: Vec<i16> = prev_t
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let target = ((i * 1013 + 7) & 0xFFFF) as i32;
+                    let d = (target - p as i32).clamp(i16::MIN as i32, i16::MAX as i32);
+                    let clamped_t = (p as i32 + d).clamp(0, 65535);
+                    (clamped_t - p as i32) as i16
+                })
+                .collect();
+            let res_t32: Vec<i32> = res_t16.iter().map(|&x| x as i32).collect();
+            let mut t_sc = vec![0u16; prev_t.len()];
+            let mut t_avx_u = vec![core::mem::MaybeUninit::<u16>::uninit(); prev_t.len()];
+            let (mut ot1, mut ot2) = (0i32, 0i32);
+            temporal_add_u16_scalar(&prev_t, &res_t32, &mut t_sc, &mut ot1);
+            unsafe {
+                simd_x86::temporal_add_u16_i16_avx2(&prev_t, &res_t16, &mut t_avx_u, &mut ot2);
+            }
+            let t_avx: Vec<u16> = t_avx_u.iter().map(|v| unsafe { v.assume_init() }).collect();
+            assert_eq!(t_avx, t_sc);
+            assert_eq!(ot2 & !0xFFFF, 0);
+
+            for &(p0, d0) in &[(0u16, -1i16), (65535u16, 1i16), (0u16, i16::MIN), (65535u16, i16::MAX)] {
+                let mut pv = vec![1000u16; 40];
+                let mut rv = vec![0i16; 40];
+                pv[19] = p0;
+                rv[19] = d0;
+                let mut du = vec![core::mem::MaybeUninit::<u16>::uninit(); 40];
+                let mut o = 0i32;
+                unsafe {
+                    simd_x86::temporal_add_u16_i16_avx2(&pv, &rv, &mut du, &mut o);
+                }
+                assert_ne!(o & !0xFFFF, 0, "missed temporal OOR p={p0} d={d0}");
+            }
         }
     }
 

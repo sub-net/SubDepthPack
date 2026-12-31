@@ -7,7 +7,7 @@ use crate::mask::{compress_zero_mask, decompress_zero_mask_into, extract_zero_ma
 use crate::pfor::encode_pfor_residuals;
 use crate::predict::{
     dequantize_frame_in_place, intra_sar, predict_intra_encode, predict_pframe_encode,
-    quantize_frame, reconstruct_intra_stream, reconstruct_pframe_stream, ResidualCursor,
+    quantize_frame, reconstruct_intra_stream_into, reconstruct_pframe_stream_into, ResidualCursor,
     STREAM_CHUNK,
 };
 use crate::rans::{encode_rans_residuals, RANS_LUT_LEN};
@@ -410,13 +410,12 @@ pub fn encode_sequence(
     Ok(out)
 }
 
-struct RawDecodedFrame {
+struct RawFrameMeta {
     is_p_frame: bool,
     uses_med_2d: bool,
     uses_recoil_rans: bool,
     valid_count: u32,
     has_mask: bool,
-    quant_pixels: Vec<u16>,
 }
 
 fn frame_slice(
@@ -434,13 +433,15 @@ fn frame_slice(
         .ok_or(DepthError::Truncated("frame slice"))
 }
 
-fn decode_single_raw(
+fn decode_single_raw_into(
     hdr: &SdpHeader,
     frame_bytes: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
     mask_buf: &mut Vec<u8>,
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     chunk_storage: &mut [i32; STREAM_CHUNK],
-) -> Result<RawDecodedFrame, DepthError> {
+    dst: &mut Vec<u16>,
+) -> Result<RawFrameMeta, DepthError> {
     if frame_bytes.len() < FRAME_HEADER_LEN {
         return Err(DepthError::Truncated("per-frame header"));
     }
@@ -517,8 +518,8 @@ fn decode_single_raw(
         None
     };
 
-    let quant_pixels = if uses_recoil_rans {
-        decode_residuals_rans(
+    if uses_recoil_rans {
+        decode_residuals_rans_into(
             hdr,
             is_p_frame,
             uses_med_2d,
@@ -527,10 +528,12 @@ fn decode_single_raw(
             row_mode_slice,
             residual_slice,
             prev,
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
             chunk_storage,
-        )?
+            dst,
+        )?;
     } else {
-        decode_residuals_pfor(
+        decode_residuals_pfor_into(
             hdr,
             is_p_frame,
             uses_med_2d,
@@ -539,23 +542,24 @@ fn decode_single_raw(
             row_mode_slice,
             residual_slice,
             prev,
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
             chunk_storage,
-        )?
-    };
+            dst,
+        )?;
+    }
 
-    Ok(RawDecodedFrame {
+    Ok(RawFrameMeta {
         is_p_frame,
         uses_med_2d,
         uses_recoil_rans,
         valid_count,
         has_mask,
-        quant_pixels,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn decode_residuals_pfor(
+fn decode_residuals_pfor_into(
     hdr: &SdpHeader,
     is_p_frame: bool,
     uses_med_2d: bool,
@@ -564,19 +568,26 @@ fn decode_residuals_pfor(
     row_mode_slice: &[u8],
     residual_slice: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     chunk_storage: &mut [i32; STREAM_CHUNK],
-) -> Result<Vec<u16>, DepthError> {
-    // Passing `uses_recoil_rans = false` lets the compiler dead-store-eliminate `unused_lut`
-    // after inlining `ResidualCursor::new`, avoiding an 8 KiB stack memset on PFOR frames.
-    let mut unused_lut = [0u32; RANS_LUT_LEN];
-    let mut cursor = ResidualCursor::new(
+    dst: &mut Vec<u16>,
+) -> Result<(), DepthError> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let (mut i16_storage, mut i32_storage) = (
+        [core::mem::MaybeUninit::<i16>::uninit(); STREAM_CHUNK],
+        [core::mem::MaybeUninit::<i32>::uninit(); STREAM_CHUNK],
+    );
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let mut cursor = ResidualCursor::new_pfor_adaptive(
         residual_slice,
         valid_count as usize,
-        false,
-        &mut unused_lut,
-        chunk_storage,
+        &mut i16_storage,
+        &mut i32_storage,
     )?;
-    let quant_pixels = reconstruct_from_cursor(
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+    let mut cursor = ResidualCursor::new_pfor(residual_slice, valid_count as usize, chunk_storage)?;
+
+    reconstruct_from_cursor_into(
         hdr,
         &mut cursor,
         is_p_frame,
@@ -584,14 +595,14 @@ fn decode_residuals_pfor(
         mask,
         row_mode_slice,
         prev,
+        dst,
     )?;
-    cursor.finish()?;
-    Ok(quant_pixels)
+    cursor.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn decode_residuals_rans(
+fn decode_residuals_rans_into(
     hdr: &SdpHeader,
     is_p_frame: bool,
     uses_med_2d: bool,
@@ -600,17 +611,23 @@ fn decode_residuals_rans(
     row_mode_slice: &[u8],
     residual_slice: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     chunk_storage: &mut [i32; STREAM_CHUNK],
-) -> Result<Vec<u16>, DepthError> {
+    dst: &mut Vec<u16>,
+) -> Result<(), DepthError> {
     let mut lut_storage = [0u32; RANS_LUT_LEN];
-    let mut cursor = ResidualCursor::new(
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let mut chunk_storage_local = [0i32; STREAM_CHUNK];
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let chunk_storage = &mut chunk_storage_local;
+
+    let mut cursor = ResidualCursor::new_rans(
         residual_slice,
         valid_count as usize,
-        true,
         &mut lut_storage,
         chunk_storage,
     )?;
-    let quant_pixels = reconstruct_from_cursor(
+    reconstruct_from_cursor_into(
         hdr,
         &mut cursor,
         is_p_frame,
@@ -618,13 +635,14 @@ fn decode_residuals_rans(
         mask,
         row_mode_slice,
         prev,
+        dst,
     )?;
-    cursor.finish()?;
-    Ok(quant_pixels)
+    cursor.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn reconstruct_from_cursor(
+fn reconstruct_from_cursor_into(
     hdr: &SdpHeader,
     cursor: &mut ResidualCursor<'_>,
     is_p_frame: bool,
@@ -632,12 +650,13 @@ fn reconstruct_from_cursor(
     mask: Option<&[u8]>,
     row_mode_slice: &[u8],
     prev: Option<(&[u16], Option<&[u8]>)>,
-) -> Result<Vec<u16>, DepthError> {
+    dst: &mut Vec<u16>,
+) -> Result<(), DepthError> {
     let width = hdr.width as usize;
     let height = hdr.height as usize;
     if is_p_frame {
         let (prev_px, prev_m) = prev.unwrap();
-        reconstruct_pframe_stream(
+        reconstruct_pframe_stream_into(
             cursor,
             mask,
             row_mode_slice,
@@ -647,9 +666,18 @@ fn reconstruct_from_cursor(
             height,
             hdr.zero_value,
             uses_med_2d,
+            dst,
         )
     } else {
-        reconstruct_intra_stream(cursor, mask, width, height, hdr.zero_value, uses_med_2d)
+        reconstruct_intra_stream_into(
+            cursor,
+            mask,
+            width,
+            height,
+            hdr.zero_value,
+            uses_med_2d,
+            dst,
+        )
     }
 }
 
@@ -665,7 +693,11 @@ pub struct DecodedFrameMeta {
     pub quant_step: u16,
 }
 
-fn decode_frame_parts(sdp: &[u8], frame_idx: u32) -> Result<(DecodedFrameMeta, Vec<u16>), DepthError> {
+fn decode_frame_parts(
+    sdp: &[u8],
+    frame_idx: u32,
+    direct_empty_dst: Option<&mut Vec<u16>>,
+) -> Result<(DecodedFrameMeta, Vec<u16>), DepthError> {
     let (hdr, payload_start) = validate_container_and_index(sdp)?;
     if frame_idx >= hdr.frame_count {
         return Err(DepthError::FrameOutOfRange);
@@ -688,52 +720,73 @@ fn decode_frame_parts(sdp: &[u8], frame_idx: u32) -> Result<(DecodedFrameMeta, V
         start_idx -= 1;
     }
 
-    let mut cur: Option<RawDecodedFrame> = None;
+    let mut cur_meta: Option<RawFrameMeta> = None;
+    let mut prev_pixels: Vec<u16> = Vec::new();
+    let mut cur_pixels: Vec<u16> = Vec::new();
     let mut cur_mask_buf: Vec<u8> = Vec::new();
     let mut prev_mask_buf: Vec<u8> = Vec::new();
     let mut prev_has_mask = false;
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     let target_idx = frame_idx as usize;
+    let mut direct_dst = direct_empty_dst;
     for idx in start_idx..=target_idx {
         let entry = parse_index_entry(sdp, idx);
         let slice = frame_slice(sdp, payload_start, entry)?;
-        let prev_ref = cur.as_ref().map(|p| {
+        let prev_ref = cur_meta.as_ref().map(|_| {
             let m = prev_has_mask.then_some(prev_mask_buf.as_slice());
-            (p.quant_pixels.as_slice(), m)
+            (prev_pixels.as_slice(), m)
         });
-        let decoded = decode_single_raw(&hdr, slice, prev_ref, &mut cur_mask_buf, &mut chunk_storage)?;
+        let target_buf: &mut Vec<u16> = if idx == target_idx {
+            if let Some(ref mut d) = direct_dst {
+                d
+            } else {
+                &mut cur_pixels
+            }
+        } else {
+            &mut cur_pixels
+        };
+        let decoded = decode_single_raw_into(
+            &hdr,
+            slice,
+            prev_ref,
+            &mut cur_mask_buf,
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+            &mut chunk_storage,
+            target_buf,
+        )?;
         if idx < target_idx {
+            core::mem::swap(&mut prev_pixels, &mut cur_pixels);
             core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
             prev_has_mask = decoded.has_mask;
         }
-        cur = Some(decoded);
+        cur_meta = Some(decoded);
     }
 
-    let mut final_raw = cur.unwrap();
-    let final_mask = final_raw.has_mask.then_some(cur_mask_buf.as_slice());
-    dequantize_frame_in_place(
-        &mut final_raw.quant_pixels,
-        final_mask,
-        hdr.zero_value,
-        hdr.quant_step,
-    );
+    let final_meta = cur_meta.unwrap();
+    let final_mask = final_meta.has_mask.then_some(cur_mask_buf.as_slice());
+    if let Some(d) = direct_dst {
+        dequantize_frame_in_place(d, final_mask, hdr.zero_value, hdr.quant_step);
+    } else {
+        dequantize_frame_in_place(&mut cur_pixels, final_mask, hdr.zero_value, hdr.quant_step);
+    }
 
     let meta = DecodedFrameMeta {
         spec: hdr.spec(),
         frame_idx,
-        is_p_frame: final_raw.is_p_frame,
-        uses_med_2d: final_raw.uses_med_2d,
-        uses_recoil_rans: final_raw.uses_recoil_rans,
-        valid_count: final_raw.valid_count,
+        is_p_frame: final_meta.is_p_frame,
+        uses_med_2d: final_meta.uses_med_2d,
+        uses_recoil_rans: final_meta.uses_recoil_rans,
+        valid_count: final_meta.valid_count,
         quant_step: hdr.quant_step,
     };
-    Ok((meta, final_raw.quant_pixels))
+    Ok((meta, cur_pixels))
 }
 
 /// Decode a single frame at `frame_idx` (walking back to the nearest keyframe if P-frame).
 pub fn decode_frame(sdp: &[u8], frame_idx: u32) -> Result<DecodedFrame, DepthError> {
-    let (meta, pixels) = decode_frame_parts(sdp, frame_idx)?;
+    let (meta, pixels) = decode_frame_parts(sdp, frame_idx, None)?;
     Ok(DecodedFrame {
         spec: meta.spec,
         frame_idx: meta.frame_idx,
@@ -755,7 +808,11 @@ pub fn decode_frame_into(
     frame_idx: u32,
     dst: &mut Vec<u16>,
 ) -> Result<DecodedFrameMeta, DepthError> {
-    let (meta, pixels) = decode_frame_parts(sdp, frame_idx)?;
+    if dst.is_empty() {
+        let (meta, _) = decode_frame_parts(sdp, frame_idx, Some(dst))?;
+        return Ok(meta);
+    }
+    let (meta, pixels) = decode_frame_parts(sdp, frame_idx, None)?;
     if dst.capacity() >= pixels.len() {
         dst.clear();
         dst.extend_from_slice(&pixels);
@@ -763,21 +820,6 @@ pub fn decode_frame_into(
         *dst = pixels;
     }
     Ok(meta)
-}
-
-#[inline(always)]
-fn store_frame_pixels(dst_frames: &mut Vec<Vec<u16>>, idx: usize, pixels: Vec<u16>) {
-    if idx < dst_frames.len() {
-        let slot = &mut dst_frames[idx];
-        if slot.capacity() >= pixels.len() {
-            slot.clear();
-            slot.extend_from_slice(&pixels);
-        } else {
-            *slot = pixels;
-        }
-    } else {
-        dst_frames.push(pixels);
-    }
 }
 
 /// Decode all frames in an `SDP1` container sequentially into caller-owned pixel buffers
@@ -816,76 +858,109 @@ pub fn decode_all_into(
     }
 
     let mut prev_quant: Vec<u16> = Vec::new();
+    let mut cur_quant: Vec<u16> = Vec::new();
     let mut cur_mask_buf: Vec<u8> = Vec::new();
     let mut prev_mask_buf: Vec<u8> = Vec::new();
     let mut prev_has_mask = false;
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     let decode_res: Result<(), DepthError> = (|| {
         for idx in 0..frame_count {
             let entry = parse_index_entry(sdp, idx);
             let slice = frame_slice(sdp, payload_start, entry)?;
-            let prev_ref = if idx == 0 {
-                None
-            } else {
-                let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
-                if lossless {
-                    Some((dst_frames[idx - 1].as_slice(), prev_mask))
-                } else {
-                    Some((prev_quant.as_slice(), prev_mask))
-                }
-            };
-            let raw =
-                decode_single_raw(&hdr, slice, prev_ref, &mut cur_mask_buf, &mut chunk_storage)?;
+            if idx == dst_frames.len() {
+                dst_frames.push(Vec::new());
+            }
 
-            if lossless {
-                store_frame_pixels(dst_frames, idx, raw.quant_pixels);
+            let raw = if lossless {
+                let (prev_ref, target_slot) = if idx == 0 {
+                    (None, &mut dst_frames[0])
+                } else {
+                    let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
+                    let (prev_part, cur_part) = dst_frames.split_at_mut(idx);
+                    (Some((prev_part[idx - 1].as_slice(), prev_mask)), &mut cur_part[0])
+                };
+                let raw = decode_single_raw_into(
+                    &hdr,
+                    slice,
+                    prev_ref,
+                    &mut cur_mask_buf,
+                    #[cfg(not(all(
+                        feature = "simd",
+                        target_arch = "x86_64",
+                        target_feature = "sse2"
+                    )))]
+                    &mut chunk_storage,
+                    target_slot,
+                )?;
                 if idx + 1 < frame_count {
                     core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
                     prev_has_mask = raw.has_mask;
                 }
+                raw
             } else {
-                let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
+                let prev_ref = if idx == 0 {
+                    None
+                } else {
+                    let prev_mask = prev_has_mask.then_some(prev_mask_buf.as_slice());
+                    Some((prev_quant.as_slice(), prev_mask))
+                };
                 let next_is_p_frame = idx + 1 < frame_count
                     && frame_slice(sdp, payload_start, parse_index_entry(sdp, idx + 1))
                         .is_ok_and(|s| !s.is_empty() && (s[0] & FLAG_IS_P_FRAME) != 0);
                 if !next_is_p_frame {
-                    let mut frame_pixels = raw.quant_pixels;
+                    let raw = decode_single_raw_into(
+                        &hdr,
+                        slice,
+                        prev_ref,
+                        &mut cur_mask_buf,
+                        #[cfg(not(all(
+                            feature = "simd",
+                            target_arch = "x86_64",
+                            target_feature = "sse2"
+                        )))]
+                        &mut chunk_storage,
+                        &mut dst_frames[idx],
+                    )?;
+                    let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
                     dequantize_frame_in_place(
-                        &mut frame_pixels,
+                        &mut dst_frames[idx],
                         cur_mask_opt,
                         hdr.zero_value,
                         hdr.quant_step,
                     );
-                    store_frame_pixels(dst_frames, idx, frame_pixels);
                     prev_has_mask = false;
+                    raw
                 } else {
-                    if idx < dst_frames.len() && dst_frames[idx].capacity() >= raw.quant_pixels.len()
-                    {
-                        let slot = &mut dst_frames[idx];
+                    let raw = decode_single_raw_into(
+                        &hdr,
+                        slice,
+                        prev_ref,
+                        &mut cur_mask_buf,
+                        #[cfg(not(all(
+                            feature = "simd",
+                            target_arch = "x86_64",
+                            target_feature = "sse2"
+                        )))]
+                        &mut chunk_storage,
+                        &mut cur_quant,
+                    )?;
+                    let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
+                    let slot = &mut dst_frames[idx];
+                    if slot.capacity() >= cur_quant.len() {
                         slot.clear();
-                        slot.extend_from_slice(&raw.quant_pixels);
-                        dequantize_frame_in_place(
-                            slot,
-                            cur_mask_opt,
-                            hdr.zero_value,
-                            hdr.quant_step,
-                        );
+                        slot.extend_from_slice(&cur_quant);
                     } else {
-                        let mut frame_pixels = raw.quant_pixels.clone();
-                        dequantize_frame_in_place(
-                            &mut frame_pixels,
-                            cur_mask_opt,
-                            hdr.zero_value,
-                            hdr.quant_step,
-                        );
-                        store_frame_pixels(dst_frames, idx, frame_pixels);
+                        *slot = cur_quant.clone();
                     }
-                    prev_quant = raw.quant_pixels;
+                    dequantize_frame_in_place(slot, cur_mask_opt, hdr.zero_value, hdr.quant_step);
+                    core::mem::swap(&mut prev_quant, &mut cur_quant);
                     core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
                     prev_has_mask = raw.has_mask;
+                    raw
                 }
-            }
+            };
 
             metas.push(DecodedFrameMeta {
                 spec,
@@ -927,6 +1002,7 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
     let mut cur_mask_buf: Vec<u8> = Vec::new();
     let mut prev_mask_buf: Vec<u8> = Vec::new();
     let mut prev_has_mask = false;
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     for idx in 0..frame_count {
@@ -942,38 +1018,46 @@ pub fn decode_all(sdp: &[u8]) -> Result<Vec<DecodedFrame>, DepthError> {
                 Some((prev_quant.as_slice(), prev_mask))
             }
         };
-        let raw = decode_single_raw(&hdr, slice, prev_ref, &mut cur_mask_buf, &mut chunk_storage)?;
+        let mut quant_pixels = Vec::new();
+        let raw = decode_single_raw_into(
+            &hdr,
+            slice,
+            prev_ref,
+            &mut cur_mask_buf,
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+            &mut chunk_storage,
+            &mut quant_pixels,
+        )?;
 
         let output_pixels = if lossless {
             if idx + 1 < frame_count {
                 core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
                 prev_has_mask = raw.has_mask;
             }
-            raw.quant_pixels
+            quant_pixels
         } else {
             let cur_mask_opt = raw.has_mask.then_some(cur_mask_buf.as_slice());
             let next_is_p_frame = idx + 1 < frame_count
                 && frame_slice(sdp, payload_start, parse_index_entry(sdp, idx + 1))
                     .is_ok_and(|s| !s.is_empty() && (s[0] & FLAG_IS_P_FRAME) != 0);
             if !next_is_p_frame {
-                let mut frame_pixels = raw.quant_pixels;
                 dequantize_frame_in_place(
-                    &mut frame_pixels,
+                    &mut quant_pixels,
                     cur_mask_opt,
                     hdr.zero_value,
                     hdr.quant_step,
                 );
                 prev_has_mask = false;
-                frame_pixels
+                quant_pixels
             } else {
-                let mut frame_pixels = raw.quant_pixels.clone();
+                let mut frame_pixels = quant_pixels.clone();
                 dequantize_frame_in_place(
                     &mut frame_pixels,
                     cur_mask_opt,
                     hdr.zero_value,
                     hdr.quant_step,
                 );
-                prev_quant = raw.quant_pixels;
+                prev_quant = quant_pixels;
                 core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
                 prev_has_mask = raw.has_mask;
                 frame_pixels
@@ -1142,5 +1226,66 @@ mod tests {
             Err(DepthError::CorruptStream(_))
         ));
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn decode_all_into_overwrites_every_pixel_from_poisoned_buffers() {
+        // Poison pre-allocated buffers with 0xBEEF to catch any uninitialized/skipped pixel
+        // across all-valid, masked empty/mixed/all-valid rows, padded MED_2D tails, P-frames,
+        // non-byte-aligned widths, and custom zero_value.
+        let configs: &[(u32, u32, u16, Predictor, EntropyBackend)] = &[
+            (128, 32, 0, Predictor::HorizDelta, EntropyBackend::SimdPfor),
+            (128, 32, 0x5555, Predictor::HorizDelta, EntropyBackend::SimdPfor),
+            (64, 24, 0, Predictor::Med2D, EntropyBackend::RecoilRans),
+            (64, 24, 65535, Predictor::Med2D, EntropyBackend::SimdPfor),
+            (137, 19, 0, Predictor::Med2D, EntropyBackend::SimdPfor),
+            (137, 19, 0x1234, Predictor::HorizDelta, EntropyBackend::RecoilRans),
+        ];
+        for &(w, h, zv, predictor, backend) in configs {
+            let n = (w * h) as usize;
+            let mut f0 = vec![zv; n];
+            let mut f1 = vec![zv; n];
+            for r in 0..h as usize {
+                // Leave top 4 rows completely empty (AllZero) and rows 4..8 mixed
+                if r < 4 {
+                    continue;
+                }
+                for c in 0..w as usize {
+                    let idx = r * w as usize + c;
+                    if r < 8 && ((r + c) % 3 == 0) {
+                        continue;
+                    }
+                    let v0 = (2000 + r * 31 + c * 5) as u16;
+                    let v1 = (2003 + r * 31 + c * 5) as u16;
+                    f0[idx] = if v0 == zv { v0.wrapping_add(1) } else { v0 };
+                    f1[idx] = if v1 == zv { v1.wrapping_add(1) } else { v1 };
+                }
+            }
+            let spec = DepthSpec {
+                width: w,
+                height: h,
+                zero_value: zv,
+                ..DepthSpec::new(w, h)
+            };
+            let opts = EncodeOptions {
+                predictor,
+                backend,
+                quant_step: 1,
+                keyframe_interval: 4,
+            };
+            let sdp = encode_sequence(&spec, &[&f0, &f1], &opts).unwrap();
+
+            // Pre-poison exact-capacity buffers with 0xBEEF
+            let mut dst = vec![vec![0xBEEFu16; n], vec![0xBEEFu16; n]];
+            decode_all_into(&sdp, &mut dst).unwrap();
+            assert_eq!(dst[0], f0, "frame 0 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}");
+            assert_eq!(dst[1], f1, "frame 1 poison leak for {w}x{h} z={zv} {predictor:?}/{backend:?}");
+
+            // Also verify decode_frame_into on empty pre-reserved buffer poisoned with 0xBEEF
+            let mut single = vec![0xBEEFu16; n];
+            single.clear();
+            decode_frame_into(&sdp, 1, &mut single).unwrap();
+            assert_eq!(single, f1);
+        }
     }
 }
