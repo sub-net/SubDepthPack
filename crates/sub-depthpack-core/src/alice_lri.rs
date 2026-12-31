@@ -409,8 +409,15 @@ fn unproject_pixel_f32(
     };
     let theta = (TAU * u_pos) / (azimuth_cols as f64) + (beam.theta_off_rad as f64) + az_corr;
     let rc = r_m * cos_phi;
-    let x = rc * libm::cos(theta);
-    let y = rc * libm::sin(theta);
+    // Keep the separate tiny-angle cases (libm::sin and sincos have
+    // different cutoffs), but share argument reduction for larger angles.
+    let (sin_theta, cos_theta) = if theta.abs() < 1.0e-7 {
+        (libm::sin(theta), libm::cos(theta))
+    } else {
+        libm::sincos(theta)
+    };
+    let x = rc * cos_theta;
+    let y = rc * sin_theta;
     let z = r_m * libm::sin(phi);
     [x as f32, y as f32, z as f32]
 }
@@ -1307,6 +1314,49 @@ fn rle_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, DepthError
     Ok(out)
 }
 
+// A sorted calibration permits a bounded search even if the offset
+// corrections change the ordering. Public models can also be unsorted.
+fn closest_beam(
+    beams: &[BeamIntrinsics],
+    sp: &SphericalPoint,
+    sorted_max_oy: Option<f64>,
+) -> usize {
+    let mut best = 0;
+    let mut best_err = f64::INFINITY;
+    let mut consider = |i: usize, delta: f64, bound: f64| {
+        if delta.abs() - bound > best_err {
+            return false;
+        }
+        let err = (delta - safe_asin(beams[i].oy_m as f64 * sp.inv_r)).abs();
+        if err < best_err || (err == best_err && i < best) {
+            best_err = err;
+            best = i;
+        }
+        true
+    };
+    if let Some(max_oy) = sorted_max_oy {
+        // |asin(clamp(x))| <= pi/2 * |x|. Use 2 for a conservative
+        // floating-point bound. Visit both sides, retaining first-index ties.
+        let bound = 2.0 * max_oy * sp.inv_r;
+        let mid = beams.partition_point(|b| (b.phi_rad as f64) < sp.phi);
+        for i in (0..mid).rev() {
+            if !consider(i, sp.phi - beams[i].phi_rad as f64, bound) {
+                break;
+            }
+        }
+        for (i, b) in beams.iter().enumerate().skip(mid) {
+            if !consider(i, sp.phi - b.phi_rad as f64, bound) {
+                break;
+            }
+        }
+    } else {
+        for (i, b) in beams.iter().enumerate() {
+            consider(i, sp.phi - b.phi_rad as f64, f64::INFINITY);
+        }
+    }
+    best
+}
+
 /// Project a 3D point cloud into a row-major `L x H` `u16` range image feeding `SDP1` v1.
 pub fn project_frame(
     model: &AliceLriModel,
@@ -1332,6 +1382,15 @@ pub fn project_frame(
     let coord_quant_m = cfg.coord_quant_m as f64;
     let h_f64 = model.azimuth_cols as f64;
 
+    let max_oy = (l_count >= 8 && model.beams.windows(2).all(|w| w[0].phi_rad <= w[1].phi_rad))
+        .then(|| {
+            model
+                .beams
+                .iter()
+                .map(|b| (b.oy_m as f64).abs())
+                .fold(0.0, f64::max)
+        });
+    let mut valid_count = 0;
     for (pt_idx, &p) in points.iter().enumerate() {
         let Some(sp) = to_spherical(p, coord_quant_m, min_range_m) else {
             if dropped.len() >= MAX_COLLISION_POINTS {
@@ -1343,15 +1402,7 @@ pub fn project_frame(
             continue;
         };
 
-        let mut best_l = 0usize;
-        let mut best_err = f64::INFINITY;
-        for (l, b) in model.beams.iter().enumerate() {
-            let err = (sp.phi - (b.phi_rad as f64) - safe_asin((b.oy_m as f64) * sp.inv_r)).abs();
-            if err < best_err {
-                best_err = err;
-                best_l = l;
-            }
-        }
+        let best_l = closest_beam(&model.beams, &sp, max_oy);
         let beam = &model.beams[best_l];
         let denom = sp.r * libm::cos(sp.phi);
         let theta_corr = if denom.abs() > 1e-9 {
@@ -1367,6 +1418,7 @@ pub fn project_frame(
         if range_u16[px] == 0 {
             range_u16[px] = quantize_range_u16(sp.r, cfg.range_scale_mm);
             if !slot_src.is_empty() {
+                valid_count += 1;
                 slot_src[px] = pt_idx as u32;
             }
         } else {
@@ -1380,7 +1432,6 @@ pub fn project_frame(
     }
 
     let xor_residuals = if cfg.fidelity == FidelityMode::BitExactF32 {
-        let valid_count = range_u16.iter().filter(|&&v| v != 0).count();
         let mut raw_xor = Vec::with_capacity(valid_count * 12);
         let scale = (spec.unit_scale_num as f64) / (spec.unit_scale_den as f64);
         let mut px = 0usize;
@@ -1520,37 +1571,18 @@ pub fn encode_alri(
     let refs: Vec<&[u16]> = range_frames.iter().map(|v| v.as_slice()).collect();
     let sdp = encode_sequence(&spec, &refs, opts)?;
 
-    let mut flags = 0u8;
-    let mut extra = Vec::new();
-    if !all_collisions.is_empty() {
-        flags |= ALRI_FLAG_HAS_COLLISIONS;
-        extra.extend_from_slice(&(all_collisions.len() as u32).to_le_bytes());
-        for (fidx, p) in &all_collisions {
-            extra.extend_from_slice(&fidx.to_le_bytes());
-            for c in p {
-                extra.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-    }
-    if !all_dropped.is_empty() {
-        flags |= ALRI_FLAG_HAS_DROPPED_PTS;
-        extra.extend_from_slice(&(all_dropped.len() as u32).to_le_bytes());
-        for (fidx, p) in &all_dropped {
-            extra.extend_from_slice(&fidx.to_le_bytes());
-            for c in p {
-                extra.extend_from_slice(&c.to_le_bytes());
-            }
+    drop(range_frames);
+    // Size the sidecar once and serialize directly into the final buffer.
+    let mut extra_len = 0u64;
+    for count in [all_collisions.len(), all_dropped.len()] {
+        if count != 0 {
+            extra_len += 4 + 16 * count as u64;
         }
     }
     if !all_residuals.is_empty() {
-        flags |= ALRI_FLAG_HAS_RESIDUALS;
-        extra.extend_from_slice(&(all_residuals.len() as u32).to_le_bytes());
-        for (fidx, rbytes) in &all_residuals {
-            let blen = u32::try_from(rbytes.len())
-                .map_err(|_| DepthError::CorruptStream("residual chunk exceeds u32::MAX"))?;
-            extra.extend_from_slice(&fidx.to_le_bytes());
-            extra.extend_from_slice(&blen.to_le_bytes());
-            extra.extend_from_slice(rbytes);
+        extra_len += 4;
+        for (_, bytes) in &all_residuals {
+            extra_len += 8 + bytes.len() as u64;
         }
     }
 
@@ -1560,11 +1592,11 @@ pub fn encode_alri(
         .ok_or(DepthError::CorruptStream("calib_byte_len overflow"))?;
     let calib_byte_len_u32 = u32::try_from(calib_byte_len)
         .map_err(|_| DepthError::CorruptStream("calib_byte_len exceeds u32::MAX"))?;
-    let extra_byte_len_u32 = u32::try_from(extra.len())
+    let extra_byte_len_u32 = u32::try_from(extra_len)
         .map_err(|_| DepthError::CorruptStream("extra_byte_len exceeds u32::MAX"))?;
     let sdp1_offset_u64 = (ALRI_HEADER_LEN as u64)
         .checked_add(calib_byte_len as u64)
-        .and_then(|v| v.checked_add(extra.len() as u64))
+        .and_then(|v| v.checked_add(extra_len))
         .ok_or(DepthError::CorruptStream("sdp1_offset overflow"))?;
     let sdp1_offset_u32 = u32::try_from(sdp1_offset_u64)
         .map_err(|_| DepthError::CorruptStream("sdp1_offset exceeds u32::MAX"))?;
@@ -1587,7 +1619,41 @@ pub fn encode_alri(
         };
         out.extend_from_slice(&bflags.to_le_bytes());
     }
-    out.extend_from_slice(&extra);
+    let mut flags = 0u8;
+
+    if !all_collisions.is_empty() {
+        flags |= ALRI_FLAG_HAS_COLLISIONS;
+        out.extend_from_slice(&(all_collisions.len() as u32).to_le_bytes());
+        for (fidx, p) in &all_collisions {
+            out.extend_from_slice(&fidx.to_le_bytes());
+            for c in p {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    if !all_dropped.is_empty() {
+        flags |= ALRI_FLAG_HAS_DROPPED_PTS;
+        out.extend_from_slice(&(all_dropped.len() as u32).to_le_bytes());
+        for (fidx, p) in &all_dropped {
+            out.extend_from_slice(&fidx.to_le_bytes());
+            for c in p {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    if !all_residuals.is_empty() {
+        flags |= ALRI_FLAG_HAS_RESIDUALS;
+        out.extend_from_slice(&(all_residuals.len() as u32).to_le_bytes());
+        for (fidx, rbytes) in &all_residuals {
+            let blen = u32::try_from(rbytes.len())
+                .map_err(|_| DepthError::CorruptStream("residual chunk exceeds u32::MAX"))?;
+            out.extend_from_slice(&fidx.to_le_bytes());
+            out.extend_from_slice(&blen.to_le_bytes());
+            out.extend_from_slice(rbytes);
+        }
+    }
+
+    debug_assert_eq!(out.len(), sdp1_offset_u32 as usize);
     let extra_crc = crc32c(&out[ALRI_HEADER_LEN..sdp1_offset_u32 as usize]);
     out.extend_from_slice(&sdp);
 
@@ -1988,6 +2054,33 @@ mod tests {
             },
             pts,
         )
+    }
+
+    #[test]
+    fn bounded_beam_search_handles_crossings_and_ties() {
+        let (mut model, _) = make_synthetic_cloud(32, 16, 0.0, 0.0, 0.0, 0.0, 123);
+        for (i, b) in model.beams.iter_mut().enumerate() {
+            b.oy_m = if i & 1 == 0 { 0.125 } else { -0.125 };
+        }
+        model.beams[10] = model.beams[9];
+        for range in [0.01, 0.125, 0.25, 3.0, 90.0] {
+            for i in -80..=80 {
+                let mut sp = to_spherical([range, 0.0, 0.0], 0.001, 0.0001).unwrap();
+                sp.phi = i as f64 * 0.01;
+                let mut expected = 0;
+                let mut min_err = f64::INFINITY;
+                for (idx, beam) in model.beams.iter().enumerate() {
+                    let err =
+                        (sp.phi - beam.phi_rad as f64 - safe_asin(beam.oy_m as f64 * sp.inv_r))
+                            .abs();
+                    if err < min_err {
+                        min_err = err;
+                        expected = idx;
+                    }
+                }
+                assert_eq!(closest_beam(&model.beams, &sp, Some(0.125)), expected);
+            }
+        }
     }
 
     #[test]

@@ -26,11 +26,13 @@ Buffers are row-major `u16` slices indexed as `pixels[row * width + col]`. The o
 
 | Crate | Purpose |
 |---|---|
-| `crates/sub-depthpack-core` | `#![no_std]` + `alloc` codec core (zero `unsafe` by default, `decode_frame_into` and `decode_all_into` buffer reuse, optional `simd` feature for x86_64/aarch64/wasm128) |
+| `crates/sub-depthpack-core` | `#![no_std]` + `alloc` codec core (zero `unsafe` by default, `decode_frame_into` and `decode_all_into` buffer reuse, optional `simd` feature for x86_64, AArch64 and WASM SIMD128) |
 | `crates/sub-depthpack-cli` | `sub-depthpack` binary (`pack`, `unpack`, `info`, `verify`, `measure`) |
 | `crates/sub-depthpack-ffi` | Panic-safe C99 ABI (`libsub_depthpack.so.0`, header `include/sub_depthpack.h`, `sub-depthpack.pc.in`) |
 | `crates/sub-depthpack-wasm` | `wasm-bindgen` encoder, decoder, and header reader for `wasm32-unknown-unknown` |
 | `crates/sub-depthpack-wgpu` | Portable `wgpu` WGSL GPU decoder for `SIMD_PFOR + HORIZ_DELTA` and 3D point-cloud unprojection (`depth_to_points.wgsl`) |
+
+For hosted core builds, enable `simd,std` for runtime CPU detection. The CLI and C library select this combination with their `simd` feature. Without `std`, the core uses only the target features enabled at compile time. WASM SIMD128 requires both `simd` and `-C target-feature=+simd128`.
 
 ## CLI Examples
 

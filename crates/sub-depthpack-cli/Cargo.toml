@@ -11,7 +11,7 @@ readme = "../../README.md"
 
 [features]
 default = ["simd"]
-simd = ["sub-depthpack-core/simd"]
+simd = ["sub-depthpack-core/simd", "sub-depthpack-core/std"]
 
 [[bin]]
 name = "sub-depthpack"

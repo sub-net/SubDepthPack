@@ -12,6 +12,11 @@
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+mod x86;
 
 #[cfg(feature = "alice-lri")]
 pub mod alice_lri;

@@ -15,80 +15,7 @@ const MASK_BIT_RLE: u8 = 2;
 const MASK_RANS_BYTES: u8 = 3;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-mod x86_caps {
-    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    const INIT_BIT: u8 = 1 << 0;
-    const POPCNT_BIT: u8 = 1 << 1;
-    const AVX2_BIT: u8 = 1 << 2;
-
-    static CAPS: AtomicU8 = AtomicU8::new(0);
-
-    #[target_feature(enable = "xsave")]
-    unsafe fn read_xcr0() -> u64 {
-        unsafe { _xgetbv(0) }
-    }
-
-    #[cold]
-    fn detect() -> u8 {
-        let mut caps = INIT_BIT;
-        #[cfg(not(target_env = "sgx"))]
-        {
-            // SAFETY: CPUID is always available on x86_64 outside SGX (`unsafe` kept for Rust 1.87–1.89 MSRV).
-            #[allow(unused_unsafe)]
-            let max_leaf = unsafe { __cpuid(0) }.eax;
-            if max_leaf >= 1 {
-                // SAFETY: `max_leaf >= 1` verified above.
-                #[allow(unused_unsafe)]
-                let leaf1 = unsafe { __cpuid(1) };
-                // ECX bit 23 = POPCNT
-                if (leaf1.ecx & (1 << 23)) != 0 {
-                    caps |= POPCNT_BIT;
-                }
-                // OSXSAVE (ECX bit 27) + AVX (ECX bit 28) required before XGETBV & AVX2.
-                let has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
-                let has_avx = (leaf1.ecx & (1 << 28)) != 0;
-                if has_osxsave && has_avx && max_leaf >= 7 {
-                    // SAFETY: OSXSAVE is set, so XGETBV is valid and will not #UD.
-                    let xcr0 = unsafe { read_xcr0() };
-                    // XCR0[2:1] == 0b11 verifies OS saves both XMM and YMM state.
-                    if (xcr0 & 0x6) == 0x6 {
-                        // SAFETY: `max_leaf >= 7` verified above.
-                        #[allow(unused_unsafe)]
-                        let leaf7 = unsafe { __cpuid_count(7, 0) };
-                        // EBX bit 5 = AVX2
-                        if (leaf7.ebx & (1 << 5)) != 0 {
-                            caps |= AVX2_BIT;
-                        }
-                    }
-                }
-            }
-        }
-        CAPS.store(caps, Ordering::Relaxed);
-        caps
-    }
-
-    #[inline(always)]
-    fn get() -> u8 {
-        let c = CAPS.load(Ordering::Relaxed);
-        if c != 0 {
-            c
-        } else {
-            detect()
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn has_popcnt() -> bool {
-        (get() & POPCNT_BIT) != 0
-    }
-
-    #[inline(always)]
-    pub(super) fn has_avx2() -> bool {
-        (get() & AVX2_BIT) != 0
-    }
-}
+use crate::x86 as x86_caps;
 
 /// Raw-pointer scalar tail helper for SIMD paths writing directly into uninitialized `Vec` capacity.
 ///
@@ -198,6 +125,44 @@ fn extract_zero_mask_scalar(pixels: &[u16], zero_value: u16) -> (Vec<u8>, u32) {
     let mut mask = Vec::new();
     let valid_count = extract_zero_mask_scalar_into(pixels, zero_value, &mut mask);
     (mask, valid_count)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn extract_zero_mask_avx512(
+    pixels: &[u16],
+    zero: u16,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> u32 {
+    assert!(dst.len() >= pixels.len().div_ceil(8));
+    let mut valid = 0;
+    let mut blocks = pixels.chunks_exact(64);
+    for (i, block) in blocks.by_ref().enumerate() {
+        let bits: u64;
+        // SAFETY: two 32-word loads from a full block. AVX-512F/BW and
+        // POPCNT checked by the dispatcher. Bit 0 is the first pixel.
+        unsafe {
+            core::arch::asm!(
+                "vpbroadcastw zmm0, {zero:e}",
+                "vpcmpneqw k1, zmm0, [{src}]",
+                "vpcmpneqw k2, zmm0, [{src} + 64]",
+                "kunpckdq k1, k2, k1",
+                "kmovq {bits}, k1",
+                zero = in(reg) zero as u32, src = in(reg) block.as_ptr(), bits = lateout(reg) bits,
+                out("zmm0") _, out("k1") _, out("k2") _, options(nostack, readonly, preserves_flags)
+            );
+            dst.as_mut_ptr()
+                .add(i * 8)
+                .cast::<u64>()
+                .write_unaligned(bits);
+        }
+        valid += bits.count_ones();
+    }
+    // SAFETY: the prefix is byte-aligned and the assertion covers the tail.
+    valid
+        + unsafe {
+            extract_zero_mask_tail_ptr(pixels, zero, dst.as_mut_ptr().cast(), pixels.len() & !63)
+        }
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -461,7 +426,14 @@ pub(crate) fn extract_zero_mask_into(pixels: &[u16], zero_value: u16, mask: &mut
         mask.clear();
         mask.reserve(byte_len);
         let out_ptr = mask.as_mut_ptr();
-        let valid_count = if x86_caps::has_avx2() && x86_caps::has_popcnt() {
+        let valid_count = if pixels.len() >= 64
+            && x86_caps::has_avx512f()
+            && x86_caps::has_avx512bw()
+            && x86_caps::has_popcnt()
+        {
+            // SAFETY: feature checks above, capacity reserved for the whole mask.
+            unsafe { extract_zero_mask_avx512(pixels, zero_value, mask.spare_capacity_mut()) }
+        } else if x86_caps::has_avx2() && x86_caps::has_popcnt() {
             // SAFETY: AVX2 + OSXSAVE(XMM+YMM) + POPCNT verified via CPUID/XGETBV;
             // `out_ptr` has capacity >= `byte_len` and every byte `0..byte_len` is initialized.
             unsafe { extract_zero_mask_avx2(pixels, zero_value, out_ptr) }

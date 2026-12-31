@@ -13,7 +13,7 @@ categories = ["compression", "multimedia", "api-bindings"]
 
 [features]
 default = []
-simd = ["sub-depthpack-core/simd"]
+simd = ["sub-depthpack-core/simd", "sub-depthpack-core/std"]
 
 [lib]
 name = "sub_depthpack"

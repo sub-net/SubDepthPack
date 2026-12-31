@@ -314,26 +314,20 @@ pub fn encode_sequence(
             );
         }
 
-        let (uses_recoil, residual_bytes): (bool, &[u8]) = match opts.backend {
-            EntropyBackend::SimdPfor => {
-                res_pfor.clear();
-                encode_pfor_residuals(&zz, &mut res_pfor);
-                (false, &res_pfor)
-            }
-            EntropyBackend::RecoilRans => {
-                res_rans.clear();
-                encode_rans_residuals(&zz, &mut res_rans);
-                (true, &res_rans)
-            }
+        // A fixed backend can append straight to the container. Only
+        // AutoSmallest needs both candidate payloads alive for comparison.
+        let (uses_recoil, candidate): (bool, Option<&[u8]>) = match opts.backend {
+            EntropyBackend::SimdPfor => (false, None),
+            EntropyBackend::RecoilRans => (true, None),
             EntropyBackend::AutoSmallest => {
                 res_pfor.clear();
                 res_rans.clear();
                 encode_pfor_residuals(&zz, &mut res_pfor);
                 encode_rans_residuals(&zz, &mut res_rans);
                 if res_rans.len() < res_pfor.len() {
-                    (true, &res_rans)
+                    (true, Some(&res_rans))
                 } else {
-                    (false, &res_pfor)
+                    (false, Some(&res_pfor))
                 }
             }
         };
@@ -364,20 +358,30 @@ pub fn encode_sequence(
         }
 
         let frame_offset = (out.len() - payload_start) as u64;
-        let frame_len_usize =
-            FRAME_HEADER_LEN + mask_enc.len() + row_modes.len() + residual_bytes.len();
-        let frame_len = u32::try_from(frame_len_usize)
-            .map_err(|_| DepthError::InvalidArgument("encoded frame exceeds u32 length"))?;
-
-        out.reserve(frame_len_usize);
+        let frame_start = out.len();
+        out.reserve(
+            FRAME_HEADER_LEN + mask_enc.len() + row_modes.len() + candidate.map_or(0, <[u8]>::len),
+        );
         out.push(flags);
         out.extend_from_slice(&valid_count.to_le_bytes());
         out.extend_from_slice(&(mask_enc.len() as u32).to_le_bytes());
         out.extend_from_slice(&(row_modes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(residual_bytes.len() as u32).to_le_bytes());
+        let length_offset = out.len();
+        out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&mask_enc);
         out.extend_from_slice(&row_modes);
-        out.extend_from_slice(residual_bytes);
+        let residual_start = out.len();
+        if let Some(bytes) = candidate {
+            out.extend_from_slice(bytes);
+        } else if uses_recoil {
+            encode_rans_residuals(&zz, &mut out);
+        } else {
+            encode_pfor_residuals(&zz, &mut out);
+        }
+        let frame_len = u32::try_from(out.len() - frame_start)
+            .map_err(|_| DepthError::InvalidArgument("encoded frame exceeds u32 length"))?;
+        let residual_len = (out.len() - residual_start) as u32;
+        out[length_offset..length_offset + 4].copy_from_slice(&residual_len.to_le_bytes());
 
         let idx_off = HEADER_LEN + f_idx * FRAME_INDEX_ENTRY_LEN;
         out[idx_off..idx_off + 8].copy_from_slice(&frame_offset.to_le_bytes());

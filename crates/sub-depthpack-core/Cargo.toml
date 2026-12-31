@@ -15,6 +15,7 @@ categories = ["compression", "multimedia", "no-std"]
 default = ["alice-lri"]
 alice-lri = ["dep:libm"]
 simd = []
+std = []
 
 [dependencies]
 libm = { version = "0.2", default-features = false, optional = true }

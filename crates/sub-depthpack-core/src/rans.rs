@@ -2391,53 +2391,17 @@ struct Tans8Cursor {
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod bmi2_x86 {
+    pub(super) use crate::x86::has_bmi2;
     use alloc::vec::Vec;
     use core::arch::x86_64::{
-        __cpuid, __cpuid_count, __m128i, _bzhi_u32, _mm_cmpgt_epi16, _mm_loadu_si128,
-        _mm_max_epi16, _mm_movemask_epi8, _mm_set1_epi16,
+        __m128i, _bzhi_u32, _mm_cmpgt_epi16, _mm_loadu_si128, _mm_max_epi16, _mm_movemask_epi8,
+        _mm_set1_epi16,
     };
-    use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
         classify_slow_quad, tans_read_bits_checked, DepthError, Tans8Cursor, Tans8EncSym,
         PROB_MASK, PROB_SCALE, RESIDUAL_ALPHABET, TANS8_NB_SHIFT, TANS8_SYM_SHIFT,
     };
-
-    // 0 = uninitialized, 1 = no BMI2, 2 = BMI2 available
-    static BMI2_STATE: AtomicU8 = AtomicU8::new(0);
-
-    #[inline(always)]
-    pub(super) fn has_bmi2() -> bool {
-        if cfg!(target_feature = "bmi2") {
-            return true;
-        }
-        let s = BMI2_STATE.load(Ordering::Relaxed);
-        if s != 0 {
-            return s == 2;
-        }
-        detect_bmi2()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn detect_bmi2() -> bool {
-        #[cfg(target_env = "sgx")]
-        let ok = false;
-        #[cfg(not(target_env = "sgx"))]
-        #[allow(unused_unsafe)]
-        let ok = unsafe {
-            let max_leaf = __cpuid(0).eax;
-            if max_leaf < 7 {
-                false
-            } else {
-                let leaf7 = __cpuid_count(7, 0);
-                // Leaf 7, subleaf 0, EBX bit 8 = BMI2.
-                (leaf7.ebx & (1 << 8)) != 0
-            }
-        };
-        BMI2_STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-        ok
-    }
 
     /// Fast 4-way residual classifier + histogram without zero-initializing `syms`.
     #[inline(never)]
@@ -3085,11 +3049,49 @@ mod bmi2_x86 {
     }
 }
 
+// Slow classes are sparse on smooth surfaces. Locate them in order so
+// that the extra-bit reader advances exactly as in the scalar decoder.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn fix_slow_avx2<'a>(
+    dst: &'a mut [i32],
+    br: &mut BitReader<'_>,
+) -> Result<&'a mut [i32], DepthError> {
+    use core::arch::x86_64::*;
+    let limit = _mm256_set1_epi32(63);
+    let mut blocks = dst.chunks_exact_mut(16);
+    for block in &mut blocks {
+        // SAFETY: two unaligned loads of eight i32 from a complete block.
+        let (lo, hi) = unsafe {
+            (
+                _mm256_loadu_si256(block.as_ptr().cast()),
+                _mm256_loadu_si256(block.as_ptr().add(8).cast()),
+            )
+        };
+        let mask = |x| _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(x, limit))) as u32;
+        let mut bits = mask(lo) | (mask(hi) << 8);
+        while bits != 0 {
+            let slot = &mut block[bits.trailing_zeros() as usize];
+            let s = *slot as usize;
+            *slot = zigzag_decode_u32(CLASS_BASE[s] + br.read_bits(CLASS_EXTRA_BITS[s])?);
+            bits &= bits - 1;
+        }
+    }
+    Ok(blocks.into_remainder())
+}
+
 /// Cold slow-symbol fixer for a `MODE_TANS8` block where bit 12+ of `bpa | bpb` indicated
 /// at least one residual symbol `>= 64`. Scans 16 elements at a time with SSE2-friendly range check.
 #[cold]
 #[inline(never)]
 fn fix_slow_slice_i32(dst: &mut [i32], br: &mut BitReader<'_>) -> Result<(), DepthError> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let dst = if dst.len() >= 16 && crate::x86::has_avx2() {
+        // SAFETY: only complete 16-element groups use the vector scan.
+        unsafe { fix_slow_avx2(dst, br)? }
+    } else {
+        dst
+    };
     let mut chunks = dst.chunks_exact_mut(16);
     for c in chunks.by_ref() {
         let mut m = 0u32;

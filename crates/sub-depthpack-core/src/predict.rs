@@ -759,6 +759,11 @@ fn mask_row_state(row_mask: &[u8]) -> u8 {
     if row_mask.len() >= 32 && simd_x86::has_avx2() {
         return unsafe { simd_x86::mask_row_state_avx2(row_mask) };
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if row_mask.len() >= 16 && crate::x86::has_sse41() {
+        // SAFETY: SSE4.1 checked above, including the 16-byte minimum.
+        return unsafe { simd_x86::mask_row_state_sse41(row_mask) };
+    }
     let mut all_or = 0u64;
     let mut all_and = u64::MAX;
     let mut chunks = row_mask.chunks_exact(8);
@@ -1076,7 +1081,7 @@ fn transpose_8x8_bits_u64(mut x: u64) -> [u8; 8] {
 }
 
 // =============================================================================
-// x86_64 SIMD kernels (runtime AVX2 detection via CPUID+XGETBV + SSE2 fallback)
+// x86_64 SIMD kernels (AVX2 + SSE2 fallback)
 // =============================================================================
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -1084,10 +1089,10 @@ use simd_x86 as simd_arch;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod simd_x86 {
+    pub(super) use crate::x86::has_avx2;
     use alloc::vec;
     use alloc::vec::Vec;
     use core::arch::x86_64::*;
-    use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
         analyze_masked_strip, fill_uninit_u16, first_valid_col, fits_i16, med2d, med2d_masked_ptr,
@@ -1098,62 +1103,37 @@ mod simd_x86 {
     use crate::mask::mask_is_valid;
     use crate::types::DepthError;
 
-    // 0 = uninitialized, 1 = no AVX2 (use SSE2), 2 = AVX2 available
-    static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
-
-    #[inline(always)]
-    pub(super) fn has_avx2() -> bool {
-        if cfg!(target_feature = "avx2") {
-            return true;
-        }
-        let s = AVX2_STATE.load(Ordering::Relaxed);
-        if s != 0 {
-            return s == 2;
-        }
-        detect_avx2()
-    }
-
-    #[target_feature(enable = "xsave")]
-    unsafe fn read_xcr0() -> u64 {
-        unsafe { _xgetbv(0) }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn detect_avx2() -> bool {
-        #[cfg(target_env = "sgx")]
-        let ok = false;
-        #[cfg(not(target_env = "sgx"))]
-        let ok = unsafe {
-            let max_leaf = __cpuid(0).eax;
-            if max_leaf < 7 {
-                false
-            } else {
-                let leaf1 = __cpuid(1);
-                // ECX bit 26 = XSAVE, bit 27 = OSXSAVE, bit 28 = AVX
-                const MASK: u32 = (1 << 26) | (1 << 27) | (1 << 28);
-                if (leaf1.ecx & MASK) != MASK {
-                    false
-                } else {
-                    let xcr0 = read_xcr0();
-                    if (xcr0 & 0b110) != 0b110 {
-                        false
-                    } else {
-                        let leaf7 = __cpuid_count(7, 0);
-                        // EBX bit 5 = AVX2
-                        (leaf7.ebx & (1 << 5)) != 0
-                    }
-                }
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn mask_row_state_sse41(row: &[u8]) -> u8 {
+        assert!(row.len() >= 16);
+        let mut any = _mm_setzero_si128();
+        let ones = _mm_set1_epi8(-1);
+        let mut all = ones;
+        let mut i = 0;
+        loop {
+            // SAFETY: clamp the final load to the last complete vector.
+            let v = unsafe { _mm_loadu_si128(row.as_ptr().add(i).cast()) };
+            any = _mm_or_si128(any, v);
+            all = _mm_and_si128(all, v);
+            if i + 16 == row.len() {
+                break;
             }
-        };
-        AVX2_STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-        ok
+            i = (i + 16).min(row.len() - 16);
+        }
+        if _mm_testz_si128(any, any) != 0 {
+            0
+        } else if _mm_testc_si128(all, ones) != 0 {
+            1
+        } else {
+            2
+        }
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn mask_row_state_avx2(row_mask: &[u8]) -> u8 {
         unsafe {
             let len = row_mask.len();
+            assert!(len >= 32);
             let ptr = row_mask.as_ptr();
             let mut v_or = _mm256_setzero_si256();
             let mut v_and = _mm256_set1_epi8(-1);
@@ -1221,7 +1201,7 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let r_ptr = res.as_ptr();
             let d_ptr = dst.as_mut_ptr().cast::<u16>();
 
@@ -1271,8 +1251,9 @@ mod simd_x86 {
                     let sat = _mm256_adds_epi16(pre, carry);
                     oor_v = _mm256_or_si256(oor_v, _mm256_xor_si256(val, sat));
 
-                    let sum16 =
-                        _mm256_shuffle_epi8(_mm256_permute4x64_epi64(pre, 0xFF), shuf_last7);
+                    // Form the next carry independently of the current
+                    // cross-lane prefix. Both halves receive the same sum.
+                    let sum16 = _mm256_add_epi16(p_last, _mm256_permute4x64_epi64::<0x4e>(p_last));
                     carry = _mm256_add_epi16(carry, sum16);
 
                     _mm256_storeu_si256(
@@ -1343,7 +1324,7 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let zero = _mm256_setzero_si256();
             let sevens = _mm256_set1_epi32(7);
             let mut carry = _mm256_set1_epi32(*left);
@@ -1424,7 +1405,7 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let bias32 = _mm_set1_epi32(0x8000);
             let sign16 = _mm_set1_epi16(i16::MIN);
             let mut carry = _mm_set1_epi32(*left);
@@ -1510,8 +1491,8 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, prev.len());
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, prev.len());
+            assert_eq!(n, dst.len());
             let sign16 = _mm256_set1_epi16(i16::MIN);
             let mut oor_v = _mm256_setzero_si256();
             let mut i = 0usize;
@@ -1578,8 +1559,8 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, prev.len());
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, prev.len());
+            assert_eq!(n, dst.len());
             let mut oor_v = _mm256_setzero_si256();
             let mut i = 0usize;
             let p_ptr = prev.as_ptr();
@@ -1636,8 +1617,8 @@ mod simd_x86 {
     ) {
         unsafe {
             let n = res.len();
-            debug_assert_eq!(n, prev.len());
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, prev.len());
+            assert_eq!(n, dst.len());
             let zero = _mm_setzero_si128();
             let bias32 = _mm_set1_epi32(0x8000);
             let sign16 = _mm_set1_epi16(i16::MIN);
@@ -1699,7 +1680,7 @@ mod simd_x86 {
     ) -> (u64, u64) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             if width == 0 {
                 return (0, 0);
             }
@@ -1709,91 +1690,32 @@ mod simd_x86 {
 
             let ones16 = _mm256_set1_epi16(1);
             let sign16 = _mm256_set1_epi16(i16::MIN);
-            let mask_lo16 = _mm256_set1_epi32(0x0000_FFFF);
             let c_ptr = cur.as_ptr();
             let p_ptr = prev.as_ptr();
             let mut c = 1usize;
-
             while c + 16 <= width {
-                // Flush every 16,384 px to guarantee zero i32/u32 overflow.
-                // Fast path uses `vpmaddwd(diff, 1)` (valid whenever all |diff| <= 32767, verified via `hi_or`).
-                let chunk_start = c;
-                let chunk_end = (c + 16384).min(width - ((width - c) & 15));
-                let mut acc_i0 = _mm256_setzero_si256();
-                let mut acc_i1 = _mm256_setzero_si256();
-                let mut acc_t0 = _mm256_setzero_si256();
-                let mut acc_t1 = _mm256_setzero_si256();
-                let mut hi_or = _mm256_setzero_si256();
-
-                while c + 32 <= chunk_end {
-                    let x0 = _mm256_loadu_si256(c_ptr.add(c) as *const __m256i);
-                    let l0 = _mm256_loadu_si256(c_ptr.add(c - 1) as *const __m256i);
-                    let p0 = _mm256_loadu_si256(p_ptr.add(c) as *const __m256i);
-                    let di0 = _mm256_or_si256(_mm256_subs_epu16(x0, l0), _mm256_subs_epu16(l0, x0));
-                    let dt0 = _mm256_or_si256(_mm256_subs_epu16(x0, p0), _mm256_subs_epu16(p0, x0));
-
-                    let x1 = _mm256_loadu_si256(c_ptr.add(c + 16) as *const __m256i);
-                    let l1 = _mm256_loadu_si256(c_ptr.add(c + 15) as *const __m256i);
-                    let p1 = _mm256_loadu_si256(p_ptr.add(c + 16) as *const __m256i);
-                    let di1 = _mm256_or_si256(_mm256_subs_epu16(x1, l1), _mm256_subs_epu16(l1, x1));
-                    let dt1 = _mm256_or_si256(_mm256_subs_epu16(x1, p1), _mm256_subs_epu16(p1, x1));
-
-                    hi_or = _mm256_or_si256(
-                        hi_or,
-                        _mm256_or_si256(_mm256_or_si256(di0, dt0), _mm256_or_si256(di1, dt1)),
-                    );
-                    acc_i0 = _mm256_add_epi32(acc_i0, _mm256_madd_epi16(di0, ones16));
-                    acc_i1 = _mm256_add_epi32(acc_i1, _mm256_madd_epi16(di1, ones16));
-                    acc_t0 = _mm256_add_epi32(acc_t0, _mm256_madd_epi16(dt0, ones16));
-                    acc_t1 = _mm256_add_epi32(acc_t1, _mm256_madd_epi16(dt1, ones16));
-                    c += 32;
-                }
-                while c < chunk_end {
-                    let x = _mm256_loadu_si256(c_ptr.add(c) as *const __m256i);
-                    let l = _mm256_loadu_si256(c_ptr.add(c - 1) as *const __m256i);
-                    let p = _mm256_loadu_si256(p_ptr.add(c) as *const __m256i);
-                    let di = _mm256_or_si256(_mm256_subs_epu16(x, l), _mm256_subs_epu16(l, x));
-                    let dt = _mm256_or_si256(_mm256_subs_epu16(x, p), _mm256_subs_epu16(p, x));
-                    hi_or = _mm256_or_si256(hi_or, _mm256_or_si256(di, dt));
-                    acc_i0 = _mm256_add_epi32(acc_i0, _mm256_madd_epi16(di, ones16));
-                    acc_t0 = _mm256_add_epi32(acc_t0, _mm256_madd_epi16(dt, ones16));
+                // Bias each absolute difference into signed i16 before madd.
+                // Adding 65536 per pair recovers the exact unsigned sum even
+                // across full-range depth edges, without rescanning the row.
+                let start = c;
+                let end = (c + 16384).min(width - ((width - c) & 15));
+                let mut acc_i = _mm256_setzero_si256();
+                let mut acc_t = _mm256_setzero_si256();
+                while c < end {
+                    let x = _mm256_loadu_si256(c_ptr.add(c).cast());
+                    let left = _mm256_loadu_si256(c_ptr.add(c - 1).cast());
+                    let t = _mm256_loadu_si256(p_ptr.add(c).cast());
+                    let diff = |y| {
+                        let d = _mm256_sub_epi16(_mm256_max_epu16(x, y), _mm256_min_epu16(x, y));
+                        _mm256_madd_epi16(_mm256_xor_si256(d, sign16), ones16)
+                    };
+                    acc_i = _mm256_add_epi32(acc_i, diff(left));
+                    acc_t = _mm256_add_epi32(acc_t, diff(t));
                     c += 16;
                 }
-
-                let (acc_i, acc_t) = if _mm256_testz_si256(hi_or, sign16) != 0 {
-                    (
-                        _mm256_add_epi32(acc_i0, acc_i1),
-                        _mm256_add_epi32(acc_t0, acc_t1),
-                    )
-                } else {
-                    // Rare: at least one |diff| >= 32768 -> exact unsigned u32 sum for this chunk
-                    let mut ai = _mm256_setzero_si256();
-                    let mut at = _mm256_setzero_si256();
-                    let mut k = chunk_start;
-                    while k < chunk_end {
-                        let x = _mm256_loadu_si256(c_ptr.add(k) as *const __m256i);
-                        let l = _mm256_loadu_si256(c_ptr.add(k - 1) as *const __m256i);
-                        let p = _mm256_loadu_si256(p_ptr.add(k) as *const __m256i);
-                        let di = _mm256_or_si256(_mm256_subs_epu16(x, l), _mm256_subs_epu16(l, x));
-                        let dt = _mm256_or_si256(_mm256_subs_epu16(x, p), _mm256_subs_epu16(p, x));
-                        ai = _mm256_add_epi32(
-                            ai,
-                            _mm256_add_epi32(
-                                _mm256_and_si256(di, mask_lo16),
-                                _mm256_srli_epi32(di, 16),
-                            ),
-                        );
-                        at = _mm256_add_epi32(
-                            at,
-                            _mm256_add_epi32(
-                                _mm256_and_si256(dt, mask_lo16),
-                                _mm256_srli_epi32(dt, 16),
-                            ),
-                        );
-                        k += 16;
-                    }
-                    (ai, at)
-                };
+                let bias = _mm256_set1_epi32(((end - start) << 12) as i32);
+                let acc_i = _mm256_add_epi32(acc_i, bias);
+                let acc_t = _mm256_add_epi32(acc_t, bias);
                 let mut bi = [0u32; 8];
                 let mut bt = [0u32; 8];
                 _mm256_storeu_si256(bi.as_mut_ptr() as *mut __m256i, acc_i);
@@ -1824,7 +1746,7 @@ mod simd_x86 {
     ) -> (u64, u64) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             if width == 0 {
                 return (0, 0);
             }
@@ -1832,12 +1754,14 @@ mod simd_x86 {
             let mut sar_i = (c0 - prev_row_first).unsigned_abs() as u64;
             let mut sar_t = (c0 - *prev.get_unchecked(0) as i32).unsigned_abs() as u64;
 
-            let mask_lo16 = _mm_set1_epi32(0x0000_FFFF);
+            let sign = _mm_set1_epi16(i16::MIN);
+            let ones = _mm_set1_epi16(1);
             let c_ptr = cur.as_ptr();
             let p_ptr = prev.as_ptr();
             let mut c = 1usize;
 
             while c + 8 <= width {
+                let start = c;
                 let chunk_end = (c + 8192).min(width - ((width - c) & 7));
                 let mut acc_i = _mm_setzero_si128();
                 let mut acc_t = _mm_setzero_si128();
@@ -1847,12 +1771,13 @@ mod simd_x86 {
                     let p = _mm_loadu_si128(p_ptr.add(c) as *const __m128i);
                     let di = _mm_or_si128(_mm_subs_epu16(x, l), _mm_subs_epu16(l, x));
                     let dt = _mm_or_si128(_mm_subs_epu16(x, p), _mm_subs_epu16(p, x));
-                    acc_i = _mm_add_epi32(acc_i, _mm_and_si128(di, mask_lo16));
-                    acc_i = _mm_add_epi32(acc_i, _mm_srli_epi32(di, 16));
-                    acc_t = _mm_add_epi32(acc_t, _mm_and_si128(dt, mask_lo16));
-                    acc_t = _mm_add_epi32(acc_t, _mm_srli_epi32(dt, 16));
+                    acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_xor_si128(di, sign), ones));
+                    acc_t = _mm_add_epi32(acc_t, _mm_madd_epi16(_mm_xor_si128(dt, sign), ones));
                     c += 8;
                 }
+                let bias = _mm_set1_epi32(((chunk_end - start) << 13) as i32);
+                let acc_i = _mm_add_epi32(acc_i, bias);
+                let acc_t = _mm_add_epi32(acc_t, bias);
                 let mut bi = [0u32; 4];
                 let mut bt = [0u32; 4];
                 _mm_storeu_si128(bi.as_mut_ptr() as *mut __m128i, acc_i);
@@ -1975,7 +1900,7 @@ mod simd_x86 {
     pub(super) unsafe fn emit_temporal_row_avx2(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             let base = out.len();
             out.reserve(width);
             let dst = out.as_mut_ptr().add(base);
@@ -2016,7 +1941,7 @@ mod simd_x86 {
     pub(super) unsafe fn emit_temporal_row_sse2(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             let base = out.len();
             out.reserve(width);
             let dst = out.as_mut_ptr().add(base);
@@ -2066,7 +1991,7 @@ mod simd_x86 {
     ) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             if width == 0 {
                 return;
             }
@@ -2152,7 +2077,7 @@ mod simd_x86 {
     ) {
         unsafe {
             let width = cur.len();
-            debug_assert_eq!(width, prev.len());
+            assert_eq!(width, prev.len());
             if width == 0 {
                 return;
             }
@@ -2231,6 +2156,9 @@ mod simd_x86 {
         prev_row_first: &mut i32,
         out: &mut Vec<u32>,
     ) {
+        assert_eq!(cur.len(), prev.len());
+        assert_eq!(cur.len(), cur_m.len() * 8);
+        assert_eq!(cur_m.len(), prev_m.len());
         if has_avx2() {
             unsafe { emit_med2d_masked_row_avx2(cur, prev, cur_m, prev_m, prev_row_first, out) };
         } else {
@@ -2695,7 +2623,7 @@ mod simd_x86 {
     unsafe fn pack_i32_to_i16_avx2(src: &[i32], dst: &mut [core::mem::MaybeUninit<i16>]) -> bool {
         unsafe {
             let n = src.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let bias32 = _mm256_set1_epi32(0x8000);
             let hi_mask32 = _mm256_set1_epi32(!0xFFFFu32 as i32);
             let mut or_v = _mm256_setzero_si256();
@@ -2743,7 +2671,7 @@ mod simd_x86 {
     unsafe fn pack_i32_to_i16_sse2(src: &[i32], dst: &mut [core::mem::MaybeUninit<i16>]) -> bool {
         unsafe {
             let n = src.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let bias32 = _mm_set1_epi32(0x8000);
             let mut or_v = _mm_setzero_si128();
             let mut i = 0usize;
@@ -3399,8 +3327,14 @@ mod simd_x86 {
         dst_i16: &mut [core::mem::MaybeUninit<i16>],
     ) -> Result<Option<Vec<i32>>, DepthError> {
         unsafe {
+            let vbmi2 = crate::x86::has_avx512f()
+                && crate::x86::has_avx512bw()
+                && crate::x86::has_avx512vl()
+                && crate::x86::has_vbmi2()
+                && crate::x86::has_popcnt();
             let width = dst_i16.len();
             let n_bytes = row_m.len();
+            assert_eq!(width, n_bytes * 8);
             let mut wide_opt: Option<Vec<i32>> = None;
             let d_ptr = dst_i16.as_mut_ptr().cast::<i16>();
             let shuf_base = EXPAND_SHUF_I16.as_ptr();
@@ -3469,6 +3403,39 @@ mod simd_x86 {
                             let buf_ptr = buf32.as_ptr();
                             let mut or_v = _mm256_setzero_si256();
 
+                            if vbmi2 {
+                                // Each pair consumes at most 16 residuals. safe_pairs
+                                // guarantees both loads even when the mask is sparse.
+                                while cb < end_cb {
+                                    let mask =
+                                        row_m.as_ptr().add(cb).cast::<u16>().read_unaligned();
+                                    let lo = _mm256_loadu_si256(buf_ptr.add(pos).cast());
+                                    let hi = _mm256_loadu_si256(buf_ptr.add(pos + 8).cast());
+                                    or_v = _mm256_or_si256(
+                                        or_v,
+                                        _mm256_or_si256(
+                                            _mm256_add_epi32(lo, bias32),
+                                            _mm256_add_epi32(hi, bias32),
+                                        ),
+                                    );
+                                    let packed = _mm256_permute4x64_epi64::<0xd8>(
+                                        _mm256_packs_epi32(lo, hi),
+                                    );
+                                    let expanded: __m256i;
+                                    let count: usize;
+                                    core::arch::asm!(
+                                        "kmovw k1, {mask:e}",
+                                        "vpexpandw {dst}{{k1}}{{z}}, {src}",
+                                        "popcnt {count:e}, {mask:e}",
+                                        mask = in(reg) mask as u32, src = in(ymm_reg) packed,
+                                        dst = lateout(ymm_reg) expanded, count = lateout(reg) count,
+                                        out("k1") _, options(nostack, nomem, pure)
+                                    );
+                                    _mm256_storeu_si256(d_ptr.add(cb << 3).cast(), expanded);
+                                    pos += count;
+                                    cb += 2;
+                                }
+                            }
                             while cb + 4 <= end_cb {
                                 let mb0 = *row_m.get_unchecked(cb) as usize;
                                 let mb1 = *row_m.get_unchecked(cb + 1) as usize;
@@ -3662,6 +3629,7 @@ mod simd_x86 {
     ) -> Result<Option<Vec<i32>>, DepthError> {
         let width = dst_i16.len();
         let n_bytes = row_m.len();
+        assert_eq!(width, n_bytes * 8);
         let mut wide_opt: Option<Vec<i32>> = None;
         let mut cb = 0usize;
 
@@ -4235,6 +4203,7 @@ mod simd_x86 {
             debug_assert!(
                 r0 >= 1 && width >= 32 && (width & 7) == 0 && d0_start >= 24 && (d0_start & 7) == 0
             );
+            let gfni = crate::x86::has_gfni();
             let row_bytes = width >> 3;
             let mut o = *oor;
             let mut lv_init = [0i16; 16];
@@ -4437,21 +4406,34 @@ mod simd_x86 {
                     // Bit-reverse all 16 mask bytes into both bytes of each i16 lane so bit `t` sits
                     // directly at bit 7 (`vpblendvb` sign bit) and advances via a single `vpaddb` per step.
                     let mv = _mm_set_epi64x(mb_w1 as i64, mb_w0 as i64);
-                    let nib_mask = _mm_set1_epi8(0x0F);
-                    let rev_lo_tbl = _mm_setr_epi8(
-                        0x00, -128, 0x40, -64, 0x20, -96, 0x60, -32, 0x10, -112, 0x50, -48, 0x30,
-                        -80, 0x70, -16,
-                    );
-                    let rev_hi_tbl = _mm_setr_epi8(
-                        0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D,
-                        0x03, 0x0B, 0x07, 0x0F,
-                    );
-                    let lo_nib = _mm_and_si128(mv, nib_mask);
-                    let hi_nib = _mm_and_si128(_mm_srli_epi16(mv, 4), nib_mask);
-                    let mv_rev = _mm_or_si128(
-                        _mm_shuffle_epi8(rev_lo_tbl, lo_nib),
-                        _mm_shuffle_epi8(rev_hi_tbl, hi_nib),
-                    );
+                    let mv_rev = if gfni {
+                        // GFNI uses matrix rows in reverse byte order. Applying
+                        // the anti-identity reverses each byte independently.
+                        let matrix = _mm_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                        let reversed: __m128i;
+                        core::arch::asm!(
+                            "vgf2p8affineqb {dst}, {src}, {matrix}, 0",
+                            dst = lateout(xmm_reg) reversed, src = in(xmm_reg) mv, matrix = in(xmm_reg) matrix,
+                            options(pure, nomem, nostack, preserves_flags)
+                        );
+                        reversed
+                    } else {
+                        let nib_mask = _mm_set1_epi8(0x0F);
+                        let rev_lo_tbl = _mm_setr_epi8(
+                            0x00, -128, 0x40, -64, 0x20, -96, 0x60, -32, 0x10, -112, 0x50, -48,
+                            0x30, -80, 0x70, -16,
+                        );
+                        let rev_hi_tbl = _mm_setr_epi8(
+                            0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D,
+                            0x03, 0x0B, 0x07, 0x0F,
+                        );
+                        let lo_nib = _mm_and_si128(mv, nib_mask);
+                        let hi_nib = _mm_and_si128(_mm_srli_epi16(mv, 4), nib_mask);
+                        _mm_or_si128(
+                            _mm_shuffle_epi8(rev_lo_tbl, lo_nib),
+                            _mm_shuffle_epi8(rev_hi_tbl, hi_nib),
+                        )
+                    };
                     let mut m_cur_bits = _mm256_inserti128_si256(
                         _mm256_castsi128_si256(_mm_unpacklo_epi8(mv_rev, mv_rev)),
                         _mm_unpackhi_epi8(mv_rev, mv_rev),
@@ -4837,7 +4819,7 @@ mod simd_neon {
         oor: &mut i32,
     ) {
         let n = res.len();
-        debug_assert_eq!(n, dst.len());
+        assert_eq!(n, dst.len());
         // SAFETY: NEON is baseline on aarch64; slice bounds are enforced by loop conditions.
         unsafe {
             let zero = vdupq_n_s32(0);
@@ -4896,8 +4878,8 @@ mod simd_neon {
         oor: &mut i32,
     ) {
         let n = res.len();
-        debug_assert_eq!(n, prev.len());
-        debug_assert_eq!(n, dst.len());
+        assert_eq!(n, prev.len());
+        assert_eq!(n, dst.len());
         // SAFETY: NEON is baseline on aarch64; slice bounds are enforced by loop conditions.
         unsafe {
             let mut oor_v = vdupq_n_s32(0);
@@ -4946,7 +4928,7 @@ mod simd_neon {
     #[inline(never)]
     pub(super) fn pframe_row_sar(cur: &[u16], prev: &[u16], prev_row_first: i32) -> (u64, u64) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         if width == 0 {
             return (0, 0);
         }
@@ -5037,7 +5019,7 @@ mod simd_neon {
     #[inline(never)]
     pub(super) fn emit_temporal_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         let base = out.len();
         out.reserve(width);
         // SAFETY: NEON is baseline on aarch64; `reserve(width)` guarantees writable capacity.
@@ -5094,7 +5076,7 @@ mod simd_neon {
     #[inline(never)]
     pub(super) fn emit_med2d_unmasked_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         if width == 0 {
             return;
         }
@@ -5375,7 +5357,7 @@ mod simd_neon {
     unsafe fn pack_i32_to_i16_neon(src: &[i32], dst: &mut [i16]) -> bool {
         unsafe {
             let n = src.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let bias32 = vdupq_n_s32(0x8000);
             let mut or_v = vdupq_n_s32(0);
             let mut i = 0usize;
@@ -5652,6 +5634,7 @@ mod simd_neon {
         unsafe {
             let width = dst_i16.len();
             let n_bytes = row_m.len();
+            assert_eq!(width, n_bytes * 8);
             let mut wide_opt: Option<Vec<i32>> = None;
             let zero16 = vdupq_n_s16(0);
             let bias32 = vdupq_n_s32(0x8000);
@@ -6173,7 +6156,7 @@ mod simd_wasm {
         oor: &mut i32,
     ) {
         let n = res.len();
-        debug_assert_eq!(n, dst.len());
+        assert_eq!(n, dst.len());
         // SAFETY: `simd128` is enabled via `target_feature`; slice bounds enforced by loops.
         unsafe {
             let zero = i32x4_splat(0);
@@ -6228,8 +6211,8 @@ mod simd_wasm {
         oor: &mut i32,
     ) {
         let n = res.len();
-        debug_assert_eq!(n, prev.len());
-        debug_assert_eq!(n, dst.len());
+        assert_eq!(n, prev.len());
+        assert_eq!(n, dst.len());
         // SAFETY: `simd128` is enabled via `target_feature`; slice bounds enforced by loops.
         unsafe {
             let mut oor_v = i32x4_splat(0);
@@ -6274,7 +6257,7 @@ mod simd_wasm {
     #[inline(never)]
     pub(super) fn pframe_row_sar(cur: &[u16], prev: &[u16], prev_row_first: i32) -> (u64, u64) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         if width == 0 {
             return (0, 0);
         }
@@ -6360,7 +6343,7 @@ mod simd_wasm {
     #[inline(never)]
     pub(super) fn emit_temporal_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         let base = out.len();
         out.reserve(width);
         // SAFETY: `simd128` is enabled via `target_feature`; `reserve(width)` guarantees capacity.
@@ -6405,7 +6388,7 @@ mod simd_wasm {
     #[inline(never)]
     pub(super) fn emit_med2d_unmasked_row(cur: &[u16], prev: &[u16], out: &mut Vec<u32>) {
         let width = cur.len();
-        debug_assert_eq!(width, prev.len());
+        assert_eq!(width, prev.len());
         if width == 0 {
             return;
         }
@@ -6630,7 +6613,7 @@ mod simd_wasm {
     unsafe fn pack_i32_to_i16_wasm(src: &[i32], dst: &mut [i16]) -> bool {
         unsafe {
             let n = src.len();
-            debug_assert_eq!(n, dst.len());
+            assert_eq!(n, dst.len());
             let bias32 = i32x4_splat(0x8000);
             let mut or_v = i32x4_splat(0);
             let mut i = 0usize;
@@ -6878,6 +6861,7 @@ mod simd_wasm {
         unsafe {
             let width = dst_i16.len();
             let n_bytes = row_m.len();
+            assert_eq!(width, n_bytes * 8);
             let mut wide_opt: Option<Vec<i32>> = None;
             let zero16 = i16x8_splat(0);
             let bias32 = i32x4_splat(0x8000);
