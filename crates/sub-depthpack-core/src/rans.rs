@@ -9,7 +9,7 @@
 //! - 256-symbol byte coding (used for complex zero-bitmasks in archival mode)
 //! - Streaming L1-resident chunk decoding (zero large temporary allocations)
 
-use alloc::boxed::Box;
+#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -54,44 +54,17 @@ const TANS_SLOW_BIT: u32 = 1 << 16;
 const TANS_BASE_SHIFT: u32 = 17;
 const TANS_NB_SHIFT: u32 = 28;
 
-/// 8-byte aligned L1-resident decode LUT entry for `MODE_TANS8` (16 KiB total for 2048 states).
-///
-/// Field ordering is tuned for baseline x86-64 codegen:
-/// - `mask_nb` at `+0` (4-byte aligned):
-///   - bits `0..11`: `mask = (1 << nb) - 1` (AND directly with `r as u32`; upper bits stripped by `& PROB_MASK`)
-///   - bits `18..22`: `nb` (`0..=11`)
-///   - bit `31`: `SLOW_BIT` (`1` iff residual `sym >= 64`)
-///
-///   Extracting `nb_slow = mask_nb >> 18` yields `nb | (slow << 13)`. Because `8192 & 63 == 0`,
-///   `r.wrapping_shr(nb_slow)` shifts by `nb` exactly on all targets, and because
-///   `(8192 >> 3) & 1023 == 0` and `8192 & 7 == 0`, adding `nb_slow` into `bp` piggybacks the
-///   per-block slow flag into bit 13+ of `bp` at zero extra inner-loop instructions or registers.
-/// - `base` at `+4` (4-byte aligned): fuses into a memory-operand `add 0x4(lut, s, 8)` on x86-64.
-/// - `sym` at `+6`: sign-extended `i8` (`-32..=31` fast residual, `64..=79` slow class, or raw byte
-///   as `sym as u8` for `decode_rans_bytes`), loaded in 1 op via `movsbl`.
-#[derive(Clone, Copy)]
-#[repr(C, align(8))]
-struct Tans8LutEntry {
-    mask_nb: u32,
-    base: u16,
-    sym: i8,
-    _pad: u8,
-}
-
-impl Tans8LutEntry {
-    const ZERO: Self = Self {
-        mask_nb: 0,
-        base: 0,
-        sym: 0,
-        _pad: 0,
-    };
-}
-
-/// Bit-13 mask in `bp` (`1 << 13 = 8192 > 7 + 512 * 11 = 5639`). Bits `0..13` hold the exact
-/// bit offset for up to 512 symbols per stream (1024 symbols total); bits `13..` count slow hits.
-const TANS8_BP_MASK: usize = (1 << 13) - 1;
-const TANS8_NB_SHIFT: u32 = 18;
-const TANS8_SLOW_SHIFT: u32 = 31;
+/// Packed 32-bit L1-resident decode LUT entry for `MODE_TANS8` (8 KiB total for 2048 states,
+/// stored directly in the caller's `&mut [u32; PROB_SCALE as usize]` with zero heap allocation):
+/// - Bits `0..16` (LE `u16` at `+0`): 11-bit `base = (x << nb) - PROB_SCALE` (`0..=2047`; upper
+///   5 bits are ALWAYS `0`, and low `nb` bits are ALWAYS `0`, so `base + bits` is strictly
+///   `< 2048` with zero mask and zero shift!).
+/// - Bits `16..24` (LE `i8` at `+2`): `sym` (`-32..=31` fast residual, `64..=79` slow class, or
+///   raw byte as `u8`).
+/// - Bits `24..32` (LE `u8` at `+3`): 4-bit `nb` (`0..=11`; upper 4 bits are ALWAYS `0`, so byte
+///   `+3` feeds BMI2 `bzhi`, `shrx`, and `bpa += nb` directly with zero shift and zero mask!).
+const TANS8_SYM_SHIFT: u32 = 16;
+const TANS8_NB_SHIFT: u32 = 24;
 
 /// Branchless bit masks for `0..=11` bits (16 entries so `e >> 28` is bounds-check free).
 const TANS_BIT_MASK: [u32; 16] = [
@@ -686,12 +659,27 @@ fn extend_reversed(out: &mut Vec<u8>, src: &[u8]) {
     }
 }
 
+/// Compact 4-byte per-symbol 11-bit tANS8 encode descriptor (1 KiB total for 256 symbols).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Tans8EncSym {
+    delta_nb_bits: u16,
+    delta_find: i16,
+}
+
+impl Tans8EncSym {
+    const ZERO: Self = Self {
+        delta_nb_bits: 0,
+        delta_find: 0,
+    };
+}
+
 /// Zero-spill 4-lane half-stream reverse encoder for `MODE_TANS8` (`OFF = 0` for `stream_a`,
 /// `OFF = 4` for `stream_b`). States and `state_table_biased` are pre-biased by `+PROB_SCALE`
 /// (`2048..4096`), eliminating `+ PROB_SCALE` and `TANS_BIT_MASK` loads via `s ^ (q << nb)`.
 #[inline(never)]
 fn encode_tans8_half<const OFF: usize>(
-    table: &[TansEncSym; 256],
+    table: &[Tans8EncSym; 256],
     state_table_biased: &[u16; PROB_SCALE as usize],
     block: &[u8],
     st: &mut [u32; 4],
@@ -711,32 +699,36 @@ fn encode_tans8_half<const OFF: usize>(
     // bytes written; `bw & 1023` proves in-bounds to LLVM with zero bounds checks.
     for oct in block.chunks_exact(8).rev() {
         let e3 = table[oct[OFF + 3] as usize];
-        let nb3 = (s3 + e3.delta_nb_bits) >> 16;
+        let nb3 = (s3 + e3.delta_nb_bits as u32) >> 12;
         let q3 = s3 >> nb3;
         a = (a << nb3) | ((s3 ^ (q3 << nb3)) as u64);
         ab += nb3;
-        s3 = state_table_biased[((q3 + e3.delta_find) & PROB_MASK) as usize] as u32;
+        s3 = state_table_biased[(q3.wrapping_add(e3.delta_find as i32 as u32) & PROB_MASK) as usize]
+            as u32;
 
         let e2 = table[oct[OFF + 2] as usize];
-        let nb2 = (s2 + e2.delta_nb_bits) >> 16;
+        let nb2 = (s2 + e2.delta_nb_bits as u32) >> 12;
         let q2 = s2 >> nb2;
         a = (a << nb2) | ((s2 ^ (q2 << nb2)) as u64);
         ab += nb2;
-        s2 = state_table_biased[((q2 + e2.delta_find) & PROB_MASK) as usize] as u32;
+        s2 = state_table_biased[(q2.wrapping_add(e2.delta_find as i32 as u32) & PROB_MASK) as usize]
+            as u32;
 
         let e1 = table[oct[OFF + 1] as usize];
-        let nb1 = (s1 + e1.delta_nb_bits) >> 16;
+        let nb1 = (s1 + e1.delta_nb_bits as u32) >> 12;
         let q1 = s1 >> nb1;
         a = (a << nb1) | ((s1 ^ (q1 << nb1)) as u64);
         ab += nb1;
-        s1 = state_table_biased[((q1 + e1.delta_find) & PROB_MASK) as usize] as u32;
+        s1 = state_table_biased[(q1.wrapping_add(e1.delta_find as i32 as u32) & PROB_MASK) as usize]
+            as u32;
 
         let e0 = table[oct[OFF] as usize];
-        let nb0 = (s0 + e0.delta_nb_bits) >> 16;
+        let nb0 = (s0 + e0.delta_nb_bits as u32) >> 12;
         let q0 = s0 >> nb0;
         a = (a << nb0) | ((s0 ^ (q0 << nb0)) as u64);
         ab += nb0;
-        s0 = state_table_biased[((q0 + e0.delta_find) & PROB_MASK) as usize] as u32;
+        s0 = state_table_biased[(q0.wrapping_add(e0.delta_find as i32 as u32) & PROB_MASK) as usize]
+            as u32;
 
         let aligned = a << (64u32.wrapping_sub(ab) & 63);
         let off = bw & 1023;
@@ -772,7 +764,7 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
 
     // Canonical two-pass FSE spread + pre-biased (+PROB_SCALE) encode tables.
     let mut table_symbol = [0u8; PROB_SCALE as usize];
-    let mut table = [TansEncSym::ZERO; 256];
+    let mut table = [Tans8EncSym::ZERO; 256];
     let mut sym_pos = [0u16; 256];
     let mut pos = 0usize;
     let mut cum = 0usize;
@@ -784,9 +776,9 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
         let k = 31 - (f as u32).leading_zeros();
         let hi_bits = PROB_BITS - k;
         let split = ((f as u32) << hi_bits) - PROB_SCALE;
-        table[s] = TansEncSym {
-            delta_nb_bits: ((hi_bits << 16) - split) - PROB_SCALE,
-            delta_find: (cum.wrapping_sub(f) as u32) & PROB_MASK,
+        table[s] = Tans8EncSym {
+            delta_nb_bits: (((hi_bits << 12) - split) - PROB_SCALE) as u16,
+            delta_find: (cum as i32 - f as i32) as i16,
         };
         sym_pos[s] = cum as u16;
         for _ in 0..f {
@@ -802,6 +794,147 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
         let idx = sym_pos[s] as usize;
         sym_pos[s] = (idx + 1) as u16;
         state_table_biased[idx & PROB_MASK_USIZE] = (u + PROB_SCALE as usize) as u16;
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if bmi2_x86::has_bmi2() {
+        // Single uninit allocation for both forward-ordered streams (written backwards from end,
+        // eliminating `bswap` in the encode loop and `extend_reversed` copy).
+        // Max bytes per half = ceil(((syms.len() + 7) / 2) * 11 / 8) + 1 pad + 16 slack.
+        let half_cap = (syms.len() * 11) / 16 + 48;
+        let mut buf: Vec<u8> = Vec::with_capacity(half_cap * 2);
+        // SAFETY: `buf` has capacity `>= half_cap * 2`; `cur_a` stays in `[base + 16, base + half_cap]`
+        // and `cur_b` stays in `[base + half_cap + 16, base + 2 * half_cap]`; we only read back
+        // `[cur_a..end_a]` and `[cur_b..end_b]` after writing every byte in those ranges.
+        let (stream_a_len, stream_b_len, pad_a, pad_b, sta, stb, cur_a_off, cur_b_off) = unsafe {
+            let base = buf.as_mut_ptr();
+            let end_a = base.add(half_cap);
+            let end_b = base.add(half_cap * 2);
+            let mut cur_a = end_a;
+            let mut cur_b = end_b;
+
+            let mut sta = [PROB_SCALE; 4];
+            let mut stb = [PROB_SCALE; 4];
+            let mut acc_a = 0u64;
+            let mut ab_a = 0u32;
+            let mut acc_b = 0u64;
+            let mut ab_b = 0u32;
+
+            // Encode trailing `syms.len() % 8` symbols first (highest index down to `full_len`).
+            let full_len = syms.len() & !7;
+            let mut tail_i = syms.len();
+            while tail_i > full_len {
+                tail_i -= 1;
+                let lane = tail_i & 7;
+                let e = table[syms[tail_i] as usize];
+                if lane < 4 {
+                    let s = sta[lane];
+                    let nb = (s + e.delta_nb_bits as u32) >> 12;
+                    let q = s >> nb;
+                    acc_a = (acc_a << nb) | ((s ^ (q << nb)) as u64);
+                    ab_a += nb;
+                    while ab_a >= 8 {
+                        ab_a -= 8;
+                        cur_a = cur_a.sub(1);
+                        *cur_a = (acc_a >> ab_a) as u8;
+                    }
+                    sta[lane] = state_table_biased
+                        [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                        as u32;
+                } else {
+                    let s = stb[lane - 4];
+                    let nb = (s + e.delta_nb_bits as u32) >> 12;
+                    let q = s >> nb;
+                    acc_b = (acc_b << nb) | ((s ^ (q << nb)) as u64);
+                    ab_b += nb;
+                    while ab_b >= 8 {
+                        ab_b -= 8;
+                        cur_b = cur_b.sub(1);
+                        *cur_b = (acc_b >> ab_b) as u8;
+                    }
+                    stb[lane - 4] = state_table_biased
+                        [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                        as u32;
+                }
+            }
+
+            if full_len > 0 {
+                cur_b = bmi2_x86::encode_tans8_half_bmi2::<4>(
+                    &table,
+                    &state_table_biased,
+                    &syms[..full_len],
+                    &mut stb,
+                    &mut acc_b,
+                    &mut ab_b,
+                    cur_b,
+                );
+                cur_a = bmi2_x86::encode_tans8_half_bmi2::<0>(
+                    &table,
+                    &state_table_biased,
+                    &syms[..full_len],
+                    &mut sta,
+                    &mut acc_a,
+                    &mut ab_a,
+                    cur_a,
+                );
+            }
+
+            let pad_a = if ab_a > 0 {
+                let pad = 8 - ab_a;
+                let mask = (1u64 << ab_a) - 1;
+                cur_a = cur_a.sub(1);
+                *cur_a = ((acc_a & mask) << pad) as u8;
+                pad
+            } else {
+                0
+            };
+            let pad_b = if ab_b > 0 {
+                let pad = 8 - ab_b;
+                let mask = (1u64 << ab_b) - 1;
+                cur_b = cur_b.sub(1);
+                *cur_b = ((acc_b & mask) << pad) as u8;
+                pad
+            } else {
+                0
+            };
+
+            let len_a = end_a.offset_from(cur_a) as usize;
+            let len_b = end_b.offset_from(cur_b) as usize;
+            let off_a = cur_a.offset_from(base) as usize;
+            let off_b = cur_b.offset_from(base) as usize;
+            (len_a, len_b, pad_a, pad_b, sta, stb, off_a, off_b)
+        };
+
+        out.push(MODE_TANS8);
+        out.push((present - 1) as u8);
+        out.push((pad_a as u8) | ((pad_b as u8) << 4));
+
+        for (s, &f) in freqs.iter().enumerate() {
+            if f > 0 {
+                out.push(s as u8);
+                write_freq_varint(out, f - 1);
+            }
+        }
+
+        out.reserve(28 + stream_a_len + stream_b_len + extra_bytes.len());
+        out.extend_from_slice(&(stream_a_len as u32).to_le_bytes());
+        out.extend_from_slice(&(stream_b_len as u32).to_le_bytes());
+        out.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
+        for lane_state in sta {
+            out.extend_from_slice(&((lane_state - PROB_SCALE) as u16).to_le_bytes());
+        }
+        for lane_state in stb {
+            out.extend_from_slice(&((lane_state - PROB_SCALE) as u16).to_le_bytes());
+        }
+        // SAFETY: `[cur_a_off..cur_a_off+stream_a_len]` and `[cur_b_off..cur_b_off+stream_b_len]`
+        // were completely initialized above inside `buf`'s capacity.
+        unsafe {
+            let base = buf.as_ptr();
+            out.extend_from_slice(core::slice::from_raw_parts(base.add(cur_a_off), stream_a_len));
+            out.extend_from_slice(core::slice::from_raw_parts(base.add(cur_b_off), stream_b_len));
+        }
+        out.extend_from_slice(extra_bytes);
+        return;
     }
 
     let mut sta = [PROB_SCALE; 4];
@@ -823,7 +956,7 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
         let e = table[syms[tail_i] as usize];
         if lane < 4 {
             let s = sta[lane];
-            let nb = (s + e.delta_nb_bits) >> 16;
+            let nb = (s + e.delta_nb_bits as u32) >> 12;
             let q = s >> nb;
             acc_a = (acc_a << nb) | ((s ^ (q << nb)) as u64);
             ab_a += nb;
@@ -831,10 +964,12 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
                 ab_a -= 8;
                 rev_a.push((acc_a >> ab_a) as u8);
             }
-            sta[lane] = state_table_biased[((q + e.delta_find) & PROB_MASK) as usize] as u32;
+            sta[lane] = state_table_biased
+                [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                as u32;
         } else {
             let s = stb[lane - 4];
-            let nb = (s + e.delta_nb_bits) >> 16;
+            let nb = (s + e.delta_nb_bits as u32) >> 12;
             let q = s >> nb;
             acc_b = (acc_b << nb) | ((s ^ (q << nb)) as u64);
             ab_b += nb;
@@ -842,7 +977,9 @@ fn encode_syms_tans8_with_counts<const ALPHA: usize>(
                 ab_b -= 8;
                 rev_b.push((acc_b >> ab_b) as u8);
             }
-            stb[lane - 4] = state_table_biased[((q + e.delta_find) & PROB_MASK) as usize] as u32;
+            stb[lane - 4] = state_table_biased
+                [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                as u32;
         }
     }
 
@@ -1119,11 +1256,12 @@ struct Tans8Header {
     st: [u32; 8],
 }
 
-/// Parse a `MODE_TANS8` frequency table and build the 2048-entry 16 KiB decode LUT.
+/// Parse a `MODE_TANS8` frequency table and build the 2048-entry 8 KiB packed `u32` decode LUT
+/// directly inside caller-borrowed `lut` (zero heap allocation).
 fn parse_tans8_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
     input: &[u8],
     pos: &mut usize,
-    lut: &mut [Tans8LutEntry; PROB_SCALE as usize],
+    lut: &mut [u32; PROB_SCALE as usize],
 ) -> Result<Tans8Header, DepthError> {
     let present_m1 = *input
         .get(*pos)
@@ -1171,10 +1309,10 @@ fn parse_tans8_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
         ));
     }
 
-    // Canonical two-pass FSE spread + linear `Tans8LutEntry` LUT construction (~3 us).
+    // Canonical two-pass FSE spread + linear packed-`u32` LUT construction (~1.5 us, 8 KiB).
     let mut table_symbol = [0u8; PROB_SCALE as usize];
     let mut sym_next = [0u16; 256];
-    let mut sym_val = [0i8; 256];
+    let mut sym_val = [0u8; 256];
     let mut slot = 0usize;
     for (s, &freq) in freqs.iter().enumerate() {
         let f = freq as usize;
@@ -1184,12 +1322,12 @@ fn parse_tans8_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
         sym_next[s] = freq;
         sym_val[s] = if SIGNED_RESIDUAL {
             if s < 64 {
-                zigzag_decode_u32(s as u32) as i8
+                zigzag_decode_u32(s as u32) as i8 as u8
             } else {
-                s as i8
+                s as u8
             }
         } else {
-            s as u8 as i8
+            s as u8
         };
         for _ in 0..f {
             table_symbol[slot] = s as u8;
@@ -1203,18 +1341,7 @@ fn parse_tans8_header<const ALPHA: usize, const SIGNED_RESIDUAL: bool>(
         sym_next[s] = (x + 1) as u16;
         let nb = x.leading_zeros() - (31 - PROB_BITS);
         let base = (x << nb) - PROB_SCALE;
-        let mask = TANS_BIT_MASK[nb as usize];
-        let slow_hi = if SIGNED_RESIDUAL && s >= 64 {
-            1u32 << TANS8_SLOW_SHIFT
-        } else {
-            0
-        };
-        *dst = Tans8LutEntry {
-            mask_nb: mask | (nb << TANS8_NB_SHIFT) | slow_hi,
-            base: base as u16,
-            sym: sym_val[s],
-            _pad: 0,
-        };
+        *dst = base | ((sym_val[s] as u32) << TANS8_SYM_SHIFT) | (nb << TANS8_NB_SHIFT);
     }
 
     if input.len() - *pos < 28 {
@@ -1430,61 +1557,70 @@ pub(crate) fn encode_rans_residuals(zz: &[u32], out: &mut Vec<u8>) {
     if zz.is_empty() {
         return;
     }
-    let mut syms = vec![0u8; zz.len()];
     let mut extra_bytes = Vec::new();
-    let mut bit_buf = 0u64;
-    let mut bit_cnt = 0u32;
-
-    // 4-way unrolled histograms avoid store-to-load forwarding stalls on repeated small symbols.
     let mut c0 = [0u32; RESIDUAL_ALPHABET];
-    let mut c1 = [0u32; RESIDUAL_ALPHABET];
-    let mut c2 = [0u32; RESIDUAL_ALPHABET];
-    let mut c3 = [0u32; RESIDUAL_ALPHABET];
 
-    let full_len = zz.len() & !3;
-    for (zq, sq) in zz[..full_len]
-        .chunks_exact(4)
-        .zip(syms[..full_len].chunks_exact_mut(4))
-    {
-        let (v0, v1, v2, v3) = (zq[0], zq[1], zq[2], zq[3]);
-        if (v0 | v1 | v2 | v3) < 64 {
-            let (s0, s1, s2, s3) = (v0 as usize, v1 as usize, v2 as usize, v3 as usize);
-            sq[0] = s0 as u8;
-            sq[1] = s1 as u8;
-            sq[2] = s2 as u8;
-            sq[3] = s3 as u8;
-            c0[s0] += 1;
-            c1[s1] += 1;
-            c2[s2] += 1;
-            c3[s3] += 1;
-        } else {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let syms = {
+        // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"`.
+        unsafe { bmi2_x86::classify_residuals_sse2(zz, &mut c0, &mut extra_bytes) }
+    };
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+    let syms = {
+        let mut syms = vec![0u8; zz.len()];
+        let mut bit_buf = 0u64;
+        let mut bit_cnt = 0u32;
+
+        // 4-way unrolled histograms avoid store-to-load forwarding stalls on repeated small symbols.
+        let mut c1 = [0u32; RESIDUAL_ALPHABET];
+        let mut c2 = [0u32; RESIDUAL_ALPHABET];
+        let mut c3 = [0u32; RESIDUAL_ALPHABET];
+
+        let full_len = zz.len() & !3;
+        for (zq, sq) in zz[..full_len]
+            .chunks_exact(4)
+            .zip(syms[..full_len].chunks_exact_mut(4))
+        {
+            let (v0, v1, v2, v3) = (zq[0], zq[1], zq[2], zq[3]);
+            if (v0 | v1 | v2 | v3) < 64 {
+                let (s0, s1, s2, s3) = (v0 as usize, v1 as usize, v2 as usize, v3 as usize);
+                sq[0] = s0 as u8;
+                sq[1] = s1 as u8;
+                sq[2] = s2 as u8;
+                sq[3] = s3 as u8;
+                c0[s0] += 1;
+                c1[s1] += 1;
+                c2[s2] += 1;
+                c3[s3] += 1;
+            } else {
+                classify_slow_quad(
+                    zq,
+                    sq,
+                    &mut c0,
+                    &mut bit_buf,
+                    &mut bit_cnt,
+                    &mut extra_bytes,
+                );
+            }
+        }
+        if full_len < zz.len() {
             classify_slow_quad(
-                zq,
-                sq,
+                &zz[full_len..],
+                &mut syms[full_len..],
                 &mut c0,
                 &mut bit_buf,
                 &mut bit_cnt,
                 &mut extra_bytes,
             );
         }
-    }
-    if full_len < zz.len() {
-        classify_slow_quad(
-            &zz[full_len..],
-            &mut syms[full_len..],
-            &mut c0,
-            &mut bit_buf,
-            &mut bit_cnt,
-            &mut extra_bytes,
-        );
-    }
-    if bit_cnt > 0 {
-        extra_bytes.push((bit_buf & 0xFF) as u8);
-    }
-
-    for s in 0..RESIDUAL_ALPHABET {
-        c0[s] += c1[s] + c2[s] + c3[s];
-    }
+        if bit_cnt > 0 {
+            extra_bytes.push((bit_buf & 0xFF) as u8);
+        }
+        for s in 0..RESIDUAL_ALPHABET {
+            c0[s] += c1[s] + c2[s] + c3[s];
+        }
+        syms
+    };
 
     if syms.len() >= TANS8_MIN_SYMS {
         encode_syms_tans8_with_counts::<RESIDUAL_ALPHABET>(&syms, &c0, &extra_bytes, out);
@@ -2189,8 +2325,8 @@ fn decode_tans4_quads_bytes(
 }
 
 #[inline(always)]
-fn load_u64_1032(blk: &[u8; 1032], byte_off: usize) -> u64 {
-    let i = byte_off & 1023;
+fn load_u64_520(blk: &[u8; 520], byte_off: usize) -> u64 {
+    let i = byte_off & 511;
     u64::from_le_bytes([
         blk[i],
         blk[i + 1],
@@ -2218,7 +2354,690 @@ fn load_u64_264(blk: &[u8; 264], byte_off: usize) -> u64 {
     ])
 }
 
-/// Cold slow-symbol fixer for a `MODE_TANS8` block where bit 13+ of `bpa | bpb` indicated
+/// Register-resident mutable cursor for 5-arg SysV ABI `MODE_TANS8` decode kernels.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+struct Tans8Cursor {
+    st: [u32; 8],
+    bpa: usize,
+    bpb: usize,
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+mod bmi2_x86 {
+    use alloc::vec::Vec;
+    use core::arch::x86_64::{
+        __cpuid, __cpuid_count, __m128i, _bzhi_u32, _mm_cmpgt_epi16, _mm_loadu_si128,
+        _mm_max_epi16, _mm_movemask_epi8, _mm_set1_epi16,
+    };
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    use super::{
+        classify_slow_quad, tans_read_bits_checked, DepthError, Tans8Cursor, Tans8EncSym,
+        PROB_MASK, PROB_SCALE, RESIDUAL_ALPHABET, TANS8_NB_SHIFT, TANS8_SYM_SHIFT,
+    };
+
+    // 0 = uninitialized, 1 = no BMI2, 2 = BMI2 available
+    static BMI2_STATE: AtomicU8 = AtomicU8::new(0);
+
+    #[inline(always)]
+    pub(super) fn has_bmi2() -> bool {
+        if cfg!(target_feature = "bmi2") {
+            return true;
+        }
+        let s = BMI2_STATE.load(Ordering::Relaxed);
+        if s != 0 {
+            return s == 2;
+        }
+        detect_bmi2()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn detect_bmi2() -> bool {
+        #[allow(unused_unsafe)]
+        let ok = unsafe {
+            let max_leaf = __cpuid(0).eax;
+            if max_leaf < 7 {
+                false
+            } else {
+                let leaf7 = __cpuid_count(7, 0);
+                // Leaf 7, subleaf 0, EBX bit 8 = BMI2.
+                (leaf7.ebx & (1 << 8)) != 0
+            }
+        };
+        BMI2_STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        ok
+    }
+
+    /// Fast 4-way residual classifier + histogram without zero-initializing `syms`.
+    #[inline(never)]
+    pub(super) unsafe fn classify_residuals_sse2(
+        zz: &[u32],
+        c0: &mut [u32; RESIDUAL_ALPHABET],
+        extra_bytes: &mut Vec<u8>,
+    ) -> Vec<u8> {
+        let len = zz.len();
+        let mut syms: Vec<u8> = Vec::with_capacity(len);
+        let dst_base = syms.as_mut_ptr();
+        let src_base = zz.as_ptr();
+
+        let mut c1 = [0u32; RESIDUAL_ALPHABET];
+        let mut c2 = [0u32; RESIDUAL_ALPHABET];
+        let mut c3 = [0u32; RESIDUAL_ALPHABET];
+        let mut bit_buf = 0u64;
+        let mut bit_cnt = 0u32;
+
+        let full4 = len & !3;
+        let mut i = 0usize;
+        while i < full4 {
+            let v0 = *src_base.add(i);
+            let v1 = *src_base.add(i + 1);
+            let v2 = *src_base.add(i + 2);
+            let v3 = *src_base.add(i + 3);
+            if (v0 | v1 | v2 | v3) < 64 {
+                let packed = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+                (dst_base.add(i) as *mut u32).write_unaligned(packed);
+                *c0.get_unchecked_mut(v0 as usize) += 1;
+                *c1.get_unchecked_mut(v1 as usize) += 1;
+                *c2.get_unchecked_mut(v2 as usize) += 1;
+                *c3.get_unchecked_mut(v3 as usize) += 1;
+            } else {
+                let mut tmp = [0u8; 4];
+                classify_slow_quad(
+                    &zz[i..i + 4],
+                    &mut tmp,
+                    c0,
+                    &mut bit_buf,
+                    &mut bit_cnt,
+                    extra_bytes,
+                );
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(i), 4);
+            }
+            i += 4;
+        }
+        if full4 < len {
+            let rem = len - full4;
+            let mut tmp = [0u8; 4];
+            classify_slow_quad(
+                &zz[full4..],
+                &mut tmp[..rem],
+                c0,
+                &mut bit_buf,
+                &mut bit_cnt,
+                extra_bytes,
+            );
+            core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_base.add(full4), rem);
+        }
+        if bit_cnt > 0 {
+            extra_bytes.push((bit_buf & 0xFF) as u8);
+        }
+        syms.set_len(len);
+        for s in 0..RESIDUAL_ALPHABET {
+            c0[s] += c1[s] + c2[s] + c3[s];
+        }
+        syms
+    }
+
+    /// BMI2 zero-state-spill 4-lane half-stream reverse encoder for `MODE_TANS8`.
+    /// Uses `Tans8EncSym` (1 KiB), `shrx` + `bzhi` + `shlx`, and writes native LE `u64`
+    /// backwards from `cur` (zero `bswap`, zero `extend_reversed`, 1 fewer GPR than `out + bw`).
+    #[target_feature(enable = "bmi2")]
+    #[inline(never)]
+    pub(super) unsafe fn encode_tans8_half_bmi2<const OFF: usize>(
+        table: &[Tans8EncSym; 256],
+        state_table_biased: &[u16; PROB_SCALE as usize],
+        block: &[u8],
+        st: &mut [u32; 4],
+        acc: &mut u64,
+        acc_bits: &mut u32,
+        mut cur: *mut u8,
+    ) -> *mut u8 {
+        let mut s0 = st[0];
+        let mut s1 = st[1];
+        let mut s2 = st[2];
+        let mut s3 = st[3];
+        let mut a = *acc;
+        let mut ab = *acc_bits & 7;
+        let st_ptr = state_table_biased.as_ptr();
+        let tab_ptr = table.as_ptr();
+
+        let full = block.len() & !7;
+        let mut ptr = block.as_ptr().add(full);
+        let start = block.as_ptr();
+        while ptr != start {
+            ptr = ptr.sub(8);
+
+            let e3 = *tab_ptr.add(*ptr.add(OFF + 3) as usize);
+            let nb3 = s3.wrapping_add(e3.delta_nb_bits as u32) >> 12;
+            let q3 = s3.wrapping_shr(nb3);
+            let b3 = _bzhi_u32(s3, nb3);
+            s3 = *st_ptr.add(q3.wrapping_add(e3.delta_find as i32 as u32) as usize) as u32;
+            a = a.wrapping_shl(nb3) | (b3 as u64);
+            ab = ab.wrapping_add(nb3);
+
+            let e2 = *tab_ptr.add(*ptr.add(OFF + 2) as usize);
+            let nb2 = s2.wrapping_add(e2.delta_nb_bits as u32) >> 12;
+            let q2 = s2.wrapping_shr(nb2);
+            let b2 = _bzhi_u32(s2, nb2);
+            s2 = *st_ptr.add(q2.wrapping_add(e2.delta_find as i32 as u32) as usize) as u32;
+            a = a.wrapping_shl(nb2) | (b2 as u64);
+            ab = ab.wrapping_add(nb2);
+
+            let e1 = *tab_ptr.add(*ptr.add(OFF + 1) as usize);
+            let nb1 = s1.wrapping_add(e1.delta_nb_bits as u32) >> 12;
+            let q1 = s1.wrapping_shr(nb1);
+            let b1 = _bzhi_u32(s1, nb1);
+            s1 = *st_ptr.add(q1.wrapping_add(e1.delta_find as i32 as u32) as usize) as u32;
+            a = a.wrapping_shl(nb1) | (b1 as u64);
+            ab = ab.wrapping_add(nb1);
+
+            let e0 = *tab_ptr.add(*ptr.add(OFF) as usize);
+            let nb0 = s0.wrapping_add(e0.delta_nb_bits as u32) >> 12;
+            let q0 = s0.wrapping_shr(nb0);
+            let b0 = _bzhi_u32(s0, nb0);
+            s0 = *st_ptr.add(q0.wrapping_add(e0.delta_find as i32 as u32) as usize) as u32;
+            a = a.wrapping_shl(nb0) | (b0 as u64);
+            ab = ab.wrapping_add(nb0);
+
+            let aligned = a.wrapping_shl(64u32.wrapping_sub(ab)).to_le();
+            (cur.sub(8) as *mut u64).write_unaligned(aligned);
+            cur = cur.sub((ab >> 3) as usize);
+            ab &= 7;
+        }
+
+        *st = [s0, s1, s2, s3];
+        *acc = a;
+        *acc_bits = ab;
+        cur
+    }
+
+    /// Fast SSE2 check for any slow residual (`>= 64`) in an L1-hot `i32` block (len % 16 == 0).
+    /// Fast symbols are `-32..=31` (both `i16` halves `<= 31`); slow symbols are `64..=79` (low `i16` `> 63`).
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    unsafe fn has_slow_i32_sse2(ptr: *const i32, len: usize) -> bool {
+        let mut m0 = _mm_set1_epi16(i16::MIN);
+        let mut m1 = m0;
+        let mut m2 = m0;
+        let mut m3 = m0;
+        let mut i = 0usize;
+        while i + 16 <= len {
+            m0 = _mm_max_epi16(m0, _mm_loadu_si128(ptr.add(i) as *const __m128i));
+            m1 = _mm_max_epi16(m1, _mm_loadu_si128(ptr.add(i + 4) as *const __m128i));
+            m2 = _mm_max_epi16(m2, _mm_loadu_si128(ptr.add(i + 8) as *const __m128i));
+            m3 = _mm_max_epi16(m3, _mm_loadu_si128(ptr.add(i + 12) as *const __m128i));
+            i += 16;
+        }
+        let m = _mm_max_epi16(_mm_max_epi16(m0, m1), _mm_max_epi16(m2, m3));
+        _mm_movemask_epi8(_mm_cmpgt_epi16(m, _mm_set1_epi16(63))) != 0
+    }
+
+    /// BMI2 5-arg interleaved 8-lane (2-stream) decoder for 1024-symbol blocks (`128` octets).
+    /// Uses the 8 KiB byte-aligned packed `u32` LUT (`+0: u16 base`, `+2: i8 sym`, `+3: u8 nb`):
+    /// zero `& PROB_MASK` on `base`, zero `shr` on `nb`, zero `& 511` on `bpa >> 3`, 1-cycle
+    /// `shrx` + `bzhi`, and a ~12 ns L1-hot SSE2 `pmaxsw` check for slow symbols (`>= 64`).
+    #[target_feature(enable = "bmi2")]
+    #[inline(never)]
+    pub(super) unsafe fn decode_tans8_block_1024_bmi2(
+        lut: &[u32; PROB_SCALE as usize],
+        sa: &[u8; 712],
+        sb: &[u8; 712],
+        cur: &mut Tans8Cursor,
+        dst: &mut [i32; 1024],
+    ) -> bool {
+        let mut s0 = (cur.st[0] & PROB_MASK) as usize;
+        let mut s1 = (cur.st[1] & PROB_MASK) as usize;
+        let mut s2 = (cur.st[2] & PROB_MASK) as usize;
+        let mut s3 = (cur.st[3] & PROB_MASK) as usize;
+        let mut s4 = (cur.st[4] & PROB_MASK) as usize;
+        let mut s5 = (cur.st[5] & PROB_MASK) as usize;
+        let mut s6 = (cur.st[6] & PROB_MASK) as usize;
+        let mut s7 = (cur.st[7] & PROB_MASK) as usize;
+        let mut bpa = cur.bpa;
+        let mut bpb = cur.bpb;
+        let lut_b = lut.as_ptr() as *const u8;
+        let sa_ptr = sa.as_ptr();
+        let sb_ptr = sb.as_ptr();
+        let mut out_ptr = dst.as_mut_ptr();
+        let end_ptr = out_ptr.add(1024);
+
+        while out_ptr != end_ptr {
+            let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
+                .read_unaligned()
+                .to_le()
+                .wrapping_shr((bpa & 7) as u32);
+
+            let p0 = lut_b.add(s0 * 4);
+            *out_ptr = *(p0.add(2) as *const i8) as i32;
+            let nb0 = *p0.add(3) as u32;
+            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+            ra = ra.wrapping_shr(nb0);
+            bpa += nb0 as usize;
+
+            let p1 = lut_b.add(s1 * 4);
+            *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
+            let nb1 = *p1.add(3) as u32;
+            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+            ra = ra.wrapping_shr(nb1);
+            bpa += nb1 as usize;
+
+            let p2 = lut_b.add(s2 * 4);
+            *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
+            let nb2 = *p2.add(3) as u32;
+            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+            ra = ra.wrapping_shr(nb2);
+            bpa += nb2 as usize;
+
+            let p3 = lut_b.add(s3 * 4);
+            *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
+            let nb3 = *p3.add(3) as u32;
+            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+            bpa += nb3 as usize;
+
+            let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
+                .read_unaligned()
+                .to_le()
+                .wrapping_shr((bpb & 7) as u32);
+
+            let p4 = lut_b.add(s4 * 4);
+            *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
+            let nb4 = *p4.add(3) as u32;
+            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+            rb = rb.wrapping_shr(nb4);
+            bpb += nb4 as usize;
+
+            let p5 = lut_b.add(s5 * 4);
+            *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
+            let nb5 = *p5.add(3) as u32;
+            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+            rb = rb.wrapping_shr(nb5);
+            bpb += nb5 as usize;
+
+            let p6 = lut_b.add(s6 * 4);
+            *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
+            let nb6 = *p6.add(3) as u32;
+            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+            rb = rb.wrapping_shr(nb6);
+            bpb += nb6 as usize;
+
+            let p7 = lut_b.add(s7 * 4);
+            *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
+            let nb7 = *p7.add(3) as u32;
+            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+            bpb += nb7 as usize;
+
+            out_ptr = out_ptr.add(8);
+        }
+
+        cur.st = [
+            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
+        ];
+        cur.bpa = bpa;
+        cur.bpb = bpb;
+        has_slow_i32_sse2(out_ptr.sub(1024), 1024)
+    }
+
+    /// BMI2 5-arg interleaved 8-lane (2-stream) decoder for 256-symbol blocks (`32` octets).
+    #[target_feature(enable = "bmi2")]
+    #[inline(never)]
+    pub(super) unsafe fn decode_tans8_block_256_bmi2(
+        lut: &[u32; PROB_SCALE as usize],
+        sa: &[u8; 184],
+        sb: &[u8; 184],
+        cur: &mut Tans8Cursor,
+        dst: &mut [i32; 256],
+    ) -> bool {
+        let mut s0 = (cur.st[0] & PROB_MASK) as usize;
+        let mut s1 = (cur.st[1] & PROB_MASK) as usize;
+        let mut s2 = (cur.st[2] & PROB_MASK) as usize;
+        let mut s3 = (cur.st[3] & PROB_MASK) as usize;
+        let mut s4 = (cur.st[4] & PROB_MASK) as usize;
+        let mut s5 = (cur.st[5] & PROB_MASK) as usize;
+        let mut s6 = (cur.st[6] & PROB_MASK) as usize;
+        let mut s7 = (cur.st[7] & PROB_MASK) as usize;
+        let mut bpa = cur.bpa;
+        let mut bpb = cur.bpb;
+        let lut_b = lut.as_ptr() as *const u8;
+        let sa_ptr = sa.as_ptr();
+        let sb_ptr = sb.as_ptr();
+        let mut out_ptr = dst.as_mut_ptr();
+        let end_ptr = out_ptr.add(256);
+
+        while out_ptr != end_ptr {
+            let mut ra = (sa_ptr.add(bpa >> 3) as *const u64)
+                .read_unaligned()
+                .to_le()
+                .wrapping_shr((bpa & 7) as u32);
+
+            let p0 = lut_b.add(s0 * 4);
+            *out_ptr = *(p0.add(2) as *const i8) as i32;
+            let nb0 = *p0.add(3) as u32;
+            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+            ra = ra.wrapping_shr(nb0);
+            bpa += nb0 as usize;
+
+            let p1 = lut_b.add(s1 * 4);
+            *out_ptr.add(1) = *(p1.add(2) as *const i8) as i32;
+            let nb1 = *p1.add(3) as u32;
+            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+            ra = ra.wrapping_shr(nb1);
+            bpa += nb1 as usize;
+
+            let p2 = lut_b.add(s2 * 4);
+            *out_ptr.add(2) = *(p2.add(2) as *const i8) as i32;
+            let nb2 = *p2.add(3) as u32;
+            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+            ra = ra.wrapping_shr(nb2);
+            bpa += nb2 as usize;
+
+            let p3 = lut_b.add(s3 * 4);
+            *out_ptr.add(3) = *(p3.add(2) as *const i8) as i32;
+            let nb3 = *p3.add(3) as u32;
+            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+            bpa += nb3 as usize;
+
+            let mut rb = (sb_ptr.add(bpb >> 3) as *const u64)
+                .read_unaligned()
+                .to_le()
+                .wrapping_shr((bpb & 7) as u32);
+
+            let p4 = lut_b.add(s4 * 4);
+            *out_ptr.add(4) = *(p4.add(2) as *const i8) as i32;
+            let nb4 = *p4.add(3) as u32;
+            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+            rb = rb.wrapping_shr(nb4);
+            bpb += nb4 as usize;
+
+            let p5 = lut_b.add(s5 * 4);
+            *out_ptr.add(5) = *(p5.add(2) as *const i8) as i32;
+            let nb5 = *p5.add(3) as u32;
+            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+            rb = rb.wrapping_shr(nb5);
+            bpb += nb5 as usize;
+
+            let p6 = lut_b.add(s6 * 4);
+            *out_ptr.add(6) = *(p6.add(2) as *const i8) as i32;
+            let nb6 = *p6.add(3) as u32;
+            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+            rb = rb.wrapping_shr(nb6);
+            bpb += nb6 as usize;
+
+            let p7 = lut_b.add(s7 * 4);
+            *out_ptr.add(7) = *(p7.add(2) as *const i8) as i32;
+            let nb7 = *p7.add(3) as u32;
+            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+            bpb += nb7 as usize;
+
+            out_ptr = out_ptr.add(8);
+        }
+
+        cur.st = [
+            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
+        ];
+        cur.bpa = bpa;
+        cur.bpb = bpb;
+        has_slow_i32_sse2(out_ptr.sub(256), 256)
+    }
+
+    /// BMI2 variable-length 8-way 2-stream fast loop down to `< 8` bytes remaining in either stream.
+    #[target_feature(enable = "bmi2")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn decode_tans8_var_i32_bmi2(
+        lut: &[u32; PROB_SCALE as usize],
+        sa: &[u8],
+        sb: &[u8],
+        st: &mut [u32; 8],
+        wpa: &mut usize,
+        wpb: &mut usize,
+        boa: &mut u32,
+        bob: &mut u32,
+        dst: &mut [i32],
+    ) -> (usize, bool) {
+        let mut s0 = (st[0] & PROB_MASK) as usize;
+        let mut s1 = (st[1] & PROB_MASK) as usize;
+        let mut s2 = (st[2] & PROB_MASK) as usize;
+        let mut s3 = (st[3] & PROB_MASK) as usize;
+        let mut s4 = (st[4] & PROB_MASK) as usize;
+        let mut s5 = (st[5] & PROB_MASK) as usize;
+        let mut s6 = (st[6] & PROB_MASK) as usize;
+        let mut s7 = (st[7] & PROB_MASK) as usize;
+        let mut ba = *boa & 7;
+        let mut bb = *bob & 7;
+        let mut wa = &sa[*wpa..];
+        let mut wb = &sb[*wpb..];
+        let lut_b = lut.as_ptr() as *const u8;
+        let mut slow = 0u32;
+        let mut done = 0usize;
+
+        for o_slice in dst.chunks_exact_mut(8) {
+            let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) else {
+                break;
+            };
+            let o = o_slice.as_mut_ptr();
+
+            let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
+            let p0 = lut_b.add(s0 * 4);
+            let nb0 = *p0.add(3) as u32;
+            let sym0 = *(p0.add(2) as *const i8) as i32;
+            *o = sym0;
+            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+            ra = ra.wrapping_shr(nb0);
+            ba += nb0;
+
+            let p1 = lut_b.add(s1 * 4);
+            let nb1 = *p1.add(3) as u32;
+            let sym1 = *(p1.add(2) as *const i8) as i32;
+            *o.add(1) = sym1;
+            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+            ra = ra.wrapping_shr(nb1);
+            ba += nb1;
+
+            let p2 = lut_b.add(s2 * 4);
+            let nb2 = *p2.add(3) as u32;
+            let sym2 = *(p2.add(2) as *const i8) as i32;
+            *o.add(2) = sym2;
+            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+            ra = ra.wrapping_shr(nb2);
+            ba += nb2;
+
+            let p3 = lut_b.add(s3 * 4);
+            let nb3 = *p3.add(3) as u32;
+            let sym3 = *(p3.add(2) as *const i8) as i32;
+            *o.add(3) = sym3;
+            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+            ba += nb3;
+
+            wa = wa.get_unchecked((ba >> 3) as usize..);
+            ba &= 7;
+
+            let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
+            let p4 = lut_b.add(s4 * 4);
+            let nb4 = *p4.add(3) as u32;
+            let sym4 = *(p4.add(2) as *const i8) as i32;
+            *o.add(4) = sym4;
+            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+            rb = rb.wrapping_shr(nb4);
+            bb += nb4;
+
+            let p5 = lut_b.add(s5 * 4);
+            let nb5 = *p5.add(3) as u32;
+            let sym5 = *(p5.add(2) as *const i8) as i32;
+            *o.add(5) = sym5;
+            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+            rb = rb.wrapping_shr(nb5);
+            bb += nb5;
+
+            let p6 = lut_b.add(s6 * 4);
+            let nb6 = *p6.add(3) as u32;
+            let sym6 = *(p6.add(2) as *const i8) as i32;
+            *o.add(6) = sym6;
+            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+            rb = rb.wrapping_shr(nb6);
+            bb += nb6;
+
+            let p7 = lut_b.add(s7 * 4);
+            let nb7 = *p7.add(3) as u32;
+            let sym7 = *(p7.add(2) as *const i8) as i32;
+            *o.add(7) = sym7;
+            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+            bb += nb7;
+
+            wb = wb.get_unchecked((bb >> 3) as usize..);
+            bb &= 7;
+
+            slow |= sym0.wrapping_add(32) as u32
+                | sym1.wrapping_add(32) as u32
+                | sym2.wrapping_add(32) as u32
+                | sym3.wrapping_add(32) as u32
+                | sym4.wrapping_add(32) as u32
+                | sym5.wrapping_add(32) as u32
+                | sym6.wrapping_add(32) as u32
+                | sym7.wrapping_add(32) as u32;
+            done += 8;
+        }
+
+        *st = [
+            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
+        ];
+        *wpa = sa.len() - wa.len();
+        *wpb = sb.len() - wb.len();
+        *boa = ba;
+        *bob = bb;
+        (done, (slow & !63u32) != 0)
+    }
+
+    /// BMI2 2-stream 8-way tANS byte decoder (fast path + checked tail).
+    #[target_feature(enable = "bmi2")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn decode_tans8_octets_bytes_bmi2(
+        lut: &[u32; PROB_SCALE as usize],
+        sa: &[u8],
+        sb: &[u8],
+        st: &mut [u32; 8],
+        wpa: &mut usize,
+        wpb: &mut usize,
+        boa: &mut u32,
+        bob: &mut u32,
+        octets_dst: &mut [u8],
+    ) -> Result<(), DepthError> {
+        let mut s0 = (st[0] & PROB_MASK) as usize;
+        let mut s1 = (st[1] & PROB_MASK) as usize;
+        let mut s2 = (st[2] & PROB_MASK) as usize;
+        let mut s3 = (st[3] & PROB_MASK) as usize;
+        let mut s4 = (st[4] & PROB_MASK) as usize;
+        let mut s5 = (st[5] & PROB_MASK) as usize;
+        let mut s6 = (st[6] & PROB_MASK) as usize;
+        let mut s7 = (st[7] & PROB_MASK) as usize;
+        let mut ba = *boa & 7;
+        let mut bb = *bob & 7;
+        let mut wa = &sa[*wpa..];
+        let mut wb = &sb[*wpb..];
+        let lut_b = lut.as_ptr() as *const u8;
+        let mut iter = octets_dst.chunks_exact_mut(8);
+
+        while let (Some(wa8), Some(wb8)) = (wa.first_chunk::<8>(), wb.first_chunk::<8>()) {
+            let Some(o_slice) = iter.next() else {
+                break;
+            };
+            let o = o_slice.as_mut_ptr();
+
+            let mut ra = u64::from_le_bytes(*wa8).wrapping_shr(ba);
+            let p0 = lut_b.add(s0 * 4);
+            let nb0 = *p0.add(3) as u32;
+            *o = *p0.add(2);
+            s0 = (*(p0 as *const u16) as u32 + _bzhi_u32(ra as u32, nb0)) as usize;
+            ra = ra.wrapping_shr(nb0);
+            ba += nb0;
+
+            let p1 = lut_b.add(s1 * 4);
+            let nb1 = *p1.add(3) as u32;
+            *o.add(1) = *p1.add(2);
+            s1 = (*(p1 as *const u16) as u32 + _bzhi_u32(ra as u32, nb1)) as usize;
+            ra = ra.wrapping_shr(nb1);
+            ba += nb1;
+
+            let p2 = lut_b.add(s2 * 4);
+            let nb2 = *p2.add(3) as u32;
+            *o.add(2) = *p2.add(2);
+            s2 = (*(p2 as *const u16) as u32 + _bzhi_u32(ra as u32, nb2)) as usize;
+            ra = ra.wrapping_shr(nb2);
+            ba += nb2;
+
+            let p3 = lut_b.add(s3 * 4);
+            let nb3 = *p3.add(3) as u32;
+            *o.add(3) = *p3.add(2);
+            s3 = (*(p3 as *const u16) as u32 + _bzhi_u32(ra as u32, nb3)) as usize;
+            ba += nb3;
+
+            wa = wa.get_unchecked((ba >> 3) as usize..);
+            ba &= 7;
+
+            let mut rb = u64::from_le_bytes(*wb8).wrapping_shr(bb);
+            let p4 = lut_b.add(s4 * 4);
+            let nb4 = *p4.add(3) as u32;
+            *o.add(4) = *p4.add(2);
+            s4 = (*(p4 as *const u16) as u32 + _bzhi_u32(rb as u32, nb4)) as usize;
+            rb = rb.wrapping_shr(nb4);
+            bb += nb4;
+
+            let p5 = lut_b.add(s5 * 4);
+            let nb5 = *p5.add(3) as u32;
+            *o.add(5) = *p5.add(2);
+            s5 = (*(p5 as *const u16) as u32 + _bzhi_u32(rb as u32, nb5)) as usize;
+            rb = rb.wrapping_shr(nb5);
+            bb += nb5;
+
+            let p6 = lut_b.add(s6 * 4);
+            let nb6 = *p6.add(3) as u32;
+            *o.add(6) = *p6.add(2);
+            s6 = (*(p6 as *const u16) as u32 + _bzhi_u32(rb as u32, nb6)) as usize;
+            rb = rb.wrapping_shr(nb6);
+            bb += nb6;
+
+            let p7 = lut_b.add(s7 * 4);
+            let nb7 = *p7.add(3) as u32;
+            *o.add(7) = *p7.add(2);
+            s7 = (*(p7 as *const u16) as u32 + _bzhi_u32(rb as u32, nb7)) as usize;
+            bb += nb7;
+
+            wb = wb.get_unchecked((bb >> 3) as usize..);
+            bb &= 7;
+        }
+
+        let mut cur_wpa = sa.len() - wa.len();
+        let mut cur_wpb = sb.len() - wb.len();
+        let mut states = [
+            s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
+        ];
+
+        for o in iter {
+            for (l, slot) in o[0..4].iter_mut().enumerate() {
+                let e = lut[(states[l] & PROB_MASK) as usize];
+                *slot = (e >> TANS8_SYM_SHIFT) as u8;
+                let b = tans_read_bits_checked(sa, &mut cur_wpa, &mut ba, e >> TANS8_NB_SHIFT)?;
+                states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
+            }
+            for (idx, slot) in o[4..8].iter_mut().enumerate() {
+                let l = idx + 4;
+                let e = lut[(states[l] & PROB_MASK) as usize];
+                *slot = (e >> TANS8_SYM_SHIFT) as u8;
+                let b = tans_read_bits_checked(sb, &mut cur_wpb, &mut bb, e >> TANS8_NB_SHIFT)?;
+                states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
+            }
+        }
+
+        *st = states;
+        *wpa = cur_wpa;
+        *wpb = cur_wpb;
+        *boa = ba;
+        *bob = bb;
+        Ok(())
+    }
+}
+
+/// Cold slow-symbol fixer for a `MODE_TANS8` block where bit 12+ of `bpa | bpb` indicated
 /// at least one residual symbol `>= 64`. Scans 16 elements at a time with SSE2-friendly range check.
 #[cold]
 #[inline(never)]
@@ -2247,204 +3066,138 @@ fn fix_slow_slice_i32(dst: &mut [i32], br: &mut BitReader<'_>) -> Result<(), Dep
     Ok(())
 }
 
-/// Register-resident mutable cursor for `MODE_TANS8` leaf kernels (5-arg SysV ABI: `dst` stays in a GPR).
-struct Tans8Cursor {
-    st: [u32; 8],
-    bpa: usize,
-    bpb: usize,
-}
-
-/// Pure leaf 1024-symbol 2-stream 8-way tANS kernel (`128` octets, zero bounds checks,
-/// zero slow-check instructions in the inner loop via bit-13 piggyback on `bpa`/`bpb`).
+/// Safe scalar zero-spill 4-lane half-stream decoder for 512-symbol blocks (`64` quads = `256` syms).
+/// Returns `(bp, had_slow)`.
 #[inline(never)]
-fn decode_tans8_block_1024(
-    lut: &[Tans8LutEntry; PROB_SCALE as usize],
-    sa: &[u8; 1032],
-    sb: &[u8; 1032],
-    cur: &mut Tans8Cursor,
-    dst: &mut [i32; 1024],
-) {
-    let mut s0 = (cur.st[0] & PROB_MASK) as usize;
-    let mut s1 = (cur.st[1] & PROB_MASK) as usize;
-    let mut s2 = (cur.st[2] & PROB_MASK) as usize;
-    let mut s3 = (cur.st[3] & PROB_MASK) as usize;
-    let mut s4 = (cur.st[4] & PROB_MASK) as usize;
-    let mut s5 = (cur.st[5] & PROB_MASK) as usize;
-    let mut s6 = (cur.st[6] & PROB_MASK) as usize;
-    let mut s7 = (cur.st[7] & PROB_MASK) as usize;
-    let mut bpa = cur.bpa;
-    let mut bpb = cur.bpb;
+fn decode_tans8_half_512_scalar<const OFF: usize>(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8; 520],
+    st: &mut [u32; 4],
+    mut bp: usize,
+    dst: &mut [i32; 512],
+) -> (usize, bool) {
+    let mut s0 = (st[0] & PROB_MASK) as usize;
+    let mut s1 = (st[1] & PROB_MASK) as usize;
+    let mut s2 = (st[2] & PROB_MASK) as usize;
+    let mut s3 = (st[3] & PROB_MASK) as usize;
+    let mut slow = 0u32;
     for o_slice in dst.chunks_exact_mut(8) {
         let o: &mut [i32; 8] = o_slice.try_into().unwrap();
-        let mut ra = load_u64_1032(sa, bpa >> 3) >> (bpa & 7);
+        let mut r = load_u64_520(stream, bp >> 3) >> (bp & 7);
+
         let e0 = lut[s0];
-        o[0] = e0.sym as i32;
-        let mn0 = e0.mask_nb;
-        let nb0 = mn0 >> TANS8_NB_SHIFT;
-        s0 = ((e0.base as u32 + ((ra as u32) & mn0)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb0);
-        bpa += nb0 as usize;
+        let sym0 = ((e0 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF] = sym0;
+        let nb0 = (e0 >> TANS8_NB_SHIFT) & 15;
+        let m0 = TANS_BIT_MASK[nb0 as usize];
+        s0 = (((e0 & PROB_MASK) + ((r as u32) & m0)) & PROB_MASK) as usize;
+        r >>= nb0;
+        bp += nb0 as usize;
 
         let e1 = lut[s1];
-        o[1] = e1.sym as i32;
-        let mn1 = e1.mask_nb;
-        let nb1 = mn1 >> TANS8_NB_SHIFT;
-        s1 = ((e1.base as u32 + ((ra as u32) & mn1)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb1);
-        bpa += nb1 as usize;
+        let sym1 = ((e1 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 1] = sym1;
+        let nb1 = (e1 >> TANS8_NB_SHIFT) & 15;
+        let m1 = TANS_BIT_MASK[nb1 as usize];
+        s1 = (((e1 & PROB_MASK) + ((r as u32) & m1)) & PROB_MASK) as usize;
+        r >>= nb1;
+        bp += nb1 as usize;
 
         let e2 = lut[s2];
-        o[2] = e2.sym as i32;
-        let mn2 = e2.mask_nb;
-        let nb2 = mn2 >> TANS8_NB_SHIFT;
-        s2 = ((e2.base as u32 + ((ra as u32) & mn2)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb2);
-        bpa += nb2 as usize;
+        let sym2 = ((e2 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 2] = sym2;
+        let nb2 = (e2 >> TANS8_NB_SHIFT) & 15;
+        let m2 = TANS_BIT_MASK[nb2 as usize];
+        s2 = (((e2 & PROB_MASK) + ((r as u32) & m2)) & PROB_MASK) as usize;
+        r >>= nb2;
+        bp += nb2 as usize;
 
         let e3 = lut[s3];
-        o[3] = e3.sym as i32;
-        let mn3 = e3.mask_nb;
-        let nb3 = mn3 >> TANS8_NB_SHIFT;
-        s3 = ((e3.base as u32 + ((ra as u32) & mn3)) & PROB_MASK) as usize;
-        bpa += nb3 as usize;
+        let sym3 = ((e3 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 3] = sym3;
+        let nb3 = (e3 >> TANS8_NB_SHIFT) & 15;
+        let m3 = TANS_BIT_MASK[nb3 as usize];
+        s3 = (((e3 & PROB_MASK) + ((r as u32) & m3)) & PROB_MASK) as usize;
+        bp += nb3 as usize;
 
-        let mut rb = load_u64_1032(sb, bpb >> 3) >> (bpb & 7);
-        let e4 = lut[s4];
-        o[4] = e4.sym as i32;
-        let mn4 = e4.mask_nb;
-        let nb4 = mn4 >> TANS8_NB_SHIFT;
-        s4 = ((e4.base as u32 + ((rb as u32) & mn4)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb4);
-        bpb += nb4 as usize;
-
-        let e5 = lut[s5];
-        o[5] = e5.sym as i32;
-        let mn5 = e5.mask_nb;
-        let nb5 = mn5 >> TANS8_NB_SHIFT;
-        s5 = ((e5.base as u32 + ((rb as u32) & mn5)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb5);
-        bpb += nb5 as usize;
-
-        let e6 = lut[s6];
-        o[6] = e6.sym as i32;
-        let mn6 = e6.mask_nb;
-        let nb6 = mn6 >> TANS8_NB_SHIFT;
-        s6 = ((e6.base as u32 + ((rb as u32) & mn6)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb6);
-        bpb += nb6 as usize;
-
-        let e7 = lut[s7];
-        o[7] = e7.sym as i32;
-        let mn7 = e7.mask_nb;
-        let nb7 = mn7 >> TANS8_NB_SHIFT;
-        s7 = ((e7.base as u32 + ((rb as u32) & mn7)) & PROB_MASK) as usize;
-        bpb += nb7 as usize;
+        slow |= sym0.wrapping_add(32) as u32
+            | sym1.wrapping_add(32) as u32
+            | sym2.wrapping_add(32) as u32
+            | sym3.wrapping_add(32) as u32;
     }
-    cur.st = [
-        s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-    ];
-    cur.bpa = bpa;
-    cur.bpb = bpb;
+    *st = [s0 as u32, s1 as u32, s2 as u32, s3 as u32];
+    (bp, (slow & !63u32) != 0)
 }
 
-/// Pure leaf 256-symbol 2-stream 8-way tANS kernel (`32` octets, `[u8; 264]` window).
+/// Safe scalar zero-spill 4-lane half-stream decoder for 256-symbol blocks (`32` quads = `128` syms).
+/// Returns `(bp, had_slow)`.
 #[inline(never)]
-fn decode_tans8_block_256(
-    lut: &[Tans8LutEntry; PROB_SCALE as usize],
-    sa: &[u8; 264],
-    sb: &[u8; 264],
-    cur: &mut Tans8Cursor,
+fn decode_tans8_half_256_scalar<const OFF: usize>(
+    lut: &[u32; PROB_SCALE as usize],
+    stream: &[u8; 264],
+    st: &mut [u32; 4],
+    mut bp: usize,
     dst: &mut [i32; 256],
-) {
-    let mut s0 = (cur.st[0] & PROB_MASK) as usize;
-    let mut s1 = (cur.st[1] & PROB_MASK) as usize;
-    let mut s2 = (cur.st[2] & PROB_MASK) as usize;
-    let mut s3 = (cur.st[3] & PROB_MASK) as usize;
-    let mut s4 = (cur.st[4] & PROB_MASK) as usize;
-    let mut s5 = (cur.st[5] & PROB_MASK) as usize;
-    let mut s6 = (cur.st[6] & PROB_MASK) as usize;
-    let mut s7 = (cur.st[7] & PROB_MASK) as usize;
-    let mut bpa = cur.bpa;
-    let mut bpb = cur.bpb;
+) -> (usize, bool) {
+    let mut s0 = (st[0] & PROB_MASK) as usize;
+    let mut s1 = (st[1] & PROB_MASK) as usize;
+    let mut s2 = (st[2] & PROB_MASK) as usize;
+    let mut s3 = (st[3] & PROB_MASK) as usize;
+    let mut slow = 0u32;
     for o_slice in dst.chunks_exact_mut(8) {
         let o: &mut [i32; 8] = o_slice.try_into().unwrap();
-        let mut ra = load_u64_264(sa, bpa >> 3) >> (bpa & 7);
+        let mut r = load_u64_264(stream, bp >> 3) >> (bp & 7);
+
         let e0 = lut[s0];
-        o[0] = e0.sym as i32;
-        let mn0 = e0.mask_nb;
-        let nb0 = mn0 >> TANS8_NB_SHIFT;
-        s0 = ((e0.base as u32 + ((ra as u32) & mn0)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb0);
-        bpa += nb0 as usize;
+        let sym0 = ((e0 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF] = sym0;
+        let nb0 = (e0 >> TANS8_NB_SHIFT) & 15;
+        let m0 = TANS_BIT_MASK[nb0 as usize];
+        s0 = (((e0 & PROB_MASK) + ((r as u32) & m0)) & PROB_MASK) as usize;
+        r >>= nb0;
+        bp += nb0 as usize;
 
         let e1 = lut[s1];
-        o[1] = e1.sym as i32;
-        let mn1 = e1.mask_nb;
-        let nb1 = mn1 >> TANS8_NB_SHIFT;
-        s1 = ((e1.base as u32 + ((ra as u32) & mn1)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb1);
-        bpa += nb1 as usize;
+        let sym1 = ((e1 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 1] = sym1;
+        let nb1 = (e1 >> TANS8_NB_SHIFT) & 15;
+        let m1 = TANS_BIT_MASK[nb1 as usize];
+        s1 = (((e1 & PROB_MASK) + ((r as u32) & m1)) & PROB_MASK) as usize;
+        r >>= nb1;
+        bp += nb1 as usize;
 
         let e2 = lut[s2];
-        o[2] = e2.sym as i32;
-        let mn2 = e2.mask_nb;
-        let nb2 = mn2 >> TANS8_NB_SHIFT;
-        s2 = ((e2.base as u32 + ((ra as u32) & mn2)) & PROB_MASK) as usize;
-        ra = ra.wrapping_shr(nb2);
-        bpa += nb2 as usize;
+        let sym2 = ((e2 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 2] = sym2;
+        let nb2 = (e2 >> TANS8_NB_SHIFT) & 15;
+        let m2 = TANS_BIT_MASK[nb2 as usize];
+        s2 = (((e2 & PROB_MASK) + ((r as u32) & m2)) & PROB_MASK) as usize;
+        r >>= nb2;
+        bp += nb2 as usize;
 
         let e3 = lut[s3];
-        o[3] = e3.sym as i32;
-        let mn3 = e3.mask_nb;
-        let nb3 = mn3 >> TANS8_NB_SHIFT;
-        s3 = ((e3.base as u32 + ((ra as u32) & mn3)) & PROB_MASK) as usize;
-        bpa += nb3 as usize;
+        let sym3 = ((e3 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[OFF + 3] = sym3;
+        let nb3 = (e3 >> TANS8_NB_SHIFT) & 15;
+        let m3 = TANS_BIT_MASK[nb3 as usize];
+        s3 = (((e3 & PROB_MASK) + ((r as u32) & m3)) & PROB_MASK) as usize;
+        bp += nb3 as usize;
 
-        let mut rb = load_u64_264(sb, bpb >> 3) >> (bpb & 7);
-        let e4 = lut[s4];
-        o[4] = e4.sym as i32;
-        let mn4 = e4.mask_nb;
-        let nb4 = mn4 >> TANS8_NB_SHIFT;
-        s4 = ((e4.base as u32 + ((rb as u32) & mn4)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb4);
-        bpb += nb4 as usize;
-
-        let e5 = lut[s5];
-        o[5] = e5.sym as i32;
-        let mn5 = e5.mask_nb;
-        let nb5 = mn5 >> TANS8_NB_SHIFT;
-        s5 = ((e5.base as u32 + ((rb as u32) & mn5)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb5);
-        bpb += nb5 as usize;
-
-        let e6 = lut[s6];
-        o[6] = e6.sym as i32;
-        let mn6 = e6.mask_nb;
-        let nb6 = mn6 >> TANS8_NB_SHIFT;
-        s6 = ((e6.base as u32 + ((rb as u32) & mn6)) & PROB_MASK) as usize;
-        rb = rb.wrapping_shr(nb6);
-        bpb += nb6 as usize;
-
-        let e7 = lut[s7];
-        o[7] = e7.sym as i32;
-        let mn7 = e7.mask_nb;
-        let nb7 = mn7 >> TANS8_NB_SHIFT;
-        s7 = ((e7.base as u32 + ((rb as u32) & mn7)) & PROB_MASK) as usize;
-        bpb += nb7 as usize;
+        slow |= sym0.wrapping_add(32) as u32
+            | sym1.wrapping_add(32) as u32
+            | sym2.wrapping_add(32) as u32
+            | sym3.wrapping_add(32) as u32;
     }
-    cur.st = [
-        s0 as u32, s1 as u32, s2 as u32, s3 as u32, s4 as u32, s5 as u32, s6 as u32, s7 as u32,
-    ];
-    cur.bpa = bpa;
-    cur.bpb = bpb;
+    *st = [s0 as u32, s1 as u32, s2 as u32, s3 as u32];
+    (bp, (slow & !63u32) != 0)
 }
 
 /// Variable-length 8-way 2-stream fast loop for medium chunks and near-end stream tails
 /// (runs until `< 8` bytes remain in either stream).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_tans8_var_i32(
-    lut: &[Tans8LutEntry; PROB_SCALE as usize],
+fn decode_tans8_var_i32_scalar(
+    lut: &[u32; PROB_SCALE as usize],
     sa: &[u8],
     sb: &[u8],
     st: &mut [u32; 8],
@@ -2475,73 +3228,88 @@ fn decode_tans8_var_i32(
         let o: &mut [i32; 8] = o_slice.try_into().unwrap();
         let mut ra = u64::from_le_bytes(*wa8) >> ba;
         let e0 = lut[s0];
-        o[0] = e0.sym as i32;
-        let mn0 = e0.mask_nb;
-        let nb0 = (mn0 >> TANS8_NB_SHIFT) & 15;
-        s0 = ((e0.base as u32 + ((ra as u32) & mn0)) & PROB_MASK) as usize;
+        let sym0 = ((e0 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[0] = sym0;
+        let nb0 = (e0 >> TANS8_NB_SHIFT) & 15;
+        s0 = (((e0 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb0 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb0;
         ba += nb0;
 
         let e1 = lut[s1];
-        o[1] = e1.sym as i32;
-        let mn1 = e1.mask_nb;
-        let nb1 = (mn1 >> TANS8_NB_SHIFT) & 15;
-        s1 = ((e1.base as u32 + ((ra as u32) & mn1)) & PROB_MASK) as usize;
+        let sym1 = ((e1 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[1] = sym1;
+        let nb1 = (e1 >> TANS8_NB_SHIFT) & 15;
+        s1 = (((e1 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb1 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb1;
         ba += nb1;
 
         let e2 = lut[s2];
-        o[2] = e2.sym as i32;
-        let mn2 = e2.mask_nb;
-        let nb2 = (mn2 >> TANS8_NB_SHIFT) & 15;
-        s2 = ((e2.base as u32 + ((ra as u32) & mn2)) & PROB_MASK) as usize;
+        let sym2 = ((e2 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[2] = sym2;
+        let nb2 = (e2 >> TANS8_NB_SHIFT) & 15;
+        s2 = (((e2 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb2 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb2;
         ba += nb2;
 
         let e3 = lut[s3];
-        o[3] = e3.sym as i32;
-        let mn3 = e3.mask_nb;
-        let nb3 = (mn3 >> TANS8_NB_SHIFT) & 15;
-        s3 = ((e3.base as u32 + ((ra as u32) & mn3)) & PROB_MASK) as usize;
+        let sym3 = ((e3 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[3] = sym3;
+        let nb3 = (e3 >> TANS8_NB_SHIFT) & 15;
+        s3 = (((e3 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb3 as usize])) & PROB_MASK)
+            as usize;
         ba += nb3;
         wa = &wa[(ba >> 3) as usize..];
         ba &= 7;
 
         let mut rb = u64::from_le_bytes(*wb8) >> bb;
         let e4 = lut[s4];
-        o[4] = e4.sym as i32;
-        let mn4 = e4.mask_nb;
-        let nb4 = (mn4 >> TANS8_NB_SHIFT) & 15;
-        s4 = ((e4.base as u32 + ((rb as u32) & mn4)) & PROB_MASK) as usize;
+        let sym4 = ((e4 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[4] = sym4;
+        let nb4 = (e4 >> TANS8_NB_SHIFT) & 15;
+        s4 = (((e4 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb4 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb4;
         bb += nb4;
 
         let e5 = lut[s5];
-        o[5] = e5.sym as i32;
-        let mn5 = e5.mask_nb;
-        let nb5 = (mn5 >> TANS8_NB_SHIFT) & 15;
-        s5 = ((e5.base as u32 + ((rb as u32) & mn5)) & PROB_MASK) as usize;
+        let sym5 = ((e5 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[5] = sym5;
+        let nb5 = (e5 >> TANS8_NB_SHIFT) & 15;
+        s5 = (((e5 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb5 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb5;
         bb += nb5;
 
         let e6 = lut[s6];
-        o[6] = e6.sym as i32;
-        let mn6 = e6.mask_nb;
-        let nb6 = (mn6 >> TANS8_NB_SHIFT) & 15;
-        s6 = ((e6.base as u32 + ((rb as u32) & mn6)) & PROB_MASK) as usize;
+        let sym6 = ((e6 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[6] = sym6;
+        let nb6 = (e6 >> TANS8_NB_SHIFT) & 15;
+        s6 = (((e6 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb6 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb6;
         bb += nb6;
 
         let e7 = lut[s7];
-        o[7] = e7.sym as i32;
-        let mn7 = e7.mask_nb;
-        let nb7 = (mn7 >> TANS8_NB_SHIFT) & 15;
-        s7 = ((e7.base as u32 + ((rb as u32) & mn7)) & PROB_MASK) as usize;
+        let sym7 = ((e7 >> TANS8_SYM_SHIFT) as i8) as i32;
+        o[7] = sym7;
+        let nb7 = (e7 >> TANS8_NB_SHIFT) & 15;
+        s7 = (((e7 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb7 as usize])) & PROB_MASK)
+            as usize;
         bb += nb7;
         wb = &wb[(bb >> 3) as usize..];
         bb &= 7;
 
-        slow |= mn0 | mn1 | mn2 | mn3 | mn4 | mn5 | mn6 | mn7;
+        slow |= sym0.wrapping_add(32) as u32
+            | sym1.wrapping_add(32) as u32
+            | sym2.wrapping_add(32) as u32
+            | sym3.wrapping_add(32) as u32
+            | sym4.wrapping_add(32) as u32
+            | sym5.wrapping_add(32) as u32
+            | sym6.wrapping_add(32) as u32
+            | sym7.wrapping_add(32) as u32;
         done += 8;
     }
     *st = [
@@ -2551,14 +3319,14 @@ fn decode_tans8_var_i32(
     *wpb = sb.len() - wb.len();
     *boa = ba;
     *bob = bb;
-    (done, (slow >> TANS8_SLOW_SHIFT) != 0)
+    (done, (slow & !63u32) != 0)
 }
 
-/// 2-stream 8-way tANS byte decoder (fast path + checked tail).
+/// 2-stream 8-way tANS byte decoder (safe scalar fast path + checked tail).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_tans8_octets_bytes(
-    lut: &[Tans8LutEntry; PROB_SCALE as usize],
+fn decode_tans8_octets_bytes_scalar(
+    lut: &[u32; PROB_SCALE as usize],
     sa: &[u8],
     sb: &[u8],
     st: &mut [u32; 8],
@@ -2588,68 +3356,68 @@ fn decode_tans8_octets_bytes(
         };
         let mut ra = u64::from_le_bytes(*wa8) >> ba;
         let e0 = lut[s0];
-        o[0] = e0.sym as u8;
-        let mn0 = e0.mask_nb;
-        let nb0 = mn0 >> TANS8_NB_SHIFT;
-        s0 = ((e0.base as u32 + ((ra as u32) & mn0)) & PROB_MASK) as usize;
+        o[0] = (e0 >> TANS8_SYM_SHIFT) as u8;
+        let nb0 = (e0 >> TANS8_NB_SHIFT) & 15;
+        s0 = (((e0 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb0 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb0;
         ba += nb0;
 
         let e1 = lut[s1];
-        o[1] = e1.sym as u8;
-        let mn1 = e1.mask_nb;
-        let nb1 = mn1 >> TANS8_NB_SHIFT;
-        s1 = ((e1.base as u32 + ((ra as u32) & mn1)) & PROB_MASK) as usize;
+        o[1] = (e1 >> TANS8_SYM_SHIFT) as u8;
+        let nb1 = (e1 >> TANS8_NB_SHIFT) & 15;
+        s1 = (((e1 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb1 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb1;
         ba += nb1;
 
         let e2 = lut[s2];
-        o[2] = e2.sym as u8;
-        let mn2 = e2.mask_nb;
-        let nb2 = mn2 >> TANS8_NB_SHIFT;
-        s2 = ((e2.base as u32 + ((ra as u32) & mn2)) & PROB_MASK) as usize;
+        o[2] = (e2 >> TANS8_SYM_SHIFT) as u8;
+        let nb2 = (e2 >> TANS8_NB_SHIFT) & 15;
+        s2 = (((e2 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb2 as usize])) & PROB_MASK)
+            as usize;
         ra >>= nb2;
         ba += nb2;
 
         let e3 = lut[s3];
-        o[3] = e3.sym as u8;
-        let mn3 = e3.mask_nb;
-        let nb3 = mn3 >> TANS8_NB_SHIFT;
-        s3 = ((e3.base as u32 + ((ra as u32) & mn3)) & PROB_MASK) as usize;
+        o[3] = (e3 >> TANS8_SYM_SHIFT) as u8;
+        let nb3 = (e3 >> TANS8_NB_SHIFT) & 15;
+        s3 = (((e3 & PROB_MASK) + ((ra as u32) & TANS_BIT_MASK[nb3 as usize])) & PROB_MASK)
+            as usize;
         ba += nb3;
         wa = &wa[(ba >> 3) as usize..];
         ba &= 7;
 
         let mut rb = u64::from_le_bytes(*wb8) >> bb;
         let e4 = lut[s4];
-        o[4] = e4.sym as u8;
-        let mn4 = e4.mask_nb;
-        let nb4 = mn4 >> TANS8_NB_SHIFT;
-        s4 = ((e4.base as u32 + ((rb as u32) & mn4)) & PROB_MASK) as usize;
+        o[4] = (e4 >> TANS8_SYM_SHIFT) as u8;
+        let nb4 = (e4 >> TANS8_NB_SHIFT) & 15;
+        s4 = (((e4 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb4 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb4;
         bb += nb4;
 
         let e5 = lut[s5];
-        o[5] = e5.sym as u8;
-        let mn5 = e5.mask_nb;
-        let nb5 = mn5 >> TANS8_NB_SHIFT;
-        s5 = ((e5.base as u32 + ((rb as u32) & mn5)) & PROB_MASK) as usize;
+        o[5] = (e5 >> TANS8_SYM_SHIFT) as u8;
+        let nb5 = (e5 >> TANS8_NB_SHIFT) & 15;
+        s5 = (((e5 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb5 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb5;
         bb += nb5;
 
         let e6 = lut[s6];
-        o[6] = e6.sym as u8;
-        let mn6 = e6.mask_nb;
-        let nb6 = mn6 >> TANS8_NB_SHIFT;
-        s6 = ((e6.base as u32 + ((rb as u32) & mn6)) & PROB_MASK) as usize;
+        o[6] = (e6 >> TANS8_SYM_SHIFT) as u8;
+        let nb6 = (e6 >> TANS8_NB_SHIFT) & 15;
+        s6 = (((e6 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb6 as usize])) & PROB_MASK)
+            as usize;
         rb >>= nb6;
         bb += nb6;
 
         let e7 = lut[s7];
-        o[7] = e7.sym as u8;
-        let mn7 = e7.mask_nb;
-        let nb7 = mn7 >> TANS8_NB_SHIFT;
-        s7 = ((e7.base as u32 + ((rb as u32) & mn7)) & PROB_MASK) as usize;
+        o[7] = (e7 >> TANS8_SYM_SHIFT) as u8;
+        let nb7 = (e7 >> TANS8_NB_SHIFT) & 15;
+        s7 = (((e7 & PROB_MASK) + ((rb as u32) & TANS_BIT_MASK[nb7 as usize])) & PROB_MASK)
+            as usize;
         bb += nb7;
         wb = &wb[(bb >> 3) as usize..];
         bb &= 7;
@@ -2664,16 +3432,16 @@ fn decode_tans8_octets_bytes(
     for o in iter {
         for (l, slot) in o[0..4].iter_mut().enumerate() {
             let e = lut[(states[l] & PROB_MASK) as usize];
-            *slot = e.sym as u8;
-            let b = tans_read_bits_checked(sa, &mut cur_wpa, &mut ba, e.mask_nb >> TANS8_NB_SHIFT)?;
-            states[l] = (e.base as u32 + b) & PROB_MASK;
+            *slot = (e >> TANS8_SYM_SHIFT) as u8;
+            let b = tans_read_bits_checked(sa, &mut cur_wpa, &mut ba, (e >> TANS8_NB_SHIFT) & 15)?;
+            states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
         }
         for (idx, slot) in o[4..8].iter_mut().enumerate() {
             let l = idx + 4;
             let e = lut[(states[l] & PROB_MASK) as usize];
-            *slot = e.sym as u8;
-            let b = tans_read_bits_checked(sb, &mut cur_wpb, &mut bb, e.mask_nb >> TANS8_NB_SHIFT)?;
-            states[l] = (e.base as u32 + b) & PROB_MASK;
+            *slot = (e >> TANS8_SYM_SHIFT) as u8;
+            let b = tans_read_bits_checked(sb, &mut cur_wpb, &mut bb, (e >> TANS8_NB_SHIFT) & 15)?;
+            states[l] = ((e & PROB_MASK) + b) & PROB_MASK;
         }
     }
 
@@ -2685,19 +3453,10 @@ fn decode_tans8_octets_bytes(
     Ok(())
 }
 
-#[inline]
-fn alloc_tans8_lut() -> Box<[Tans8LutEntry; PROB_SCALE as usize]> {
-    vec![Tans8LutEntry::ZERO; PROB_SCALE as usize]
-        .into_boxed_slice()
-        .try_into()
-        .ok()
-        .unwrap()
-}
-
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn tans8_step_checked_i32(
-    lut: &[Tans8LutEntry; PROB_SCALE as usize],
+    lut: &[u32; PROB_SCALE as usize],
     sa: &[u8],
     sb: &[u8],
     st: &mut [u32; 8],
@@ -2709,20 +3468,21 @@ fn tans8_step_checked_i32(
     br: &mut BitReader<'_>,
 ) -> Result<i32, DepthError> {
     let e = lut[(st[lane] & PROB_MASK) as usize];
-    let nb = (e.mask_nb >> TANS8_NB_SHIFT) & 15;
+    let nb = (e >> TANS8_NB_SHIFT) & 15;
     let b = if lane < 4 {
         tans_read_bits_checked(sa, wpa, boa, nb)?
     } else {
         tans_read_bits_checked(sb, wpb, bob, nb)?
     };
-    st[lane] = (e.base as u32 + b) & PROB_MASK;
-    if (e.mask_nb >> TANS8_SLOW_SHIFT) != 0 {
-        let sym = e.sym as usize;
+    st[lane] = ((e & PROB_MASK) + b) & PROB_MASK;
+    let sym_i32 = ((e >> TANS8_SYM_SHIFT) as i8) as i32;
+    if sym_i32 >= 64 {
+        let sym = sym_i32 as usize;
         Ok(zigzag_decode_u32(
             CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?,
         ))
     } else {
-        Ok(e.sym as i32)
+        Ok(sym_i32)
     }
 }
 
@@ -2751,7 +3511,7 @@ enum RansDecKind<'a> {
         br: BitReader<'a>,
     },
     Tans8 {
-        lut: Box<[Tans8LutEntry; PROB_SCALE as usize]>,
+        lut: &'a [u32; PROB_SCALE as usize],
         stream_a: &'a [u8],
         stream_b: &'a [u8],
         wpa: usize,
@@ -2820,7 +3580,6 @@ impl<'a> RansResidualDecoder<'a> {
         }
 
         if mode == MODE_TANS8 {
-            let mut lut = alloc_tans8_lut();
             let Tans8Header {
                 pad_a,
                 pad_b,
@@ -2828,7 +3587,7 @@ impl<'a> RansResidualDecoder<'a> {
                 stream_b_len,
                 extra_len,
                 st,
-            } = parse_tans8_header::<RESIDUAL_ALPHABET, true>(input, &mut pos, &mut lut)?;
+            } = parse_tans8_header::<RESIDUAL_ALPHABET, true>(input, &mut pos, lut_storage)?;
             let stream_a_end = pos
                 .checked_add(stream_a_len)
                 .ok_or(DepthError::CorruptStream("tANS8 stream length overflow"))?;
@@ -2865,7 +3624,7 @@ impl<'a> RansResidualDecoder<'a> {
             }
             return Ok(Self {
                 kind: RansDecKind::Tans8 {
-                    lut,
+                    lut: lut_storage,
                     stream_a,
                     stream_b,
                     wpa: 0,
@@ -3060,23 +3819,24 @@ impl<'a> RansResidualDecoder<'a> {
                 lane,
                 br,
             } => {
-                let lut_ref: &[Tans8LutEntry; PROB_SCALE as usize] = lut;
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
                 let sa: &[u8] = stream_a;
                 let sb: &[u8] = stream_b;
                 for slot in &mut dst[..take] {
                     let e = lut_ref[(st[*lane] & PROB_MASK) as usize];
-                    let nb = (e.mask_nb >> TANS8_NB_SHIFT) & 15;
+                    let nb = (e >> TANS8_NB_SHIFT) & 15;
                     let b = if *lane < 4 {
                         tans_read_bits_checked(sa, wpa, boa, nb)?
                     } else {
                         tans_read_bits_checked(sb, wpb, bob, nb)?
                     };
-                    st[*lane] = (e.base as u32 + b) & PROB_MASK;
-                    *slot = if (e.mask_nb >> TANS8_SLOW_SHIFT) != 0 {
-                        let sym = e.sym as usize;
+                    st[*lane] = ((e & PROB_MASK) + b) & PROB_MASK;
+                    let sym_i32 = ((e >> TANS8_SYM_SHIFT) as i8) as i32;
+                    *slot = if sym_i32 >= 64 {
+                        let sym = sym_i32 as usize;
                         CLASS_BASE[sym] + br.read_bits(CLASS_EXTRA_BITS[sym])?
                     } else {
-                        zigzag_encode_i32(e.sym as i32)
+                        zigzag_encode_i32(sym_i32)
                     };
                     *lane = (*lane + 1) & 7;
                 }
@@ -3203,7 +3963,7 @@ impl<'a> RansResidualDecoder<'a> {
                 lane,
                 br,
             } => {
-                let lut_ref: &[Tans8LutEntry; PROB_SCALE as usize] = lut;
+                let lut_ref: &[u32; PROB_SCALE as usize] = lut;
                 let sa: &[u8] = stream_a;
                 let sb: &[u8] = stream_b;
                 let out = &mut dst[..take];
@@ -3217,73 +3977,257 @@ impl<'a> RansResidualDecoder<'a> {
                     *lane = (*lane + 1) & 7;
                 }
 
-                // Hot path 1: 1024-symbol zero-bounds-check blocks (exact match for STREAM_CHUNK = 1024).
-                while take - off >= 1024 && sa.len() - *wpa >= 1032 && sb.len() - *wpb >= 1032 {
-                    let sa_blk: &[u8; 1032] = sa[*wpa..*wpa + 1032].try_into().unwrap();
-                    let sb_blk: &[u8; 1032] = sb[*wpb..*wpb + 1032].try_into().unwrap();
-                    let sub: &mut [i32; 1024] = (&mut out[off..off + 1024]).try_into().unwrap();
-                    let mut cur = Tans8Cursor {
-                        st: *st,
-                        bpa: (*boa & 7) as usize,
-                        bpb: (*bob & 7) as usize,
-                    };
-                    decode_tans8_block_1024(lut_ref, sa_blk, sb_blk, &mut cur, sub);
-                    let had_slow = ((cur.bpa | cur.bpb) >> 13) != 0;
-                    let ba = cur.bpa & TANS8_BP_MASK;
-                    let bb = cur.bpb & TANS8_BP_MASK;
-                    *st = cur.st;
-                    *wpa += ba >> 3;
-                    *boa = (ba & 7) as u32;
-                    *wpb += bb >> 3;
-                    *bob = (bb & 7) as u32;
-                    if had_slow {
-                        fix_slow_slice_i32(sub, br)?;
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+                let use_bmi2 = bmi2_x86::has_bmi2();
+
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+                if use_bmi2 {
+                    // Hot path 1 (BMI2): full 1024-symbol blocks (exact STREAM_CHUNK match, 712-byte
+                    // stream window, zero bit-offset mask, 8 KiB byte-aligned LUT).
+                    while take - off >= 1024 && sa.len() - *wpa >= 712 && sb.len() - *wpb >= 712 {
+                        let sa_blk: &[u8; 712] = sa[*wpa..*wpa + 712].try_into().unwrap();
+                        let sb_blk: &[u8; 712] = sb[*wpb..*wpb + 712].try_into().unwrap();
+                        let sub: &mut [i32; 1024] = (&mut out[off..off + 1024]).try_into().unwrap();
+                        let mut cur = Tans8Cursor {
+                            st: *st,
+                            bpa: (*boa & 7) as usize,
+                            bpb: (*bob & 7) as usize,
+                        };
+                        // SAFETY: `has_bmi2()` confirmed BMI2 support; `lut_ref` was constructed by
+                        // `parse_tans8_header` (every `nb <= 11`, every `base + bzhi(r, nb) < 2048`),
+                        // and `7 + 508 * 11 = 5595` bits => max byte offset `699 + 8 <= 707 < 712`.
+                        let had_slow = unsafe {
+                            bmi2_x86::decode_tans8_block_1024_bmi2(
+                                lut_ref, sa_blk, sb_blk, &mut cur, sub,
+                            )
+                        };
+                        *st = cur.st;
+                        *wpa += cur.bpa >> 3;
+                        *boa = (cur.bpa & 7) as u32;
+                        *wpb += cur.bpb >> 3;
+                        *bob = (cur.bpb & 7) as u32;
+                        if had_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 1024;
                     }
-                    off += 1024;
+
+                    // Hot path 2 (BMI2): 256-symbol blocks (`184`-byte stream window).
+                    while take - off >= 256 && sa.len() - *wpa >= 184 && sb.len() - *wpb >= 184 {
+                        let sa_blk: &[u8; 184] = sa[*wpa..*wpa + 184].try_into().unwrap();
+                        let sb_blk: &[u8; 184] = sb[*wpb..*wpb + 184].try_into().unwrap();
+                        let sub: &mut [i32; 256] = (&mut out[off..off + 256]).try_into().unwrap();
+                        let mut cur = Tans8Cursor {
+                            st: *st,
+                            bpa: (*boa & 7) as usize,
+                            bpb: (*bob & 7) as usize,
+                        };
+                        // SAFETY: `has_bmi2()` confirmed BMI2 support; `7 + 124 * 11 = 1371` bits =>
+                        // max byte offset `171 + 8 <= 179 < 184`.
+                        let had_slow = unsafe {
+                            bmi2_x86::decode_tans8_block_256_bmi2(
+                                lut_ref, sa_blk, sb_blk, &mut cur, sub,
+                            )
+                        };
+                        *st = cur.st;
+                        *wpa += cur.bpa >> 3;
+                        *boa = (cur.bpa & 7) as u32;
+                        *wpb += cur.bpb >> 3;
+                        *bob = (cur.bpb & 7) as u32;
+                        if had_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 256;
+                    }
+
+                    // Hot path 3 (BMI2): variable 8-symbol loop down to `< 8` bytes remaining.
+                    if take - off >= 8 {
+                        // SAFETY: `has_bmi2()` confirmed BMI2 support; `first_chunk::<8>()` ensures `ba >> 3 <= 6 < 8`.
+                        let (done, had_slow) = unsafe {
+                            bmi2_x86::decode_tans8_var_i32_bmi2(
+                                lut_ref,
+                                sa,
+                                sb,
+                                st,
+                                wpa,
+                                wpb,
+                                boa,
+                                bob,
+                                &mut out[off..],
+                            )
+                        };
+                        if had_slow {
+                            fix_slow_slice_i32(&mut out[off..off + done], br)?;
+                        }
+                        off += done;
+                    }
+                } else {
+                    while take - off >= 512 && sa.len() - *wpa >= 520 && sb.len() - *wpb >= 520 {
+                        let sa_blk: &[u8; 520] = sa[*wpa..*wpa + 520].try_into().unwrap();
+                        let sb_blk: &[u8; 520] = sb[*wpb..*wpb + 520].try_into().unwrap();
+                        let sub: &mut [i32; 512] = (&mut out[off..off + 512]).try_into().unwrap();
+                        let mut sta = [st[0], st[1], st[2], st[3]];
+                        let mut stb = [st[4], st[5], st[6], st[7]];
+                        let (ba, sa_slow) = decode_tans8_half_512_scalar::<0>(
+                            lut_ref,
+                            sa_blk,
+                            &mut sta,
+                            (*boa & 7) as usize,
+                            sub,
+                        );
+                        let (bb, sb_slow) = decode_tans8_half_512_scalar::<4>(
+                            lut_ref,
+                            sb_blk,
+                            &mut stb,
+                            (*bob & 7) as usize,
+                            sub,
+                        );
+                        *st = [
+                            sta[0], sta[1], sta[2], sta[3], stb[0], stb[1], stb[2], stb[3],
+                        ];
+                        *wpa += ba >> 3;
+                        *boa = (ba & 7) as u32;
+                        *wpb += bb >> 3;
+                        *bob = (bb & 7) as u32;
+                        if sa_slow || sb_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 512;
+                    }
+                    while take - off >= 256 && sa.len() - *wpa >= 264 && sb.len() - *wpb >= 264 {
+                        let sa_blk: &[u8; 264] = sa[*wpa..*wpa + 264].try_into().unwrap();
+                        let sb_blk: &[u8; 264] = sb[*wpb..*wpb + 264].try_into().unwrap();
+                        let sub: &mut [i32; 256] = (&mut out[off..off + 256]).try_into().unwrap();
+                        let mut sta = [st[0], st[1], st[2], st[3]];
+                        let mut stb = [st[4], st[5], st[6], st[7]];
+                        let (ba, sa_slow) = decode_tans8_half_256_scalar::<0>(
+                            lut_ref,
+                            sa_blk,
+                            &mut sta,
+                            (*boa & 7) as usize,
+                            sub,
+                        );
+                        let (bb, sb_slow) = decode_tans8_half_256_scalar::<4>(
+                            lut_ref,
+                            sb_blk,
+                            &mut stb,
+                            (*bob & 7) as usize,
+                            sub,
+                        );
+                        *st = [
+                            sta[0], sta[1], sta[2], sta[3], stb[0], stb[1], stb[2], stb[3],
+                        ];
+                        *wpa += ba >> 3;
+                        *boa = (ba & 7) as u32;
+                        *wpb += bb >> 3;
+                        *bob = (bb & 7) as u32;
+                        if sa_slow || sb_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 256;
+                    }
+                    if take - off >= 8 {
+                        let (done, had_slow) = decode_tans8_var_i32_scalar(
+                            lut_ref,
+                            sa,
+                            sb,
+                            st,
+                            wpa,
+                            wpb,
+                            boa,
+                            bob,
+                            &mut out[off..],
+                        );
+                        if had_slow {
+                            fix_slow_slice_i32(&mut out[off..off + done], br)?;
+                        }
+                        off += done;
+                    }
                 }
 
-                // Hot path 2: 256-symbol zero-bounds-check blocks (medium chunks + near-end).
-                while take - off >= 256 && sa.len() - *wpa >= 264 && sb.len() - *wpb >= 264 {
-                    let sa_blk: &[u8; 264] = sa[*wpa..*wpa + 264].try_into().unwrap();
-                    let sb_blk: &[u8; 264] = sb[*wpb..*wpb + 264].try_into().unwrap();
-                    let sub: &mut [i32; 256] = (&mut out[off..off + 256]).try_into().unwrap();
-                    let mut cur = Tans8Cursor {
-                        st: *st,
-                        bpa: (*boa & 7) as usize,
-                        bpb: (*bob & 7) as usize,
-                    };
-                    decode_tans8_block_256(lut_ref, sa_blk, sb_blk, &mut cur, sub);
-                    let had_slow = ((cur.bpa | cur.bpb) >> 13) != 0;
-                    let ba = cur.bpa & TANS8_BP_MASK;
-                    let bb = cur.bpb & TANS8_BP_MASK;
-                    *st = cur.st;
-                    *wpa += ba >> 3;
-                    *boa = (ba & 7) as u32;
-                    *wpb += bb >> 3;
-                    *bob = (bb & 7) as u32;
-                    if had_slow {
-                        fix_slow_slice_i32(sub, br)?;
+                #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+                {
+                    while take - off >= 512 && sa.len() - *wpa >= 520 && sb.len() - *wpb >= 520 {
+                        let sa_blk: &[u8; 520] = sa[*wpa..*wpa + 520].try_into().unwrap();
+                        let sb_blk: &[u8; 520] = sb[*wpb..*wpb + 520].try_into().unwrap();
+                        let sub: &mut [i32; 512] = (&mut out[off..off + 512]).try_into().unwrap();
+                        let mut sta = [st[0], st[1], st[2], st[3]];
+                        let mut stb = [st[4], st[5], st[6], st[7]];
+                        let (ba, sa_slow) = decode_tans8_half_512_scalar::<0>(
+                            lut_ref,
+                            sa_blk,
+                            &mut sta,
+                            (*boa & 7) as usize,
+                            sub,
+                        );
+                        let (bb, sb_slow) = decode_tans8_half_512_scalar::<4>(
+                            lut_ref,
+                            sb_blk,
+                            &mut stb,
+                            (*bob & 7) as usize,
+                            sub,
+                        );
+                        *st = [
+                            sta[0], sta[1], sta[2], sta[3], stb[0], stb[1], stb[2], stb[3],
+                        ];
+                        *wpa += ba >> 3;
+                        *boa = (ba & 7) as u32;
+                        *wpb += bb >> 3;
+                        *bob = (bb & 7) as u32;
+                        if sa_slow || sb_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 512;
                     }
-                    off += 256;
-                }
-
-                // Hot path 3: variable 8-symbol loop down to `< 8` bytes remaining in either stream.
-                if take - off >= 8 {
-                    let (done, had_slow) = decode_tans8_var_i32(
-                        lut_ref,
-                        sa,
-                        sb,
-                        st,
-                        wpa,
-                        wpb,
-                        boa,
-                        bob,
-                        &mut out[off..],
-                    );
-                    if had_slow {
-                        fix_slow_slice_i32(&mut out[off..off + done], br)?;
+                    while take - off >= 256 && sa.len() - *wpa >= 264 && sb.len() - *wpb >= 264 {
+                        let sa_blk: &[u8; 264] = sa[*wpa..*wpa + 264].try_into().unwrap();
+                        let sb_blk: &[u8; 264] = sb[*wpb..*wpb + 264].try_into().unwrap();
+                        let sub: &mut [i32; 256] = (&mut out[off..off + 256]).try_into().unwrap();
+                        let mut sta = [st[0], st[1], st[2], st[3]];
+                        let mut stb = [st[4], st[5], st[6], st[7]];
+                        let (ba, sa_slow) = decode_tans8_half_256_scalar::<0>(
+                            lut_ref,
+                            sa_blk,
+                            &mut sta,
+                            (*boa & 7) as usize,
+                            sub,
+                        );
+                        let (bb, sb_slow) = decode_tans8_half_256_scalar::<4>(
+                            lut_ref,
+                            sb_blk,
+                            &mut stb,
+                            (*bob & 7) as usize,
+                            sub,
+                        );
+                        *st = [
+                            sta[0], sta[1], sta[2], sta[3], stb[0], stb[1], stb[2], stb[3],
+                        ];
+                        *wpa += ba >> 3;
+                        *boa = (ba & 7) as u32;
+                        *wpb += bb >> 3;
+                        *bob = (bb & 7) as u32;
+                        if sa_slow || sb_slow {
+                            fix_slow_slice_i32(sub, br)?;
+                        }
+                        off += 256;
                     }
-                    off += done;
+                    if take - off >= 8 {
+                        let (done, had_slow) = decode_tans8_var_i32_scalar(
+                            lut_ref,
+                            sa,
+                            sb,
+                            st,
+                            wpa,
+                            wpb,
+                            boa,
+                            bob,
+                            &mut out[off..],
+                        );
+                        if had_slow {
+                            fix_slow_slice_i32(&mut out[off..off + done], br)?;
+                        }
+                        off += done;
+                    }
                 }
 
                 // Checked tail (final `< 8` bytes or trailing `< 8` symbols).
@@ -3451,7 +4395,7 @@ pub(crate) fn decode_rans_bytes(
     }
 
     if mode == MODE_TANS8 {
-        let mut lut = alloc_tans8_lut();
+        let mut lut = [0u32; PROB_SCALE as usize];
         let Tans8Header {
             pad_a,
             pad_b,
@@ -3505,7 +4449,24 @@ pub(crate) fn decode_rans_bytes(
         let full_len = count & !7;
         let (octets_dst, tail_dst) = out[..count].split_at_mut(full_len);
         if !octets_dst.is_empty() {
-            decode_tans8_octets_bytes(
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            if bmi2_x86::has_bmi2() {
+                // SAFETY: `has_bmi2()` confirmed BMI2 support; `lut` was constructed by
+                // `parse_tans8_header`, and `first_chunk::<8>()` guarantees `adv <= 6 < 8`.
+                unsafe {
+                    bmi2_x86::decode_tans8_octets_bytes_bmi2(
+                        &lut, stream_a, stream_b, &mut st, &mut wpa, &mut wpb, &mut boa, &mut bob,
+                        octets_dst,
+                    )?;
+                }
+            } else {
+                decode_tans8_octets_bytes_scalar(
+                    &lut, stream_a, stream_b, &mut st, &mut wpa, &mut wpb, &mut boa, &mut bob,
+                    octets_dst,
+                )?;
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+            decode_tans8_octets_bytes_scalar(
                 &lut, stream_a, stream_b, &mut st, &mut wpa, &mut wpb, &mut boa, &mut bob,
                 octets_dst,
             )?;
@@ -3513,14 +4474,14 @@ pub(crate) fn decode_rans_bytes(
 
         for (lane, slot) in tail_dst.iter_mut().enumerate() {
             let e = lut[(st[lane] & PROB_MASK) as usize];
-            let nb = e.mask_nb >> TANS8_NB_SHIFT;
+            let nb = (e >> TANS8_NB_SHIFT) & 15;
             let b = if lane < 4 {
                 tans_read_bits_checked(stream_a, &mut wpa, &mut boa, nb)?
             } else {
                 tans_read_bits_checked(stream_b, &mut wpb, &mut bob, nb)?
             };
-            st[lane] = (e.base as u32 + b) & PROB_MASK;
-            *slot = e.sym as u8;
+            st[lane] = ((e & PROB_MASK) + b) & PROB_MASK;
+            *slot = (e >> TANS8_SYM_SHIFT) as u8;
         }
 
         if wpa != stream_a.len() || boa != 0 || wpb != stream_b.len() || bob != 0 {
@@ -4428,5 +5389,374 @@ mod tests {
         let mut bad_btrail = enc_b.clone();
         bad_btrail.push(0x99);
         assert!(decode_rans_bytes(&bad_btrail, bdata.len(), &mut out_b).is_err());
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn tans8_bmi2_matches_scalar_bit_identically() {
+        if !bmi2_x86::has_bmi2() {
+            return;
+        }
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        // Build mixed fast + slow residual streams covering 1024-block, 256-block, var, and tail.
+        for &(name, len, slow_pct) in &[
+            ("all_fast_2300", 2300usize, 0u32),
+            ("mixed_rgbd_2573", 2573, 5),
+            ("heavy_slow_1541", 1541, 45),
+            ("all_slow_1300", 1300, 100),
+        ] {
+            let mut seed = 0xB120_C0DEu64 ^ (len as u64) ^ ((slow_pct as u64) << 24);
+            let mut zz = Vec::with_capacity(len);
+            for _ in 0..len {
+                let r = next_u32(&mut seed) % 100;
+                if r < slow_pct {
+                    zz.push(64 + (next_u32(&mut seed) % 6000));
+                } else {
+                    zz.push(next_u32(&mut seed) % 12);
+                }
+            }
+
+            // 1. Verify classify_residuals_sse2 matches scalar classification + histogram.
+            let mut c_simd = [0u32; RESIDUAL_ALPHABET];
+            let mut extra_simd = Vec::new();
+            let syms_simd =
+                unsafe { bmi2_x86::classify_residuals_sse2(&zz, &mut c_simd, &mut extra_simd) };
+
+            let mut c_ref = [0u32; RESIDUAL_ALPHABET];
+            let mut extra_ref = Vec::new();
+            let mut syms_ref = vec![0u8; len];
+            let mut bb = 0u64;
+            let mut bc = 0u32;
+            classify_slow_quad(&zz, &mut syms_ref, &mut c_ref, &mut bb, &mut bc, &mut extra_ref);
+            if bc > 0 {
+                extra_ref.push((bb & 0xFF) as u8);
+            }
+            assert_eq!(syms_simd, syms_ref, "{name}: syms mismatch");
+            assert_eq!(c_simd, c_ref, "{name}: histogram mismatch");
+            assert_eq!(extra_simd, extra_ref, "{name}: extra_bytes mismatch");
+
+            // 2. Verify BMI2 backwards-LE encoder matches scalar encode_tans8_half + extend_reversed byte-for-byte.
+            let mut enc_bmi2 = Vec::new();
+            encode_syms_tans8_with_counts::<RESIDUAL_ALPHABET>(
+                &syms_ref,
+                &c_ref,
+                &extra_ref,
+                &mut enc_bmi2,
+            );
+            assert_eq!(enc_bmi2[0], MODE_TANS8, "{name}: expected MODE_TANS8");
+
+            // Re-encode with the scalar half-stream encoder and verify exact byte-for-byte match.
+            let mut freqs = [0u16; RESIDUAL_ALPHABET];
+            let (present, const_sym) = normalize_freqs(&c_ref, syms_ref.len() as u64, &mut freqs);
+            assert!(const_sym.is_none());
+            let mut table_symbol = [0u8; PROB_SCALE as usize];
+            let mut table = [Tans8EncSym::ZERO; 256];
+            let mut sym_pos = [0u16; 256];
+            let mut pos = 0usize;
+            let mut cum = 0usize;
+            for (s, &freq) in freqs.iter().enumerate() {
+                let f = freq as usize;
+                if f == 0 {
+                    continue;
+                }
+                let k = 31 - (f as u32).leading_zeros();
+                let hi_bits = PROB_BITS - k;
+                let split = ((f as u32) << hi_bits) - PROB_SCALE;
+                table[s] = Tans8EncSym {
+                    delta_nb_bits: (((hi_bits << 12) - split) - PROB_SCALE) as u16,
+                    delta_find: (cum as i32 - f as i32) as i16,
+                };
+                sym_pos[s] = cum as u16;
+                for _ in 0..f {
+                    table_symbol[pos] = s as u8;
+                    pos = (pos + TANS_STEP) & PROB_MASK_USIZE;
+                }
+                cum += f;
+            }
+            let mut state_table_biased = [0u16; PROB_SCALE as usize];
+            for (u, &sym_u8) in table_symbol.iter().enumerate() {
+                let s = sym_u8 as usize;
+                let idx = sym_pos[s] as usize;
+                sym_pos[s] = (idx + 1) as u16;
+                state_table_biased[idx & PROB_MASK_USIZE] = (u + PROB_SCALE as usize) as u16;
+            }
+            let mut sta = [PROB_SCALE; 4];
+            let mut stb = [PROB_SCALE; 4];
+            let mut acc_a = 0u64;
+            let mut ab_a = 0u32;
+            let mut acc_b = 0u64;
+            let mut ab_b = 0u32;
+            let mut rev_a = Vec::new();
+            let mut rev_b = Vec::new();
+            let full_len = syms_ref.len() & !7;
+            let mut tail_i = syms_ref.len();
+            while tail_i > full_len {
+                tail_i -= 1;
+                let lane = tail_i & 7;
+                let e = table[syms_ref[tail_i] as usize];
+                if lane < 4 {
+                    let s = sta[lane];
+                    let nb = (s + e.delta_nb_bits as u32) >> 12;
+                    let q = s >> nb;
+                    acc_a = (acc_a << nb) | ((s ^ (q << nb)) as u64);
+                    ab_a += nb;
+                    while ab_a >= 8 {
+                        ab_a -= 8;
+                        rev_a.push((acc_a >> ab_a) as u8);
+                    }
+                    sta[lane] = state_table_biased
+                        [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                        as u32;
+                } else {
+                    let s = stb[lane - 4];
+                    let nb = (s + e.delta_nb_bits as u32) >> 12;
+                    let q = s >> nb;
+                    acc_b = (acc_b << nb) | ((s ^ (q << nb)) as u64);
+                    ab_b += nb;
+                    while ab_b >= 8 {
+                        ab_b -= 8;
+                        rev_b.push((acc_b >> ab_b) as u8);
+                    }
+                    stb[lane - 4] = state_table_biased
+                        [(q.wrapping_add(e.delta_find as i32 as u32) & PROB_MASK) as usize]
+                        as u32;
+                }
+            }
+            let mut buf_a = [0u8; 1032];
+            let mut buf_b = [0u8; 1032];
+            for block in syms_ref[..full_len].rchunks(1024) {
+                let nb = encode_tans8_half::<4>(
+                    &table,
+                    &state_table_biased,
+                    block,
+                    &mut stb,
+                    &mut acc_b,
+                    &mut ab_b,
+                    &mut buf_b,
+                );
+                let na = encode_tans8_half::<0>(
+                    &table,
+                    &state_table_biased,
+                    block,
+                    &mut sta,
+                    &mut acc_a,
+                    &mut ab_a,
+                    &mut buf_a,
+                );
+                rev_b.extend_from_slice(&buf_b[..nb]);
+                rev_a.extend_from_slice(&buf_a[..na]);
+            }
+            let pad_a = if ab_a > 0 {
+                let pad = 8 - ab_a;
+                rev_a.push(((acc_a & ((1u64 << ab_a) - 1)) << pad) as u8);
+                pad
+            } else {
+                0
+            };
+            let pad_b = if ab_b > 0 {
+                let pad = 8 - ab_b;
+                rev_b.push(((acc_b & ((1u64 << ab_b) - 1)) << pad) as u8);
+                pad
+            } else {
+                0
+            };
+            let mut enc_scalar = Vec::new();
+            enc_scalar.push(MODE_TANS8);
+            enc_scalar.push((present - 1) as u8);
+            enc_scalar.push((pad_a as u8) | ((pad_b as u8) << 4));
+            for (s, &f) in freqs.iter().enumerate() {
+                if f > 0 {
+                    enc_scalar.push(s as u8);
+                    write_freq_varint(&mut enc_scalar, f - 1);
+                }
+            }
+            enc_scalar.extend_from_slice(&(rev_a.len() as u32).to_le_bytes());
+            enc_scalar.extend_from_slice(&(rev_b.len() as u32).to_le_bytes());
+            enc_scalar.extend_from_slice(&(extra_ref.len() as u32).to_le_bytes());
+            for lane_state in sta {
+                enc_scalar.extend_from_slice(&((lane_state - PROB_SCALE) as u16).to_le_bytes());
+            }
+            for lane_state in stb {
+                enc_scalar.extend_from_slice(&((lane_state - PROB_SCALE) as u16).to_le_bytes());
+            }
+            extend_reversed(&mut enc_scalar, &rev_a);
+            extend_reversed(&mut enc_scalar, &rev_b);
+            enc_scalar.extend_from_slice(&extra_ref);
+            assert_eq!(
+                enc_bmi2, enc_scalar,
+                "{name}: BMI2 and scalar MODE_TANS8 encoded streams differ"
+            );
+
+            // 3. Verify BMI2 decode kernels match scalar kernels bit-identically.
+            let mut lut = [0u32; PROB_SCALE as usize];
+            let mut hdr_pos = 1usize;
+            let hdr =
+                parse_tans8_header::<RESIDUAL_ALPHABET, true>(&enc_bmi2, &mut hdr_pos, &mut lut)
+                    .unwrap();
+            let sa = &enc_bmi2[hdr_pos..hdr_pos + hdr.stream_a_len];
+            let sb =
+                &enc_bmi2[hdr_pos + hdr.stream_a_len..hdr_pos + hdr.stream_a_len + hdr.stream_b_len];
+            let extra = &enc_bmi2[hdr_pos + hdr.stream_a_len + hdr.stream_b_len..];
+
+            // Decode full stream via BMI2 path (RansResidualDecoder).
+            let mut out_bmi2 = vec![0i32; len];
+            {
+                let mut lut_d = [0u32; RANS_LUT_LEN];
+                let mut dec = RansResidualDecoder::new(&enc_bmi2, len, &mut lut_d).unwrap();
+                let n = dec.decode_chunk_i32(&mut out_bmi2).unwrap();
+                assert_eq!(n, len);
+                dec.finish().unwrap();
+            }
+
+            // Decode full stream via explicit scalar kernels (512 + 256 + var + checked tail).
+            let mut out_scalar = vec![0i32; len];
+            let mut st_s = hdr.st;
+            let mut wpa = 0usize;
+            let mut wpb = 0usize;
+            let mut boa = hdr.pad_a;
+            let mut bob = hdr.pad_b;
+            let mut br = BitReader::new(extra);
+            let mut off = 0usize;
+            while len - off >= 512 && sa.len() - wpa >= 520 && sb.len() - wpb >= 520 {
+                let sa_blk: &[u8; 520] = sa[wpa..wpa + 520].try_into().unwrap();
+                let sb_blk: &[u8; 520] = sb[wpb..wpb + 520].try_into().unwrap();
+                let sub: &mut [i32; 512] = (&mut out_scalar[off..off + 512]).try_into().unwrap();
+                let mut sta_d = [st_s[0], st_s[1], st_s[2], st_s[3]];
+                let mut stb_d = [st_s[4], st_s[5], st_s[6], st_s[7]];
+                let (ba, sa_slow) =
+                    decode_tans8_half_512_scalar::<0>(&lut, sa_blk, &mut sta_d, boa as usize, sub);
+                let (bb, sb_slow) =
+                    decode_tans8_half_512_scalar::<4>(&lut, sb_blk, &mut stb_d, bob as usize, sub);
+                st_s = [
+                    sta_d[0], sta_d[1], sta_d[2], sta_d[3], stb_d[0], stb_d[1], stb_d[2], stb_d[3],
+                ];
+                wpa += ba >> 3;
+                boa = (ba & 7) as u32;
+                wpb += bb >> 3;
+                bob = (bb & 7) as u32;
+                if sa_slow || sb_slow {
+                    fix_slow_slice_i32(sub, &mut br).unwrap();
+                }
+                off += 512;
+            }
+            while len - off >= 256 && sa.len() - wpa >= 264 && sb.len() - wpb >= 264 {
+                let sa_blk: &[u8; 264] = sa[wpa..wpa + 264].try_into().unwrap();
+                let sb_blk: &[u8; 264] = sb[wpb..wpb + 264].try_into().unwrap();
+                let sub: &mut [i32; 256] = (&mut out_scalar[off..off + 256]).try_into().unwrap();
+                let mut sta_d = [st_s[0], st_s[1], st_s[2], st_s[3]];
+                let mut stb_d = [st_s[4], st_s[5], st_s[6], st_s[7]];
+                let (ba, sa_slow) =
+                    decode_tans8_half_256_scalar::<0>(&lut, sa_blk, &mut sta_d, boa as usize, sub);
+                let (bb, sb_slow) =
+                    decode_tans8_half_256_scalar::<4>(&lut, sb_blk, &mut stb_d, bob as usize, sub);
+                st_s = [
+                    sta_d[0], sta_d[1], sta_d[2], sta_d[3], stb_d[0], stb_d[1], stb_d[2], stb_d[3],
+                ];
+                wpa += ba >> 3;
+                boa = (ba & 7) as u32;
+                wpb += bb >> 3;
+                bob = (bb & 7) as u32;
+                if sa_slow || sb_slow {
+                    fix_slow_slice_i32(sub, &mut br).unwrap();
+                }
+                off += 256;
+            }
+            if len - off >= 8 {
+                let (done, had_slow) = decode_tans8_var_i32_scalar(
+                    &lut,
+                    sa,
+                    sb,
+                    &mut st_s,
+                    &mut wpa,
+                    &mut wpb,
+                    &mut boa,
+                    &mut bob,
+                    &mut out_scalar[off..],
+                );
+                if had_slow {
+                    fix_slow_slice_i32(&mut out_scalar[off..off + done], &mut br).unwrap();
+                }
+                off += done;
+            }
+            let mut lane = 0usize;
+            while off < len {
+                out_scalar[off] = tans8_step_checked_i32(
+                    &lut, sa, sb, &mut st_s, &mut wpa, &mut wpb, &mut boa, &mut bob, lane, &mut br,
+                )
+                .unwrap();
+                off += 1;
+                lane = (lane + 1) & 7;
+            }
+            assert_eq!(st_s, [0; 8], "{name}: scalar final state mismatch");
+            assert_eq!(wpa, sa.len());
+            assert_eq!(wpb, sb.len());
+            assert_eq!(boa, 0);
+            assert_eq!(bob, 0);
+            br.finish().unwrap();
+            assert_eq!(
+                out_bmi2, out_scalar,
+                "{name}: BMI2 and scalar decoded residuals differ"
+            );
+            let expected_i32: Vec<i32> = zz.iter().map(|&v| zigzag_decode_u32(v)).collect();
+            assert_eq!(out_bmi2, expected_i32, "{name}: decoded != ground truth");
+        }
+
+        // 4. Verify BMI2 vs scalar byte decoder bit-identity.
+        let bdata: Vec<u8> = (0..1037).map(|i| ((i * 37 + (i >> 3)) & 0xFF) as u8).collect();
+        let mut enc_b = Vec::new();
+        encode_rans_bytes(&bdata, &mut enc_b);
+        assert_eq!(enc_b[0], MODE_TANS8);
+        let mut lut_b = [0u32; PROB_SCALE as usize];
+        let mut bpos = 1usize;
+        let bhdr =
+            parse_tans8_header::<BYTE_ALPHABET, false>(&enc_b, &mut bpos, &mut lut_b).unwrap();
+        let bsa = &enc_b[bpos..bpos + bhdr.stream_a_len];
+        let bsb = &enc_b[bpos + bhdr.stream_a_len..bpos + bhdr.stream_a_len + bhdr.stream_b_len];
+        let full_b = bdata.len() & !7;
+
+        let mut dst_bmi2 = vec![0u8; full_b];
+        let mut st_b = bhdr.st;
+        let (mut wpa_b, mut wpb_b, mut boa_b, mut bob_b) = (0usize, 0usize, bhdr.pad_a, bhdr.pad_b);
+        unsafe {
+            bmi2_x86::decode_tans8_octets_bytes_bmi2(
+                &lut_b,
+                bsa,
+                bsb,
+                &mut st_b,
+                &mut wpa_b,
+                &mut wpb_b,
+                &mut boa_b,
+                &mut bob_b,
+                &mut dst_bmi2,
+            )
+            .unwrap();
+        }
+
+        let mut dst_scalar = vec![0u8; full_b];
+        let mut st_bs = bhdr.st;
+        let (mut wpa_bs, mut wpb_bs, mut boa_bs, mut bob_bs) =
+            (0usize, 0usize, bhdr.pad_a, bhdr.pad_b);
+        decode_tans8_octets_bytes_scalar(
+            &lut_b,
+            bsa,
+            bsb,
+            &mut st_bs,
+            &mut wpa_bs,
+            &mut wpb_bs,
+            &mut boa_bs,
+            &mut bob_bs,
+            &mut dst_scalar,
+        )
+        .unwrap();
+
+        assert_eq!(dst_bmi2, dst_scalar);
+        assert_eq!(dst_bmi2, &bdata[..full_b]);
+        assert_eq!(st_b, st_bs);
+        assert_eq!((wpa_b, wpb_b, boa_b, bob_b), (wpa_bs, wpb_bs, boa_bs, bob_bs));
     }
 }
