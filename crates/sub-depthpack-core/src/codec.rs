@@ -696,7 +696,7 @@ pub struct DecodedFrameMeta {
 fn decode_frame_parts(
     sdp: &[u8],
     frame_idx: u32,
-    direct_empty_dst: Option<&mut Vec<u16>>,
+    mut dst_opt: Option<&mut Vec<u16>>,
 ) -> Result<(DecodedFrameMeta, Vec<u16>), DepthError> {
     let (hdr, payload_start) = validate_container_and_index(sdp)?;
     if frame_idx >= hdr.frame_count {
@@ -720,6 +720,16 @@ fn decode_frame_parts(
         start_idx -= 1;
     }
 
+    let pixel_count = (hdr.width as usize) * (hdr.height as usize);
+    // Only write directly into a caller-supplied buffer when it is already empty AND has enough
+    // capacity for the decoded frame. That guarantees `FrameBuf` never reallocates `dst`, so on
+    // any error `dst.clear()` restores both length (0) and capacity completely unchanged.
+    // When `dst` is non-empty or undersized (including cold `Vec::new()`), decode into `cur_pixels`
+    // and only update `dst` after all fallible decode steps succeed.
+    let use_direct = dst_opt
+        .as_ref()
+        .is_some_and(|d| d.is_empty() && d.capacity() >= pixel_count);
+
     let mut cur_meta: Option<RawFrameMeta> = None;
     let mut prev_pixels: Vec<u16> = Vec::new();
     let mut cur_pixels: Vec<u16> = Vec::new();
@@ -730,7 +740,6 @@ fn decode_frame_parts(
     let mut chunk_storage = [0i32; STREAM_CHUNK];
 
     let target_idx = frame_idx as usize;
-    let mut direct_dst = direct_empty_dst;
     for idx in start_idx..=target_idx {
         let entry = parse_index_entry(sdp, idx);
         let slice = frame_slice(sdp, payload_start, entry)?;
@@ -738,16 +747,13 @@ fn decode_frame_parts(
             let m = prev_has_mask.then_some(prev_mask_buf.as_slice());
             (prev_pixels.as_slice(), m)
         });
-        let target_buf: &mut Vec<u16> = if idx == target_idx {
-            if let Some(ref mut d) = direct_dst {
-                d
-            } else {
-                &mut cur_pixels
-            }
+        let writing_direct = idx == target_idx && use_direct;
+        let target_buf: &mut Vec<u16> = if writing_direct {
+            dst_opt.as_mut().unwrap()
         } else {
             &mut cur_pixels
         };
-        let decoded = decode_single_raw_into(
+        let decoded = match decode_single_raw_into(
             &hdr,
             slice,
             prev_ref,
@@ -755,7 +761,15 @@ fn decode_frame_parts(
             #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
             &mut chunk_storage,
             target_buf,
-        )?;
+        ) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                if writing_direct {
+                    dst_opt.unwrap().clear();
+                }
+                return Err(err);
+            }
+        };
         if idx < target_idx {
             core::mem::swap(&mut prev_pixels, &mut cur_pixels);
             core::mem::swap(&mut prev_mask_buf, &mut cur_mask_buf);
@@ -766,11 +780,24 @@ fn decode_frame_parts(
 
     let final_meta = cur_meta.unwrap();
     let final_mask = final_meta.has_mask.then_some(cur_mask_buf.as_slice());
-    if let Some(d) = direct_dst {
+    let out_pixels = if use_direct {
+        let d = dst_opt.unwrap();
         dequantize_frame_in_place(d, final_mask, hdr.zero_value, hdr.quant_step);
+        Vec::new()
     } else {
         dequantize_frame_in_place(&mut cur_pixels, final_mask, hdr.zero_value, hdr.quant_step);
-    }
+        if let Some(d) = dst_opt {
+            if d.capacity() >= cur_pixels.len() {
+                d.clear();
+                d.extend_from_slice(&cur_pixels);
+            } else {
+                *d = cur_pixels;
+            }
+            Vec::new()
+        } else {
+            cur_pixels
+        }
+    };
 
     let meta = DecodedFrameMeta {
         spec: hdr.spec(),
@@ -781,7 +808,7 @@ fn decode_frame_parts(
         valid_count: final_meta.valid_count,
         quant_step: hdr.quant_step,
     };
-    Ok((meta, cur_pixels))
+    Ok((meta, out_pixels))
 }
 
 /// Decode a single frame at `frame_idx` (walking back to the nearest keyframe if P-frame).
@@ -808,22 +835,7 @@ pub fn decode_frame_into(
     frame_idx: u32,
     dst: &mut Vec<u16>,
 ) -> Result<DecodedFrameMeta, DepthError> {
-    if dst.is_empty() {
-        return match decode_frame_parts(sdp, frame_idx, Some(dst)) {
-            Ok((meta, _)) => Ok(meta),
-            Err(err) => {
-                dst.clear();
-                Err(err)
-            }
-        };
-    }
-    let (meta, pixels) = decode_frame_parts(sdp, frame_idx, None)?;
-    if dst.capacity() >= pixels.len() {
-        dst.clear();
-        dst.extend_from_slice(&pixels);
-    } else {
-        *dst = pixels;
-    }
+    let (meta, _) = decode_frame_parts(sdp, frame_idx, Some(dst))?;
     Ok(meta)
 }
 
@@ -1318,13 +1330,18 @@ mod tests {
         let old_res_len = u32::from_le_bytes(sdp[res_len_off..res_len_off + 4].try_into().unwrap());
         sdp[res_len_off..res_len_off + 4].copy_from_slice(&(old_res_len + 1).to_le_bytes());
 
-        // Cold empty dst must stay empty on error.
+        // Cold empty dst must stay empty with unchanged 0 capacity on error.
         let mut cold = Vec::new();
         assert!(matches!(
             decode_frame_into(&sdp, 0, &mut cold),
             Err(DepthError::CorruptStream(_))
         ));
         assert!(cold.is_empty(), "cold empty dst must stay empty on error");
+        assert_eq!(
+            cold.capacity(),
+            0,
+            "cold empty dst must not allocate on error"
+        );
 
         // Pre-reserved empty dst must also stay empty (and keep its capacity) on error.
         let mut pre = Vec::with_capacity(16);
@@ -1335,5 +1352,15 @@ mod tests {
         ));
         assert!(pre.is_empty(), "pre-reserved empty dst must stay empty on error");
         assert_eq!(pre.capacity(), cap);
+
+        // Non-empty dst must remain completely unmodified on error.
+        let mut populated = vec![42u16, 99u16];
+        let pop_cap = populated.capacity();
+        assert!(matches!(
+            decode_frame_into(&sdp, 0, &mut populated),
+            Err(DepthError::CorruptStream(_))
+        ));
+        assert_eq!(populated, vec![42u16, 99u16]);
+        assert_eq!(populated.capacity(), pop_cap);
     }
 }
