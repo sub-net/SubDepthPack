@@ -1,7 +1,7 @@
 /*
  * SubDepthPack C99 API
  * Copyright (c) 2026 Sub-Net e.U. and SubDepthPack contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
  */
 
 #ifndef SUB_DEPTHPACK_H
