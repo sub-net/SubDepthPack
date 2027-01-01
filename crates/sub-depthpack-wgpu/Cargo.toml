@@ -13,7 +13,7 @@ categories = ["compression", "graphics", "multimedia"]
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
-sub-depthpack-core = { version = "0.4.0", path = "../sub-depthpack-core" }
+sub-depthpack-core = { version = "0.5.0", path = "../sub-depthpack-core" }
 wgpu = "24"
 
 [dev-dependencies]
