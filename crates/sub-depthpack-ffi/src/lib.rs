@@ -190,6 +190,14 @@ pub unsafe extern "C" fn sub_depthpack_encode_u16(
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
         }
+        if !pixels.is_aligned()
+            || !out.is_aligned()
+            || !out_len.is_aligned()
+            || (!opts.is_null() && !opts.is_aligned())
+        {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
+        }
         if frame_count == 0 {
             set_error(SUB_DEPTHPACK_ERR_ARG, "frame_count must be >= 1");
             return SUB_DEPTHPACK_ERR_ARG;
@@ -310,6 +318,14 @@ pub unsafe extern "C" fn sub_depthpack_decode_u16(
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
         }
+        if !out_pixels.is_aligned()
+            || !out_count.is_aligned()
+            || (!out_width.is_null() && !out_width.is_aligned())
+            || (!out_height.is_null() && !out_height.is_aligned())
+        {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
+        }
         if sdp_len == 0 || sdp_len > isize::MAX as usize {
             set_error(SUB_DEPTHPACK_ERR_ARG, "invalid sdp_len");
             return SUB_DEPTHPACK_ERR_ARG;
@@ -368,6 +384,10 @@ pub unsafe extern "C" fn sub_depthpack_info(
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
         }
+        if !out_info.is_aligned() {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned out_info pointer");
+            return SUB_DEPTHPACK_ERR_ARG;
+        }
         if sdp_len == 0 || sdp_len > isize::MAX as usize {
             set_error(SUB_DEPTHPACK_ERR_ARG, "invalid sdp_len");
             return SUB_DEPTHPACK_ERR_ARG;
@@ -423,7 +443,7 @@ pub unsafe extern "C" fn sub_depthpack_info(
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_free(buf: *mut u8, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if buf.is_null() {
+        if buf.is_null() || len > isize::MAX as usize {
             return;
         }
         unsafe {
@@ -442,7 +462,10 @@ pub unsafe extern "C" fn sub_depthpack_free(buf: *mut u8, len: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_free_u16(buf: *mut u16, count: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if buf.is_null() {
+        if buf.is_null()
+            || !buf.is_aligned()
+            || count > (isize::MAX as usize) / core::mem::size_of::<u16>()
+        {
             return;
         }
         unsafe {
@@ -477,6 +500,9 @@ fn parse_alice_config(
 ) -> Result<AliceLriConfig, (i32, String)> {
     if cfg.is_null() {
         return Ok(AliceLriConfig::default());
+    }
+    if !cfg.is_aligned() {
+        return Err((SUB_DEPTHPACK_ERR_ARG, "misaligned cfg pointer".to_string()));
     }
     let raw = unsafe { *cfg };
     if raw.reserved != 0 {
@@ -522,6 +548,9 @@ fn parse_encode_opts_only(
             keyframe_interval: 10,
         });
     }
+    if !opts.is_aligned() {
+        return Err((SUB_DEPTHPACK_ERR_ARG, "misaligned opts pointer".to_string()));
+    }
     let raw = unsafe { *opts };
     let predictor =
         Predictor::from_u8(raw.predictor).map_err(|e| (SUB_DEPTHPACK_ERR_ARG, e.to_string()))?;
@@ -538,6 +567,9 @@ fn parse_encode_opts_only(
 fn read_xyz_points(xyz: *const f32, point_count: usize) -> Result<Vec<[f32; 3]>, (i32, String)> {
     if xyz.is_null() {
         return Err((SUB_DEPTHPACK_ERR_NULL, "null xyz pointer".to_string()));
+    }
+    if !xyz.is_aligned() {
+        return Err((SUB_DEPTHPACK_ERR_ARG, "misaligned xyz pointer".to_string()));
     }
     if point_count == 0 {
         return Err((
@@ -564,7 +596,10 @@ fn read_xyz_points(xyz: *const f32, point_count: usize) -> Result<Vec<[f32; 3]>,
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_free_f32(buf: *mut f32, count: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if buf.is_null() {
+        if buf.is_null()
+            || !buf.is_aligned()
+            || count > (isize::MAX as usize) / core::mem::size_of::<f32>()
+        {
             return;
         }
         unsafe {
@@ -595,6 +630,13 @@ pub unsafe extern "C" fn sub_depthpack_alice_estimate(
         if out_model.is_null() {
             set_error(SUB_DEPTHPACK_ERR_NULL, "null out_model pointer");
             return SUB_DEPTHPACK_ERR_NULL;
+        }
+        if !out_model.is_aligned()
+            || (!out_beam_count.is_null() && !out_beam_count.is_aligned())
+            || (!out_azimuth_cols.is_null() && !out_azimuth_cols.is_aligned())
+        {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
         }
         let parsed_cfg = match parse_alice_config(cfg) {
             Ok(c) => c,
@@ -649,7 +691,7 @@ pub unsafe extern "C" fn sub_depthpack_alice_estimate(
 #[no_mangle]
 pub unsafe extern "C" fn sub_depthpack_alice_model_free(model: *mut SubDepthpackAliceModel) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if model.is_null() {
+        if model.is_null() || !model.is_aligned() {
             return;
         }
         unsafe {
@@ -680,6 +722,10 @@ pub unsafe extern "C" fn sub_depthpack_alice_project_encode(
         if model.is_null() || out.is_null() || out_len.is_null() {
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
+        }
+        if !model.is_aligned() || !out.is_aligned() || !out_len.is_aligned() {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
         }
         let parsed_cfg = match parse_alice_config(cfg) {
             Ok(c) => c,
@@ -750,6 +796,10 @@ pub unsafe extern "C" fn sub_depthpack_alice_decode_xyz(
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
         }
+        if !out_xyz.is_aligned() || !out_point_count.is_aligned() {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
+        }
         if alri_len == 0 || alri_len > isize::MAX as usize {
             set_error(SUB_DEPTHPACK_ERR_ARG, "invalid alri_len");
             return SUB_DEPTHPACK_ERR_ARG;
@@ -758,7 +808,21 @@ pub unsafe extern "C" fn sub_depthpack_alice_decode_xyz(
         match decode_alri_frame(bytes, frame_idx) {
             Ok(pts) => {
                 let count = pts.len();
-                let mut flat = Vec::with_capacity(count * 3);
+                let floats = match count
+                    .checked_mul(3)
+                    .filter(|&n| n <= (isize::MAX as usize) / core::mem::size_of::<f32>())
+                {
+                    Some(n) => n,
+                    None => {
+                        set_error(SUB_DEPTHPACK_ERR_CODEC, "decoded point count overflow");
+                        return SUB_DEPTHPACK_ERR_CODEC;
+                    }
+                };
+                let mut flat = Vec::new();
+                if flat.try_reserve_exact(floats).is_err() {
+                    set_error(SUB_DEPTHPACK_ERR_CODEC, "out of memory allocating xyz");
+                    return SUB_DEPTHPACK_ERR_CODEC;
+                }
                 for p in pts {
                     flat.extend_from_slice(&p);
                 }
@@ -804,6 +868,10 @@ pub unsafe extern "C" fn sub_depthpack_alice_extract_sdp1(
         if alri.is_null() || out_sdp1.is_null() || out_sdp1_len.is_null() {
             set_error(SUB_DEPTHPACK_ERR_NULL, "null pointer argument");
             return SUB_DEPTHPACK_ERR_NULL;
+        }
+        if !out_sdp1.is_aligned() || !out_sdp1_len.is_aligned() {
+            set_error(SUB_DEPTHPACK_ERR_ARG, "misaligned pointer argument");
+            return SUB_DEPTHPACK_ERR_ARG;
         }
         if alri_len == 0 || alri_len > isize::MAX as usize {
             set_error(SUB_DEPTHPACK_ERR_ARG, "invalid alri_len");

@@ -241,6 +241,56 @@ fn load_raw_u16_frames(paths: &[String], per_frame: usize) -> Result<Vec<Vec<u16
     Ok(frames)
 }
 
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::path::Path;
+    let target = Path::new(path);
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("invalid output path {path}"))?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = None;
+    for attempt in 0..16u32 {
+        let cand = parent.join(format!(
+            ".{}.tmp.{pid}.{stamp}.{attempt}",
+            file_name.to_string_lossy()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to write {path}: {e}")),
+        }
+    }
+    let (tmp_path, mut file) =
+        tmp.ok_or_else(|| format!("failed to allocate temp file for {path}"))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {path}: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {path}: {e}"));
+    }
+    Ok(())
+}
+
 fn write_raw_u16(path: &str, frames: &[Vec<u16>]) -> Result<(), String> {
     let total_bytes: usize = frames.iter().map(|f| f.len() * 2).sum();
     let mut buf = Vec::with_capacity(total_bytes);
@@ -249,7 +299,7 @@ fn write_raw_u16(path: &str, frames: &[Vec<u16>]) -> Result<(), String> {
             buf.extend_from_slice(&px.to_le_bytes());
         }
     }
-    fs::write(path, buf).map_err(|e| format!("failed to write {path}: {e}"))
+    write_atomic(path, &buf)
 }
 
 fn cmd_pack(args: &[String]) -> Result<(), String> {
@@ -264,7 +314,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let refs: Vec<&[u16]> = frames.iter().map(|f| f.as_slice()).collect();
     let sdp = encode_sequence(&parsed.spec, &refs, &parsed.opts).map_err(|e| e.to_string())?;
     let raw_bytes = frames.len() * per_frame * 2;
-    fs::write(out_path, &sdp).map_err(|e| format!("failed to write {out_path}: {e}"))?;
+    write_atomic(out_path, &sdp)?;
     let ratio = raw_bytes as f64 / sdp.len() as f64;
     println!(
         "packed {} frames ({}x{}) {} -> {} bytes ({:.2}x)",
@@ -1036,7 +1086,7 @@ fn cmd_lidar_project(args: &[String]) -> Result<(), String> {
     let model = estimate_intrinsics(&pts, &cfg).map_err(|e| e.to_string())?;
     let alri = encode_alri(&model, &[pts.as_slice()], &cfg, &opts).map_err(|e| e.to_string())?;
     let sdp_len = extract_sdp1_slice(&alri).map_err(|e| e.to_string())?.len();
-    fs::write(&pos[1], &alri).map_err(|e| format!("failed to write {}: {e}", pos[1]))?;
+    write_atomic(&pos[1], &alri)?;
     println!(
         "projected {} pts -> {}x{} ALRI ({} -> {} bytes, sdp1={} bytes, {:.2}x)",
         pts.len(),
@@ -1080,7 +1130,7 @@ fn cmd_lidar_unproject(args: &[String]) -> Result<(), String> {
             out.extend_from_slice(&c.to_le_bytes());
         }
     }
-    fs::write(&pos[1], &out).map_err(|e| format!("failed to write {}: {e}", pos[1]))?;
+    write_atomic(&pos[1], &out)?;
     println!(
         "unprojected frame {frame_idx} ({} pts) -> {}",
         pts.len(),

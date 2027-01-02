@@ -549,7 +549,7 @@ fn propose_vertical_beam(
         1usize
     } else {
         let steps = libm::ceil((2.0 * max_offset_m) / 0.01) as usize;
-        (steps + 1).clamp(11, 41)
+        steps.saturating_add(1).clamp(11, 41)
     };
 
     let mut best_votes = 0u32;
@@ -826,7 +826,7 @@ fn eval_horiz_candidate(
         1usize
     } else {
         let steps = libm::ceil((2.0 * max_offset_m) / 0.01) as usize;
-        (steps + 1).clamp(11, 31)
+        steps.saturating_add(1).clamp(11, 31)
     };
 
     let eval_set = if sample_indices.is_empty() {
@@ -1278,40 +1278,53 @@ fn rle_compress(src: &[u8]) -> Vec<u8> {
     out
 }
 
-fn rle_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, DepthError> {
-    let mut out = Vec::with_capacity(expected_len);
+fn apply_rle_xor(src: &[u8], points: &mut [[f32; 3]]) -> Result<(), DepthError> {
+    let expected_bytes = points
+        .len()
+        .checked_mul(12)
+        .ok_or(DepthError::CorruptStream("ALRI residual size overflow"))?;
     let mut pos = 0usize;
+    let mut out_pos = 0usize;
     while pos < src.len() {
         let tag = src[pos];
         pos += 1;
         if (tag & 0x80) == 0 {
             let run = (tag as usize) + 1;
-            if expected_len - out.len() < run {
+            if expected_bytes - out_pos < run {
                 return Err(DepthError::CorruptStream(
                     "ALRI residual zero run exceeds expected size",
                 ));
             }
-            out.resize(out.len() + run, 0);
+            out_pos += run;
         } else {
             let len = ((tag & 0x7F) as usize) + 1;
             if src.len() - pos < len {
                 return Err(DepthError::Truncated("ALRI residual literal run"));
             }
-            if expected_len - out.len() < len {
+            if expected_bytes - out_pos < len {
                 return Err(DepthError::CorruptStream(
                     "ALRI residual literal run exceeds expected size",
                 ));
             }
-            out.extend_from_slice(&src[pos..pos + len]);
+            for &b in &src[pos..pos + len] {
+                if b != 0 {
+                    let p = &mut points[out_pos / 12];
+                    let rem = out_pos % 12;
+                    let axis = rem / 4;
+                    let shift = (rem % 4) * 8;
+                    p[axis] = f32::from_bits(p[axis].to_bits() ^ (u32::from(b) << shift));
+                }
+                out_pos += 1;
+            }
             pos += len;
         }
     }
-    if out.len() != expected_len {
+    if out_pos != expected_bytes {
         return Err(DepthError::CorruptStream(
             "ALRI residual length does not match valid pixel count",
         ));
     }
-    Ok(out)
+    Ok(())
 }
 
 // A sorted calibration permits a bounded search even if the offset
@@ -1963,19 +1976,7 @@ pub fn decode_alri_frame(alri: &[u8], frame_idx: u32) -> Result<Vec<[f32; 3]>, D
                 "missing ALRI residual entry for requested frame",
             ));
         };
-        let expected_bytes = points
-            .len()
-            .checked_mul(12)
-            .ok_or(DepthError::CorruptStream("ALRI residual size overflow"))?;
-        let raw_xor = rle_decompress(comp, expected_bytes)?;
-        for (p, chunk) in points.iter_mut().zip(raw_xor.chunks_exact(12)) {
-            let rx = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let ry = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
-            let rz = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
-            p[0] = f32::from_bits(p[0].to_bits() ^ rx);
-            p[1] = f32::from_bits(p[1].to_bits() ^ ry);
-            p[2] = f32::from_bits(p[2].to_bits() ^ rz);
-        }
+        apply_rle_xor(comp, &mut points)?;
         points.extend_from_slice(&dropped);
     }
 
